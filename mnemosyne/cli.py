@@ -770,6 +770,14 @@ def build_parser() -> argparse.ArgumentParser:
     graph_path.add_argument("from_entity", help="Starting entity")
     graph_path.add_argument("to_entity", help="Ending entity")
     graph_path.set_defaults(func=_run_graph_path, group="graph", verb="path")
+    graph_view = _new_parser(
+        graph_sub, "view", help="Explore the graph as a rotating 3D point cloud (TUI)",
+        description="Explore the knowledge graph as a rotating 3D point cloud in the terminal.",
+    )
+    graph_view.add_argument(
+        "--db-path", default=None, help="KnowledgeGraph DB path (default: auto-resolve)"
+    )
+    graph_view.set_defaults(func=_run_graph_view, group="graph", verb="view")
 
     # -- project group (already group-shaped) --
     project = _new_parser(
@@ -1500,6 +1508,20 @@ def _run_graph_path(args):
     """Execute ``mnemosyne graph path FROM TO``."""
     from mnemosyne.graph.cli import main as graph_main
     graph_main(argv=["--query", f"path:{args.from_entity},{args.to_entity}"])
+
+
+def _run_graph_view(args):
+    """Execute ``mnemosyne graph view`` (Textual point-cloud explorer)."""
+    from mnemosyne.graph.cloud import load_cloud
+    from mnemosyne.graph.knowledge_graph import KnowledgeGraph
+    from mnemosyne.graph.view import run
+
+    kg = KnowledgeGraph(args.db_path)
+    try:
+        cloud = load_cloud(kg.get_read_conn())
+    finally:
+        kg.close()
+    run(cloud)
 
 
 def _run_extract(args):
