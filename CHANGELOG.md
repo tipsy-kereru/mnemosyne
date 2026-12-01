@@ -5,7 +5,7 @@ All notable changes to the Mnemosyne Knowledge Graph project will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.13.1] - 2026-12-01
 
 ### Changed
 - `mnemosyne graph view` lists entity names in the side panel. Type after `/` to filter by name (exact, then prefix, then substring; busiest first), browse with `↑`/`↓` to preview each entity in the cloud, and press Enter or click to select it. A blank search lists every entity busiest first (the first 200 are shown), `tab` limits the list to one type, and `esc` returns to the cloud before it clears the selection. This replaces the jump-to-match search and its `n` key.
