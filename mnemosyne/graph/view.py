@@ -9,22 +9,26 @@ from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Input, Static
+from textual.widgets import Input, OptionList, Static
+from textual.widgets.option_list import Option
 
 from mnemosyne.graph.cloud import Camera, Cloud, Frame, pick, render, search
 
 FPS = 15
 SPIN_STEP = 0.02  # radians per frame
-MAX_NEIGHBORS_LISTED = 12
+MAX_NEIGHBORS_LISTED = 8
+MAX_RESULTS_LISTED = 200
+PANEL_TEXT_WIDTH = 43  # panel width minus padding and border
+LIST_TEXT_WIDTH = 37  # the entity list draws its own border
 HELP = (
     "drag ←→↑↓ rotate  wheel +/- zoom\n"
     "space spin  tab type  / search\n"
-    "n next match  click select\n"
-    "esc clear  q quit"
+    "list: ↑↓ preview  enter/click pick\n"
+    "esc back, then clear  q quit"
 )
 
 
@@ -137,8 +141,10 @@ class GraphViewApp(App):
     TITLE = "mnemosyne graph view"
     CSS = """
     Screen { background: #07080c; }
-    #panel { width: 40; padding: 0 1; border-left: solid #2a2d36; }
-    #search { dock: bottom; display: none; }
+    #panel { width: 46; padding: 0 1; border-left: solid #2a2d36; }
+    #search { margin-top: 1; }
+    #results { height: 1fr; min-height: 4; background: #07080c; }
+    #detail { height: auto; max-height: 12; }
     """
     BINDINGS = [
         Binding("q", "quit", "Quit"),
@@ -152,7 +158,6 @@ class GraphViewApp(App):
         Binding("tab", "cycle_type(1)", priority=True, show=False),
         Binding("shift+tab", "cycle_type(-1)", priority=True, show=False),
         Binding("slash", "search", show=False),
-        Binding("n", "next_match", show=False),
         Binding("escape", "clear", priority=True, show=False),
     ]
 
@@ -160,20 +165,23 @@ class GraphViewApp(App):
         super().__init__()
         self.cloud = cloud
         self.view = CloudView(cloud)
-        self.matches: list[int] = []
-        self.match_index = 0
-        self.status = ""
+        self._listed_type: str | None = None  # type filter the entity list was built for
 
     def compose(self) -> ComposeResult:
         with Horizontal():
             yield self.view
-            with VerticalScroll(id="panel"):
-                yield Static(id="info")
-        yield Input(placeholder="search entity names, Enter to jump", id="search")
+            with Vertical(id="panel"):
+                yield Static(id="summary")
+                yield Input(placeholder="/ search entity names", id="search")
+                yield Static(id="results-title")
+                yield OptionList(id="results")
+                yield Static(id="detail")
+                yield Static(Text(HELP, style="dim"), id="help")
 
     def on_mount(self) -> None:
         self.view.focus()
         self._update_panel()
+        self._refresh_results()
 
     # -- actions --------------------------------------------------------------
 
@@ -192,75 +200,99 @@ class GraphViewApp(App):
         self.view.set_focus_type(cycle[(current + step) % len(cycle)])
 
     def action_search(self) -> None:
-        box = self.query_one("#search", Input)
-        box.display = True
-        box.focus()
-
-    def action_next_match(self) -> None:
-        if self.matches:
-            self.match_index = (self.match_index + 1) % len(self.matches)
-            self._jump()
+        self.query_one("#search", Input).focus()
 
     def action_clear(self) -> None:
-        box = self.query_one("#search", Input)
-        if box.display:
-            box.display = False
-            self.view.focus()
+        if not self.view.has_focus:
+            self.view.focus()  # leave the search box or list; keep the selection
             return
-        self.status = ""
         self.view.select(None)
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        event.input.display = False
-        self.view.focus()
-        self.matches = search(self.cloud, event.value)
-        self.match_index = 0
-        if self.matches:
-            self._jump()
-        else:
-            self.status = f"no match for {event.value!r}"
-            self._update_panel()
+    # -- entity list ----------------------------------------------------------
 
-    def _jump(self) -> None:
-        self.status = f"match {self.match_index + 1}/{len(self.matches)}"
-        self.view.select(self.matches[self.match_index])
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._refresh_results()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        results = self.query_one("#results", OptionList)
+        if results.option_count:
+            results.focus()
+            results.highlighted = 0
+            self.view.select(int(results.get_option_at_index(0).id))
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        # Preview while browsing with ↑↓, but not while the list is rebuilt under typing.
+        if event.option_list.has_focus:
+            self.view.select(int(event.option.id))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.view.select(int(event.option.id))
+
+    def _refresh_results(self) -> None:
+        cloud, focus_type = self.cloud, self.view.focus_type
+        query = self.query_one("#search", Input).value
+        matches = search(cloud, query, focus_type)
+        options = []
+        for i in matches[:MAX_RESULTS_LISTED]:
+            suffix = f"  {cloud.types[i]} · {cloud.degree(i)}"
+            line = Text(cloud.names[i] or "(unnamed)", style=self._type_style(cloud.types[i]))
+            line.truncate(max(8, LIST_TEXT_WIDTH - len(suffix)), overflow="ellipsis")
+            line.append(suffix, style="dim")
+            options.append(Option(line, id=str(i)))
+        self.query_one("#results", OptionList).set_options(options)
+        self._listed_type = focus_type
+
+        title = f"{len(matches):,} {'matches' if query.strip() else 'entities'}"
+        title += f" · {focus_type or 'all types'}"
+        if len(matches) > MAX_RESULTS_LISTED:
+            title += f" · first {MAX_RESULTS_LISTED}"
+        self.query_one("#results-title", Static).update(Text(title, style="dim"))
 
     def on_cloud_view_changed(self, event: CloudView.Changed) -> None:
+        if self.view.focus_type != self._listed_type:
+            self._refresh_results()
         self._update_panel()
 
     # -- side panel -----------------------------------------------------------
 
+    def _type_style(self, entity_type: str, dim: bool = False) -> Style:
+        return Style(color=Color.from_rgb(*self.cloud.colors[entity_type]), dim=dim)
+
     def _update_panel(self) -> None:
         cloud, view = self.cloud, self.view
-        text = Text()
-        text.append("Mnemosyne graph\n", style="bold")
-        text.append(f"{len(cloud.ids):,} nodes · {cloud.edge_count:,} edges\n\n", style="dim")
-        for t in cloud.type_order:
+        summary = Text()
+        summary.append("Mnemosyne graph\n", style="bold")
+        summary.append(f"{len(cloud.ids):,} nodes · {cloud.edge_count:,} edges", style="dim")
+        for k, t in enumerate(cloud.type_order):  # two legend columns
             focused = view.focus_type == t
             dimmed = view.focus_type is not None and not focused
-            text.append("▶ " if focused else "  ")
-            text.append("● ", style=Style(color=Color.from_rgb(*cloud.colors[t]), dim=dimmed))
-            text.append(f"{t:<14}{cloud.type_counts[t]:>7,}\n", style="dim" if dimmed else "")
+            summary.append("\n" if k % 2 == 0 else " ")
+            summary.append("▶" if focused else " ")
+            summary.append("●", style=self._type_style(t, dimmed))
+            count = f" {t[:10]:<10}{cloud.type_counts[t]:>7,}"
+            summary.append(count, style="dim" if dimmed else "")
         if not cloud.ids:
-            text.append("(empty graph)\n", style="dim")
+            summary.append("\n(empty graph)", style="dim")
+        self.query_one("#summary", Static).update(summary)
 
+        detail = Text()
         i = view.selected
-        if i is not None:
-            text.append("\n")
-            text.append(f"{cloud.names[i]}\n", style="bold")
-            text.append(f"{cloud.types[i]} · {cloud.degree(i)} links\n", style="dim")
+        if i is None:
+            detail.append("click a point or pick from the list", style="dim")
+        else:
+            detail.append(f"{cloud.names[i]}\n", style="bold")
+            detail.append(f"{cloud.types[i]} · {cloud.degree(i)} links", style="dim")
             for j, relation, outgoing in cloud.links[i][:MAX_NEIGHBORS_LISTED]:
-                text.append("→ " if outgoing else "← ", style="dim")
-                text.append(f"{relation} · ")
-                color = Color.from_rgb(*cloud.colors[cloud.types[j]])
-                text.append(f"{cloud.names[j]}\n", style=Style(color=color))
+                line = Text("→ " if outgoing else "← ", style="dim")
+                line.append(f"{relation} · ")
+                line.append(cloud.names[j], style=self._type_style(cloud.types[j]))
+                line.truncate(PANEL_TEXT_WIDTH, overflow="ellipsis")
+                detail.append("\n")
+                detail.append_text(line)
             hidden = cloud.degree(i) - MAX_NEIGHBORS_LISTED
             if hidden > 0:
-                text.append(f"… +{hidden} more\n", style="dim")
-        if self.status:
-            text.append(f"\n{self.status}\n", style="italic")
-        text.append(f"\n{HELP}", style="dim")
-        self.query_one("#info", Static).update(text)
+                detail.append(f"\n… +{hidden} more", style="dim")
+        self.query_one("#detail", Static).update(detail)
 
 
 def run(cloud: Cloud) -> None:

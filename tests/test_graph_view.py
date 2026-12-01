@@ -74,20 +74,34 @@ def test_search_ranks_exact_then_prefix_then_substring():
     cloud = _sample_cloud()
     names = [cloud.names[i] for i in search(cloud, "ALPHA")]
     assert names == ["alpha", "Alpha note", "Beta alpha"]
-    assert search(cloud, "   ") == []
+    assert [cloud.names[i] for i in search(cloud, "   ")] == [
+        "Alpha note", "고승원", "alpha", "Beta alpha", "Ship it"]  # blank: busiest first
+    assert search(cloud, "alpha", "person") == []
+    assert [cloud.names[i] for i in search(cloud, "", "task")] == ["Ship it"]
 
 
-def test_app_search_selects_and_tab_focuses_type():
+def test_app_entity_list_search_browse_and_type_filter():
+    from textual.widgets import OptionList
+
     from mnemosyne.graph.view import GraphViewApp
 
     async def scenario():
         app = GraphViewApp(_sample_cloud())
-        async with app.run_test(size=(120, 40)) as pilot:
-            await pilot.press("slash", *"ship", "enter")
-            assert app.view.selected == app.cloud.names.index("Ship it")
-            assert "Ship it" in str(app.query_one("#info").render())
-            await pilot.press("tab")
-            assert app.view.focus_type == "note"
+        async with app.run_test(size=(140, 44)) as pilot:
+            results = app.query_one("#results", OptionList)
+            assert results.option_count == 5  # blank search lists every entity
+            await pilot.press("slash", *"alpha")
+            assert results.option_count == 3
+            await pilot.press("enter")  # pick the best match and move into the list
+            assert app.cloud.names[app.view.selected] == "alpha"
+            await pilot.press("down")  # browsing previews each entity
+            assert app.cloud.names[app.view.selected] == "Alpha note"
+            assert "Alpha note" in str(app.query_one("#detail").render())
+            await pilot.press("escape")  # back to the cloud, selection kept
+            assert app.view.has_focus and app.view.selected is not None
+            await pilot.press("tab", "tab", "tab")  # note -> person -> task
+            assert app.view.focus_type == "task"
+            assert results.option_count == 0  # "alpha" matches no task
             await pilot.press("escape")
             assert app.view.selected is None
             await pilot.press("q")

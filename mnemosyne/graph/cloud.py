@@ -384,13 +384,18 @@ def pick(
     return best
 
 
-def search(cloud: Cloud, query: str) -> list[int]:
-    """Names matching *query*: exact, then prefix, then substring; busiest first."""
+def search(cloud: Cloud, query: str, focus_type: str | None = None) -> list[int]:
+    """Entities whose name matches *query*: exact, then prefix, then substring; busiest first.
+
+    A blank query matches every entity. *focus_type* keeps only that type.
+    """
     q = query.strip().casefold()
     if not q:
-        return []
+        return [i for i in cloud.by_degree if focus_type is None or cloud.types[i] == focus_type]
     ranked = []
     for i, name in enumerate(cloud.names):
+        if focus_type is not None and cloud.types[i] != focus_type:
+            continue
         folded = name.casefold()
         if q in folded:
             tier = 0 if folded == q else 1 if folded.startswith(q) else 2

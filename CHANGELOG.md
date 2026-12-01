@@ -5,11 +5,16 @@ All notable changes to the Mnemosyne Knowledge Graph project will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-12-01
+
+### Changed
+- `mnemosyne graph view` lists entity names in the side panel. Type after `/` to filter by name (exact, then prefix, then substring; busiest first), browse with `↑`/`↓` to preview each entity in the cloud, and press Enter or click to select it. A blank search lists every entity busiest first (the first 200 are shown), `tab` limits the list to one type, and `esc` returns to the cloud before it clears the selection. This replaces the jump-to-match search and its `n` key.
+
 ## [0.13.0] - 2026-12-01
 
 ### Added
 - `mnemosyne evidence search|freshness` and `mnemosyne.evidence.search_evidence|evidence_freshness`: local, read-only evidence search restricted to one exact scope. The store, effective caller and app-project-to-scope grants come only from a trusted provider configuration; requests cannot name a scope or caller, and missing, ambiguous, unauthorized and revoked bindings are denied before the store is opened. Candidates are filtered to the exact scope before BM25 ranking (global, parent, child and sibling scopes are never read), and excerpts and lifecycle provenance come from the same rows with stable `entity:<id>` citations. Results are bounded, and `no_matches`, `unauthorized`, `unavailable` and `timeout` are distinct statuses. The store is opened without creating, migrating, indexing or checkpointing it, and nothing is persisted, including when the store is absent. Every response carries a freshness token over the effective grant and the scope's searchable data, or `cacheable: false` with a null token and a bypass reason, which includes every successful response whose snapshot cannot be proven current (live, crashed or journaled stores read from a private copy, and stores whose writers are not attested WAL-only in the provider configuration via `store_writers`). See `docs/EVIDENCE_SEARCH_CONTRACT.md`.
-- `mnemosyne graph view`: explore the knowledge graph in the terminal as a rotating 3D point cloud. Entity types form coloured clusters (the most common type at the core) and linked entities are pulled together. Drag or use the arrow keys to rotate, scroll or `+`/`-` to zoom, `space` to pause the spin, `tab` to highlight one type, `/` to search names (`n` for the next match), and click a point to list its links. Isolated channels (`work-slack`) are excluded, as in every other graph read. `textual` is a new core dependency, so installs and `mnemosyne update` bring it in and the release binaries bundle it.
+- `mnemosyne graph view`: explore the knowledge graph in the terminal as a rotating 3D point cloud. Entity types form coloured clusters (the most common type at the core) and linked entities are pulled together. Drag or use the arrow keys to rotate, scroll or `+`/`-` to zoom, `space` to pause the spin, `tab` to highlight one type, `/` to search names (`n` for the next match), and click a point to list its links. Isolated channels (`work-slack`) are excluded, as in every other graph read. `textual` is a new core dependency, so installs bring it in and the release binaries bundle it.
 
 ## [0.12.4] - 2026-11-19
 
