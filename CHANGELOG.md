@@ -5,7 +5,7 @@ All notable changes to the Mnemosyne Knowledge Graph project will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.14.0] - 2026-12-03
 
 ### Added
 - `MNEMOSYNE_LLM=local`: offline extraction and answer synthesis through any OpenAI-compatible `/chat/completions` server (llama.cpp `llama-server`, Ollama, LM Studio, vLLM), with no client library, API key or `claude` CLI, so the release binaries can use an on-device model. Set the endpoint with `MNEMOSYNE_LLM_BASE_URL` (default `http://127.0.0.1:8080/v1`) and the model with `MNEMOSYNE_LLM_MODEL`; `MNEMOSYNE_LLM_API_KEY` (optional) and `MNEMOSYNE_LLM_TIMEOUT` (seconds, default 300) are also read. Setting `MNEMOSYNE_LLM_BASE_URL` alone selects the local provider even when hosted API keys are present. When the local server fails, extraction stores nothing and reports the error; it never falls back to the `claude` CLI or a hosted provider, never sends hosted API keys, and ignores proxy settings and redirects.
