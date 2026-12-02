@@ -466,6 +466,37 @@ granting more is rejected.
 
 Default data paths: `~/mnemosyne/raw/`, `~/mnemosyne/wiki/`, `~/mnemosyne/graph/knowledge.db`
 
+### Local LLM extraction (offline)
+
+Prose extraction (`--domain daily|legal`) and MCP/`serve` answer synthesis can run
+against any OpenAI-compatible server on your machine. It needs no Python client library,
+API key or `claude` CLI, so it works with the single-binary release:
+
+```bash
+# llama.cpp: llama-server -m model.gguf --port 8080
+export MNEMOSYNE_LLM=local
+export MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8080/v1
+mnemosyne ingest add --text "Angela owns the spring catalog." --domain daily
+
+# Ollama (the model name is required)
+MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:11434/v1 MNEMOSYNE_LLM_MODEL=qwen3:8b \
+  mnemosyne ingest add ./lease.txt --domain legal
+```
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MNEMOSYNE_LLM` | auto-detect | `local` selects this provider; also implied when `MNEMOSYNE_LLM_BASE_URL` is set |
+| `MNEMOSYNE_LLM_BASE_URL` | `http://127.0.0.1:8080/v1` | Base URL; requests go to `<base>/chat/completions` |
+| `MNEMOSYNE_LLM_MODEL` | `local` | `model` sent to the server (llama-server ignores it; Ollama/LM Studio need the loaded model name) |
+| `MNEMOSYNE_LLM_API_KEY` | — | Sent as `Authorization: Bearer` only if set; hosted keys such as `OPENAI_API_KEY` are never sent |
+| `MNEMOSYNE_LLM_TIMEOUT` | `300` | Seconds per request |
+| `MNEMOSYNE_LLM_MAX_TOKENS` | `8192` | `max_tokens` per request |
+
+If the server is down or returns an error, nothing is extracted and the error is
+printed. Mnemosyne does not fall back to the `claude` CLI or a hosted provider. It also
+ignores `HTTP_PROXY` and does not follow redirects. Put credentials in
+`MNEMOSYNE_LLM_API_KEY`, not in the URL.
+
 ## MCP Server
 
 Mnemosyne provides an MCP server for AI agent integration:

@@ -9,11 +9,35 @@ import os
 import re
 import shutil
 import subprocess  # noqa: S404 -- used for optional `claude` CLI fallback only
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_LLM_MAX_TOKENS = 8192
+
+# MNEMOSYNE_LLM=local: dependency-free client for an OpenAI-compatible
+# /chat/completions endpoint (llama.cpp llama-server, Ollama, LM Studio, vLLM).
+LOCAL_PROVIDER = "local"
+DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
+DEFAULT_LOCAL_MODEL = "local"
+DEFAULT_LOCAL_TIMEOUT = 300
+
+
+class LocalLLMError(RuntimeError):
+    """The local OpenAI-compatible endpoint failed; never retried elsewhere."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect could forward the prompt and Authorization header off-host.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# No proxies (HTTP_PROXY would route local prompts through another host) and no redirects.
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 # Track providers we have already warned about falling back from, so a missing
 # optional dependency (e.g. openai in the lightweight binary) does not spam one
@@ -21,17 +45,22 @@ DEFAULT_LLM_MAX_TOKENS = 8192
 _PROVIDER_FALLBACK_WARNED: set[str] = set()
 
 
-def _max_tokens() -> int:
-    """Return per-request token budget, overridable via MNEMOSYNE_LLM_MAX_TOKENS."""
-    raw = os.environ.get("MNEMOSYNE_LLM_MAX_TOKENS", "")
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "")
     if raw:
         try:
             val = int(raw)
             if val > 0:
                 return val
         except ValueError:
-            logger.warning("MNEMOSYNE_LLM_MAX_TOKENS=%r is not a positive int, using default", raw)
-    return DEFAULT_LLM_MAX_TOKENS
+            pass
+        logger.warning("%s=%r is not a positive int, using default", name, raw)
+    return default
+
+
+def _max_tokens() -> int:
+    """Return per-request token budget, overridable via MNEMOSYNE_LLM_MAX_TOKENS."""
+    return _positive_int_env("MNEMOSYNE_LLM_MAX_TOKENS", DEFAULT_LLM_MAX_TOKENS)
 
 
 SCHEMA_HINTS: dict[str, str] = {
@@ -104,6 +133,9 @@ class LLMBridge:
         """Auto-detect provider from environment variables."""
         if os.environ.get("MNEMOSYNE_LLM"):
             return os.environ["MNEMOSYNE_LLM"]
+        # A configured local endpoint wins over hosted keys so text stays on-device.
+        if os.environ.get("MNEMOSYNE_LLM_BASE_URL"):
+            return LOCAL_PROVIDER
         if os.environ.get("Z_AI_API_KEY"):
             return "zai"
         if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
@@ -135,6 +167,8 @@ class LLMBridge:
                 raw = self._call_openai(prompt)
             elif provider == "google":
                 raw = self._call_google(prompt)
+            elif provider == LOCAL_PROVIDER:
+                raw = self._call_local(prompt)
             else:
                 raw = self._call_cli(prompt)
         except ImportError as exc:
@@ -150,6 +184,9 @@ class LLMBridge:
             except Exception as cli_exc:
                 return {"nodes": [], "edges": [], "error": f"Fallback CLI failed: {cli_exc}"}
         except Exception as exc:
+            if provider == LOCAL_PROVIDER:
+                # Offline mode: never fall back to the hosted `claude` CLI.
+                return {"nodes": [], "edges": [], "error": f"local LLM failed: {exc}"}
             # Catch all library exceptions (OpenAIError, APIError) and fall back to CLI dynamically
             logger.error("Provider %s call failed: %s; falling back to cli", provider, exc)
             try:
@@ -218,6 +255,8 @@ class LLMBridge:
                 raw = self._call_openai(user, system=system)
             elif provider == "google":
                 raw = self._call_google(user, system=system)
+            elif provider == LOCAL_PROVIDER:
+                raw = self._call_local(user, system=system)
             else:
                 raw = self._call_cli(user, system=system)
         except ImportError as exc:
@@ -235,6 +274,9 @@ class LLMBridge:
                 logger.warning("synthesize fallback cli failed: %s", cli_exc)
                 return ""
         except Exception as exc:
+            if provider == LOCAL_PROVIDER:
+                logger.warning("synthesize local LLM failed (%s); no fallback", exc)
+                return ""
             logger.warning(
                 "synthesize provider %s failed (%s); fallback cli", provider, exc
             )
@@ -415,6 +457,61 @@ class LLMBridge:
         model = genai.GenerativeModel("gemini-1.5-flash", **kwargs)
         resp = model.generate_content(prompt, generation_config={"max_output_tokens": _max_tokens()})
         return getattr(resp, "text", "") or ""
+
+    @staticmethod
+    def _call_local(prompt: str, system: Optional[str] = None) -> str:
+        """POST to an OpenAI-compatible ``/chat/completions`` with stdlib only.
+
+        Only ``MNEMOSYNE_LLM_API_KEY`` is sent; hosted-provider keys never are.
+        Every failure raises :class:`LocalLLMError` (callers do not fall back).
+        """
+        base_url = os.environ.get("MNEMOSYNE_LLM_BASE_URL") or DEFAULT_LOCAL_BASE_URL
+        parts = urllib.parse.urlsplit(base_url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise LocalLLMError("MNEMOSYNE_LLM_BASE_URL must be an http(s) URL")
+        if "@" in parts.netloc:
+            # urllib would resolve "user:pw@host" as a hostname, sending it to DNS.
+            raise LocalLLMError(
+                "MNEMOSYNE_LLM_BASE_URL must not embed credentials; use MNEMOSYNE_LLM_API_KEY"
+            )
+        where = f"{parts.scheme}://{parts.netloc}"
+        messages: list[dict[str, str]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+        body = json.dumps(
+            {
+                "model": os.environ.get("MNEMOSYNE_LLM_MODEL") or DEFAULT_LOCAL_MODEL,
+                "max_tokens": _max_tokens(),
+                "messages": messages,
+                "stream": False,
+            }
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        api_key = os.environ.get("MNEMOSYNE_LLM_API_KEY", "")
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        request = urllib.request.Request(
+            base_url.rstrip("/") + "/chat/completions", data=body, headers=headers, method="POST"
+        )
+        timeout = _positive_int_env("MNEMOSYNE_LLM_TIMEOUT", DEFAULT_LOCAL_TIMEOUT)
+        try:
+            with _LOCAL_OPENER.open(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(200).decode("utf-8", "replace").strip()
+            if api_key:
+                detail = detail.replace(api_key, "***")
+            raise LocalLLMError(f"{where} returned HTTP {exc.code}: {detail}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise LocalLLMError(f"{where} unreachable: {reason}") from None
+        except ValueError:
+            raise LocalLLMError(f"{where} returned a non-JSON response") from None
+        try:
+            return payload["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError):
+            raise LocalLLMError(f"{where} returned no chat completion choices") from None
 
     @staticmethod
     def _call_cli(prompt: str, system: Optional[str] = None) -> str:

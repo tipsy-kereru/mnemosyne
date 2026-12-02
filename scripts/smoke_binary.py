@@ -5,9 +5,118 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# Synthetic inputs and the graphs a loopback OpenAI-compatible fixture returns.
+LOCAL_LLM_CASES = {
+    "daily": (
+        "Angela owns the spring catalog and reviews it on Fridays.",
+        {
+            "nodes": [
+                {"id": "smoke_angela", "label": "Angela Smoke", "type": "person"},
+                {"id": "smoke_catalog", "label": "Spring Catalog Smoke", "type": "task"},
+            ],
+            "edges": [{"source": "smoke_angela", "target": "smoke_catalog", "relation": "owns"}],
+        },
+    ),
+    "legal": (
+        "Acme Tenant LLC is bound by clause 7, the annual rent review.",
+        {
+            "nodes": [
+                {"id": "smoke_acme", "label": "Acme Tenant Smoke", "type": "party"},
+                {"id": "smoke_clause", "label": "Clause 7 Smoke", "type": "clause"},
+            ],
+            "edges": [{"source": "smoke_acme", "target": "smoke_clause", "relation": "bound_by"}],
+        },
+    ),
+}
+HOSTED_KEYS = {
+    "OPENAI_API_KEY": "smoke-hosted-openai",
+    "ANTHROPIC_API_KEY": "smoke-hosted-anthropic",
+    "Z_AI_API_KEY": "smoke-hosted-zai",
+    "GOOGLE_API_KEY": "smoke-hosted-google",
+}
+
+
+def smoke_local_llm(run, root: Path) -> str:
+    """Daily/legal extraction through MNEMOSYNE_LLM=local against a loopback server."""
+    requests: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
+            requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
+            prompt = json.loads(body)["messages"][-1]["content"]
+            domain = "legal" if "Domain: legal" in prompt else "daily"
+            content = json.dumps(LOCAL_LLM_CASES[domain][1])
+            payload = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    local = {
+        **HOSTED_KEYS,
+        "MNEMOSYNE_LLM": "local",
+        "MNEMOSYNE_LLM_BASE_URL": f"http://127.0.0.1:{server.server_address[1]}/v1",
+        "MNEMOSYNE_LLM_MODEL": "smoke-model",
+        "MNEMOSYNE_LLM_TIMEOUT": "20",
+    }
+    try:
+        for domain, (text, graph) in LOCAL_LLM_CASES.items():
+            wiki = root / f"wiki-{domain}"
+            before = len(requests)
+            result = json.loads(
+                run(
+                    "ingest", "add", "--text", text, "--domain", domain,
+                    "--db-path", root / f"local-{domain}.db", "--wiki-root", wiki,
+                    extra_env=local,
+                )
+            )
+            assert (result["entities_added"], result["relations_added"]) == (2, 1), result
+            pages = "\n".join(
+                Path(p).read_text(encoding="utf-8") for p in result["wiki_paths"] if p.endswith(".md")
+            )
+            for node in graph["nodes"]:
+                assert node["label"] in pages, (node, result["wiki_paths"])
+            (request,) = requests[before:]
+            sent = json.loads(request["body"])
+            assert request["path"] == "/v1/chat/completions", request["path"]
+            assert sent["model"] == "smoke-model", sent["model"]
+            assert text in sent["messages"][-1]["content"]
+            assert "Authorization" not in request["headers"], request["headers"]
+            assert not any(key in json.dumps(request) for key in HOSTED_KEYS.values())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Server down: nothing extracted, no hosted/`claude` fallback, failure reported.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed = sock.getsockname()[1]
+    stdout, stderr = run(
+        "ingest", "add", "--text", LOCAL_LLM_CASES["daily"][0], "--domain", "daily",
+        "--db-path", root / "local-down.db", "--no-wiki",
+        extra_env={**local, "MNEMOSYNE_LLM_BASE_URL": f"http://127.0.0.1:{closed}/v1"},
+        stderr=True,
+    )
+    result = json.loads(stdout)
+    assert (result["entities_added"], result["relations_added"]) == (0, 0), result
+    assert f"127.0.0.1:{closed} unreachable" in stderr, stderr
+    assert "claude" not in stderr.lower(), stderr
+    assert not any(key in stdout + stderr for key in HOSTED_KEYS.values())
+    return "daily+legal extraction via loopback server passed; server-down fails closed"
 
 
 def smoke(binary: Path, version: str) -> None:
@@ -22,15 +131,16 @@ def smoke(binary: Path, version: str) -> None:
         else:
             environment["PATH"] = "/usr/bin:/bin"
 
-        def run(*arguments, request=None, expected=0):
+        def run(*arguments, request=None, expected=0, extra_env=None, stderr=False):
             result = subprocess.run(
                 [str(binary), *map(str, arguments)],
                 input=None if request is None else json.dumps(request),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",  # OS error text in logs may use the console code page
                 cwd=root,
-                env=environment,
+                env={**environment, **(extra_env or {})},
                 timeout=60,
             )
             if result.returncode != expected:
@@ -38,6 +148,8 @@ def smoke(binary: Path, version: str) -> None:
                     f"{arguments}: exit {result.returncode}, expected {expected}\n"
                     f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
                 )
+            if stderr:
+                return result.stdout.strip(), result.stderr
             return result.stdout.strip()
 
         actual_version = run("--version")
@@ -120,12 +232,14 @@ def smoke(binary: Path, version: str) -> None:
         assert state["wiki_dirty"] is False, state
         text = (wiki / "index.md").read_text(encoding="utf-8")
         assert '"status": "planned"' in text and '"status": "stale"' not in text, text
+        local_llm = smoke_local_llm(run, root)
         print(
             json.dumps(
                 {
                     "version": actual_version,
                     "native_runtime": "passed",
                     "lifecycle": "A->B->A, stale rejection, wiki replacement passed",
+                    "local_llm": local_llm,
                     "state": state,
                 }
             )

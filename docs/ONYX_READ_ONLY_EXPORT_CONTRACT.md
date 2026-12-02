@@ -158,8 +158,9 @@ Local CLI routing and external provider use are separate gates:
 - Do not run real personal-document ingest or external export until the
   provider, retention behavior, and allowed data classification are explicitly
   approved for the deployment.
-- The LLM bridge honors `MNEMOSYNE_LLM`; otherwise it detects configured
-  provider credentials and falls back to the local `claude` CLI path. This
+- The LLM bridge honors `MNEMOSYNE_LLM`; otherwise a set `MNEMOSYNE_LLM_BASE_URL`
+  selects the local OpenAI-compatible provider (which never falls back), then
+  configured provider credentials, then the local `claude` CLI path. This
   fallback is current implementation behavior, not privacy approval; a
   deployment MUST explicitly approve every provider path before processing
   personal content. Provider selection MUST be recorded before processing
