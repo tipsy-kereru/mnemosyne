@@ -185,6 +185,21 @@ that was explicitly deferred to keep the cross-platform pipeline shippable.
 The size is reported per build but NOT gated in CI; the binary works
 (860-test suite green, `mnemosyne --help` + `mcp serve` smoke per platform).
 
+## Local LLM extraction
+
+The binaries bundle no LLM client library. For offline prose extraction, point
+them at a local OpenAI-compatible server (llama.cpp `llama-server`, Ollama,
+LM Studio):
+
+```bash
+MNEMOSYNE_LLM=local MNEMOSYNE_LLM_BASE_URL=http://127.0.0.1:8080/v1 \
+  mnemosyne ingest add --text "Angela owns the spring catalog." --domain daily
+```
+
+Settings: `MNEMOSYNE_LLM_BASE_URL`, `MNEMOSYNE_LLM_MODEL`,
+`MNEMOSYNE_LLM_API_KEY`, `MNEMOSYNE_LLM_TIMEOUT`. See the README section
+"Local LLM extraction (offline)".
+
 ## Man pages
 
 `docs/man/*.1` are regenerated on each release via `scripts/gen_manpages.py`
@@ -281,6 +296,8 @@ PowerShell profile):
 - `MNEMOSYNE_LOCK_DIR`
 - `MNEMOSYNE_CHAT_RETENTION_DAYS`
 - `MNEMOSYNE_LLM_MAX_TOKENS`
+- `MNEMOSYNE_LLM`, `MNEMOSYNE_LLM_BASE_URL`, `MNEMOSYNE_LLM_MODEL`,
+  `MNEMOSYNE_LLM_API_KEY`, `MNEMOSYNE_LLM_TIMEOUT`
 - `MNEMOSYNE_INSTALL_DIR`
 - `MNEMOSYNE_FORCE`
 
