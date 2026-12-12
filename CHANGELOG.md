@@ -5,6 +5,12 @@ All notable changes to the Mnemosyne Knowledge Graph project will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-12
+
+### Added
+- Optional `mnemosyne experience` commands, MCP tools and Claude/Codex edit capture. Recall existing project citations alongside private work records, scoped collaboration hints and evidence-backed recommendations without migrating old graphs or chats.
+- `mnemosyne graph view --app-project` enables Knowledge, Experience and Combined views with scoped collaboration summaries and evidence links. The default local graph view is unchanged.
+
 ## [0.14.0] - 2026-12-03
 
 ### Added
