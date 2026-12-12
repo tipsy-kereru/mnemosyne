@@ -260,6 +260,62 @@ mnemosyne wiki doctor
 | `mnemosyne-slack <subcommand>` | Manually collect and search public Slack channels (isolated store) |
 | `mnemosyne lifecycle <command>` | Versioned evidence, approved corrections, reversible visibility, and recovery |
 | `mnemosyne evidence <search\|freshness>` | Read-only, exact-scope, cited evidence search with a cache-freshness token |
+| `mnemosyne experience <record\|recall\|feedback\|withdraw>` | Opt-in, role-owned experience alongside existing citations |
+
+### Terminal graph explorer
+
+`mnemosyne graph view` retains the original local knowledge view. For a project-scoped
+explorer, run `mnemosyne graph view --mode combined --app-project demo --provider-config coder.json --collaborator reviewer`.
+Use the [provider configuration](docs/EVIDENCE_SEARCH_CONTRACT.md) or set
+`MNEMOSYNE_EXPERIENCE_PROVIDER_CONFIG`. Repeat `--collaborator` for each current peer.
+
+Click a mode or press `F1` (Knowledge), `F2` (Experience), `F3` (Combined). All three
+stay in the authorized scope. Experience shows owned steps and authorized summaries up
+to two hops away, grouped by `@role`. Combined adds `supported_by` links from owned
+steps to their current evidence. `/` searches names, agents, roles and outcomes;
+`Enter` selects a node and shows directed links. Views are snapshots: switching modes
+or pressing `F5` reloads data and checks access again. Denial closes the scoped view.
+
+### Agent experience (optional)
+
+Use a trusted [evidence provider file](docs/EVIDENCE_SEARCH_CONTRACT.md) per agent.
+`effective_caller` owns every step. Configure the same active grants for collaborators in
+each file, for the same app project and exact scope. Protect the configuration and both
+databases with local filesystem permissions. This API does not isolate clients with
+direct filesystem access. It never migrates the knowledge DB or assigns ownership to
+existing sessions, unscoped notes or wiki pages. Back up `<store>.experience.db` separately.
+
+```bash
+echo '{"app_project":"demo","task_id":"issue-41","segment_id":"edit-1","role":"developer","event_type":"patch","brief":"Repair cache invalidation","trigger":"cache change","recommendation":"Test grant revocation"}' | mnemosyne experience record - --provider-config coder.json
+mnemosyne experience recall --provider-config coder.json --app-project demo --query cache
+mnemosyne experience feedback --provider-config coder.json --app-project demo --id 'seg:...' --outcome success
+mnemosyne experience withdraw --provider-config coder.json --app-project demo --id 'seg:...'
+```
+
+`record` accepts a UTF-8 JSON file or `-`. Replaying an identical owner/task/segment
+is idempotent. Outcomes start `pending` unless supplied; only the owner may mark
+`success`, `failure`, `rejected` or withdraw a step (not physical erasure).
+Optional `entity_ids` bind experience to current, visible graph evidence. A changed or
+hidden entity invalidates the step. Private `raw` (up to 4096 characters) and `artifact_ref`
+are never shared. Treat `brief`, role, event type, outcome and optional trigger/recommendation
+as shareable with explicitly named `share_with` recipients. For example, a coder names
+`["reviewer"]`; the reviewer's step in the same task names `["coder"]` and links back with
+`"links":[{"type":"feedback","target":"seg:..."}]` using the actual returned ID.
+
+`recall` returns exact-scope citations (`knowledge`) separately from the owner's top two
+matching `segments`, related `hints`, and `insights`. Pass `--collaborator` once per
+active peer for shared context. `--role` narrows personal matches, `--hops 1|2` overrides
+adaptive depth, `--max-chars` limits experience cards (default 4096), and `--limit` caps
+knowledge results. Do not cache the combined response. Prefer current evidence over advice.
+Recommendations are recomputed from repeated successful condition/action pairs or typed
+transitions across at least two tasks. Shared rules require connected evidence for the
+named participants. Failures reduce confidence; evidence weight halves every 90 days.
+
+Set `MNEMOSYNE_EXPERIENCE_PROVIDER_CONFIG` to use the file by default and opt into
+`mnemosyne_experience_{record,recall,feedback,withdraw}` on an MCP server using that
+same graph. Setting `MNEMOSYNE_EXPERIENCE_PROJECT` as well enables private pending
+edit records in Claude/Codex hooks with a session ID, without recording tool bodies
+or replacing file sync. Reinstall previously materialized binary hooks to pick up the change.
 
 ### Source lifecycle API
 

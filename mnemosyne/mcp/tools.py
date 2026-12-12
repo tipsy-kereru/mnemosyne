@@ -18,6 +18,7 @@ non-destructive ``stale_plan`` / ``write_tombstones`` wiki maintainer path.
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -884,6 +885,10 @@ def build_tool_specs() -> List[ToolSpec]:
             handler=_wiki_prune,
         ),
     ]
+    if os.environ.get("MNEMOSYNE_EXPERIENCE_PROVIDER_CONFIG"):
+        from mnemosyne.experience.cli import tool_specs
+
+        specs.extend(tool_specs())
     return specs
 
 

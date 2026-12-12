@@ -56,6 +56,7 @@ class Cloud:
     anchors: dict[str, tuple[float, float, float]] = field(default_factory=dict)
     radius: float = 1.0  # distance of the farthest point from the origin
     by_degree: list[int] = field(default_factory=list)  # node indices, busiest first
+    step_details: dict[str, str] = field(default_factory=dict)
 
     def degree(self, i: int) -> int:
         return len(self.links[i])
@@ -399,6 +400,12 @@ def search(cloud: Cloud, query: str, focus_type: str | None = None) -> list[int]
         folded = name.casefold()
         if q in folded:
             tier = 0 if folded == q else 1 if folded.startswith(q) else 2
-            ranked.append((tier, -cloud.degree(i), folded, i))
+        elif cloud.ids[i] in cloud.step_details and (
+            q in cloud.step_details[cloud.ids[i]].casefold() or q in cloud.types[i].casefold()
+        ):
+            tier = 3
+        else:
+            continue
+        ranked.append((tier, -cloud.degree(i), folded, i))
     ranked.sort()
     return [i for *_, i in ranked]

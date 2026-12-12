@@ -230,6 +230,76 @@ mnemosyne wiki doctor
 | `mnemosyne mcp serve` | AI 에이전트 통합을 위한 MCP 서버 시작 |
 | `mnemosyne-slack <subcommand>` | 공개 Slack 채널 수동 수집 및 검색 (격리 저장소) |
 | `mnemosyne lifecycle <command>` | 출처 근거 교체, 승인된 정정·가시성 변경, 장애 복구 |
+| `mnemosyne experience <record\|recall\|feedback\|withdraw>` | 선택형 에이전트 작업 기록과 협업 경험 검색 |
+
+### 터미널 그래프 보기
+
+```bash
+mnemosyne graph view
+mnemosyne graph view --mode combined --app-project demo --provider-config coder.json --collaborator reviewer
+```
+
+첫 명령은 기존 지식 그래프를 그대로 엽니다. `--app-project`를 지정하면 세 화면
+모두 권한이 있는 해당 범위로 제한됩니다. `--provider-config` 대신
+`MNEMOSYNE_EXPERIENCE_PROVIDER_CONFIG`를 사용할 수 있습니다.
+
+- `F1` Knowledge: 프로젝트의 지식과 관계
+- `F2` Experience: 내 작업과 최대 두 단계까지 연결된 협업 요약. 참여자마다
+  `--collaborator`를 반복하세요. `@`는 역할입니다.
+- `F3` Combined: 내 작업에서 현재 유효한 `entity_ids` 근거로 `supported_by`를 표시합니다.
+
+상단 모드 버튼을 클릭해도 전환됩니다. `/`로 이름·에이전트·역할·결과를 검색하고,
+`Enter`로 노드를 선택하면 관계 방향을 볼 수 있습니다. 화면은 로드 당시의
+스냅샷입니다. 모드를 바꾸거나 `F5`를 누르면 권한과 데이터를 다시 읽으며,
+접근이 거부되면 종료합니다. 원문·파일 경로는 경험 화면에 표시하지 않습니다.
+
+### 기존 지식과 에이전트 경험 함께 쓰기
+
+기존 DB·세션·위키는 이관하지 않습니다. `experience record`는 그래프 옆의
+`<DB 파일명>.experience.db`에만 기록합니다. `experience recall`은 허가된
+프로젝트의 기존 인용(`knowledge`)과 본인 기록(`segments`), 관계 요약(`hints`),
+경험에서 얻은 권고(`insights`)를 구분해 반환합니다. 기존 대화를 임의로
+에이전트 소유로 바꾸거나 전역·상하위 범위로 검색을 넓히지 않습니다.
+
+[근거 검색 제공자 설정](docs/EVIDENCE_SEARCH_CONTRACT.md)을 사용합니다.
+신뢰하는 운영자가 에이전트마다 별도 설정 파일의 `effective_caller`를 지정하고,
+협업자 전원에게 같은 `app_project`와 `scope_id`의 유효한 권한을 부여하세요.
+설정 파일과 두 DB는 해당 로컬 서비스만 읽고 쓸 수 있게 보호하세요.
+파일에 직접 접근하는 사용자를 서로 격리하는 기능은 아닙니다.
+
+```bash
+# step.json은 아래 형식입니다. 파일 대신 - 로 표준 입력도 받습니다.
+mnemosyne experience record step.json --provider-config coder.json
+mnemosyne experience recall --app-project demo --query "캐시" --provider-config coder.json
+mnemosyne experience feedback --app-project demo --id "seg:..." --outcome success --provider-config coder.json
+mnemosyne experience withdraw --app-project demo --id "seg:..." --provider-config coder.json
+```
+
+```json
+{
+  "app_project": "demo", "task_id": "issue-41", "segment_id": "edit-1",
+  "role": "developer", "event_type": "patch", "brief": "캐시 갱신 조건 수정",
+  "trigger": "캐시 변경", "recommendation": "권한 철회 후에도 재검증한다"
+}
+```
+
+- `task_id`는 협업자가 공유하는 작업 ID입니다. 같은 소유자·작업·`segment_id`의
+  동일 입력은 중복 저장하지 않습니다. 결과는 기본 `pending`이며 소유자만
+  `success`, `failure`, `rejected`로 바꾸거나 철회할 수 있습니다. 철회는 물리 삭제가 아닙니다.
+- 기본은 비공개입니다. `share_with: ["reviewer"]`로 지정한 상대에게만 요약·역할·결과·
+  협업 규칙을 공유하세요. `raw`와 `artifact_ref`는 소유자에게만 반환됩니다.
+  검토자는 같은 작업에 `share_with: ["coder"]`와
+  `links: [{"type":"feedback","target":"seg:..."}]`를 사용해 앞선 기록에 연결합니다.
+  `target`은 앞서 반환된 실제 `id`입니다. 검색할 때 현재 협업자를
+  `--collaborator reviewer`로 지정하세요. 여러 명이면 옵션을 반복합니다.
+- `entity_ids`에 기존 근거 ID를 넣으면 근거가 변경·제외될 때 해당 경험도 검색에서 빠집니다.
+  두 개 이상 서로 다른 작업에서 성공한 조건·권고 또는 반복된 작업 관계만 권고 후보입니다.
+  실패와 오래된 근거는 가중치가 낮아집니다. 현재 근거가 과거 권고보다 우선합니다.
+- `MNEMOSYNE_EXPERIENCE_PROVIDER_CONFIG`를 서버 환경에 설정하면 같은 DB에서
+  `mnemosyne_experience_record`, `_recall`, `_feedback`, `_withdraw` 도구를 사용할 수 있습니다.
+  Claude·Codex 파일 편집 훅은 이 설정과 `MNEMOSYNE_EXPERIENCE_PROJECT`가 모두 있고
+  이벤트에 `session_id`가 있을 때만 도구명과 경로를 비공개 `pending`으로 남깁니다.
+  기존 파일 동기화는 유지됩니다. 바이너리로 설치한 이전 훅은 다시 설치해야 합니다.
 
 ### 출처 생명주기 계약
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+
 from rich.color import Color
 from rich.segment import Segment
 from rich.style import Style
@@ -13,7 +16,7 @@ from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Button, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from mnemosyne.graph.cloud import Camera, Cloud, Frame, pick, render, search
@@ -137,17 +140,26 @@ class CloudView(Widget, can_focus=True):
         self.zoom(1 / 1.15)
 
 
-class GraphViewApp(App):
+class GraphViewApp(App[str | None]):
     TITLE = "mnemosyne graph view"
     CSS = """
     Screen { background: #07080c; }
     #panel { width: 46; padding: 0 1; border-left: solid #2a2d36; }
+    #modes { height: 1; margin-bottom: 1; }
+    #modes Button { width: 1fr; min-width: 0; height: 1; padding: 0; border: none; }
+    #modes #experience { width: 15; }
+    #modes Button.current { color: #07080c; background: #81c7f5; text-style: bold; }
+    #modes Button:focus { text-style: underline bold; }
     #search { margin-top: 1; }
     #results { height: 1fr; min-height: 4; background: #07080c; }
     #detail { height: auto; max-height: 12; }
     """
     BINDINGS = [
         Binding("q", "quit", "Quit"),
+        Binding("f1", "show_graph('knowledge')", "Knowledge", priority=True),
+        Binding("f2", "show_graph('experience')", "Experience", priority=True),
+        Binding("f3", "show_graph('combined')", "Combined", priority=True),
+        Binding("f5", "show_graph", "Reload", priority=True),
         Binding("space", "spin", "Spin"),
         Binding("left", "rotate(-0.15, 0)", show=False),
         Binding("right", "rotate(0.15, 0)", show=False),
@@ -161,9 +173,12 @@ class GraphViewApp(App):
         Binding("escape", "clear", priority=True, show=False),
     ]
 
-    def __init__(self, cloud: Cloud) -> None:
+    def __init__(self, cloud: Cloud, *, mode: str = "knowledge",
+                 loader: Callable[[str], Cloud] | None = None) -> None:
         super().__init__()
         self.cloud = cloud
+        self.graph_mode = mode
+        self._load_graph = loader
         self.view = CloudView(cloud)
         self._listed_type: str | None = None  # type filter the entity list was built for
 
@@ -171,12 +186,19 @@ class GraphViewApp(App):
         with Horizontal():
             yield self.view
             with Vertical(id="panel"):
+                if self._load_graph:
+                    with Horizontal(id="modes"):
+                        for key, mode in enumerate(("knowledge", "experience", "combined"), 1):
+                            yield Button(f"F{key} {mode.title()}", id=mode,
+                                         classes="current" if mode == self.graph_mode else "")
                 yield Static(id="summary")
-                yield Input(placeholder="/ search entity names", id="search")
+                prompt = "/ search name, agent, role, outcome" if self._load_graph else "/ search entity names"
+                yield Input(placeholder=prompt, id="search")
                 yield Static(id="results-title")
                 yield OptionList(id="results")
                 yield Static(id="detail")
-                yield Static(Text(HELP, style="dim"), id="help")
+                help_text = "F5 reload   @ agent role\n" + HELP if self._load_graph else HELP
+                yield Static(Text(help_text, style="dim"), id="help")
 
     def on_mount(self) -> None:
         self.view.focus()
@@ -184,6 +206,32 @@ class GraphViewApp(App):
         self._refresh_results()
 
     # -- actions --------------------------------------------------------------
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        await self.action_show_graph(event.button.id)
+
+    async def action_show_graph(self, mode: str | None = None) -> None:
+        if self._load_graph is None:
+            return
+        from mnemosyne.experience.graph import ProjectViewError
+
+        mode = mode or self.graph_mode
+        try:
+            cloud = await asyncio.to_thread(self._load_graph, mode)
+        except ProjectViewError as exc:
+            # Do not leave the last authorized snapshot visible after a denial.
+            self.exit(str(exc))
+            return
+        self.graph_mode = mode
+        for button in self.query("#modes Button"):
+            button.set_class(button.id == mode, "current")
+        self.view.focus()
+        self.cloud = self.view.cloud = cloud
+        self.view.selected = self.view.focus_type = None
+        self.query_one("#search", Input).value = ""
+        self._refresh_results()
+        self._update_panel()
+        self.view.redraw()
 
     def action_spin(self) -> None:
         self.view.spin = not self.view.spin
@@ -242,7 +290,14 @@ class GraphViewApp(App):
         self.query_one("#results", OptionList).set_options(options)
         self._listed_type = focus_type
 
-        title = f"{len(matches):,} {'matches' if query.strip() else 'entities'}"
+        count = len(matches)
+        if query.strip():
+            noun = "match" if count == 1 else "matches"
+        elif self._load_graph:
+            noun = "node" if count == 1 else "nodes"
+        else:
+            noun = "entity" if count == 1 else "entities"
+        title = f"{count:,} {noun}"
         title += f" · {focus_type or 'all types'}"
         if len(matches) > MAX_RESULTS_LISTED:
             title += f" · first {MAX_RESULTS_LISTED}"
@@ -260,9 +315,11 @@ class GraphViewApp(App):
 
     def _update_panel(self) -> None:
         cloud, view = self.cloud, self.view
-        summary = Text()
-        summary.append("Mnemosyne graph\n", style="bold")
-        summary.append(f"{len(cloud.ids):,} nodes · {cloud.edge_count:,} edges", style="dim")
+        title = f"Mnemosyne · {self.graph_mode.title()}" if self._load_graph else "Mnemosyne graph"
+        summary = Text(title + "\n", style="bold")
+        node_label = "node" if len(cloud.ids) == 1 else "nodes"
+        edge_label = "edge" if cloud.edge_count == 1 else "edges"
+        summary.append(f"{len(cloud.ids):,} {node_label} · {cloud.edge_count:,} {edge_label}", style="dim")
         for k, t in enumerate(cloud.type_order):  # two legend columns
             focused = view.focus_type == t
             dimmed = view.focus_type is not None and not focused
@@ -272,7 +329,8 @@ class GraphViewApp(App):
             count = f" {t[:10]:<10}{cloud.type_counts[t]:>7,}"
             summary.append(count, style="dim" if dimmed else "")
         if not cloud.ids:
-            summary.append("\n(empty graph)", style="dim")
+            empty = "No visible experience yet" if self.graph_mode == "experience" else "(empty graph)"
+            summary.append("\n" + empty, style="dim")
         self.query_one("#summary", Static).update(summary)
 
         detail = Text()
@@ -280,8 +338,13 @@ class GraphViewApp(App):
         if i is None:
             detail.append("click a point or pick from the list", style="dim")
         else:
-            detail.append(f"{cloud.names[i]}\n", style="bold")
-            detail.append(f"{cloud.types[i]} · {cloud.degree(i)} links", style="dim")
+            name = Text(cloud.names[i], style="bold")
+            if cloud.ids[i] in cloud.step_details:
+                name.truncate(PANEL_TEXT_WIDTH, overflow="ellipsis")
+                name.append("\n" + cloud.step_details[cloud.ids[i]], style="none")
+            detail.append_text(name)
+            link_label = "link" if cloud.degree(i) == 1 else "links"
+            detail.append(f"\n{cloud.types[i]} · {cloud.degree(i)} {link_label}", style="dim")
             for j, relation, outgoing in cloud.links[i][:MAX_NEIGHBORS_LISTED]:
                 line = Text("→ " if outgoing else "← ", style="dim")
                 line.append(f"{relation} · ")
@@ -295,5 +358,8 @@ class GraphViewApp(App):
         self.query_one("#detail", Static).update(detail)
 
 
-def run(cloud: Cloud) -> None:
-    GraphViewApp(cloud).run()
+def run(cloud: Cloud, *, mode: str = "knowledge",
+        loader: Callable[[str], Cloud] | None = None) -> None:
+    error = GraphViewApp(cloud, mode=mode, loader=loader).run()
+    if error:
+        raise SystemExit(error)

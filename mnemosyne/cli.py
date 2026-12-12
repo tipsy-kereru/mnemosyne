@@ -775,7 +775,18 @@ def build_parser() -> argparse.ArgumentParser:
         description="Explore the knowledge graph as a rotating 3D point cloud in the terminal.",
     )
     graph_view.add_argument(
-        "--db-path", default=None, help="KnowledgeGraph DB path (default: auto-resolve)"
+        "--db-path", default=None, help="Graph DB path (must match provider in a project view)"
+    )
+    graph_view.add_argument(
+        "--mode", choices=("knowledge", "experience", "combined"), default="knowledge",
+        help="Initial view. Experience and combined require --app-project.",
+    )
+    graph_view.add_argument("--app-project", help="Enable scoped graph switching (F1/F2/F3)")
+    graph_view.add_argument(
+        "--provider-config", help="Trusted file (default: $MNEMOSYNE_EXPERIENCE_PROVIDER_CONFIG)"
+    )
+    graph_view.add_argument(
+        "--collaborator", action="append", default=[], help="Current collaborator (repeatable)"
     )
     graph_view.set_defaults(func=_run_graph_view, group="graph", verb="view")
 
@@ -807,6 +818,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     from mnemosyne.evidence.cli import register_parser as register_evidence_parser
     register_evidence_parser(subparsers)
+
+    from mnemosyne.experience.cli import register_parser as register_experience_parser
+    register_experience_parser(subparsers)
 
     # -- serve group --
     serve = _new_parser(
@@ -1512,9 +1526,34 @@ def _run_graph_path(args):
 
 def _run_graph_view(args):
     """Execute ``mnemosyne graph view`` (Textual point-cloud explorer)."""
+    if args.app_project is None and (
+        args.mode != "knowledge" or args.provider_config is not None or args.collaborator
+    ):
+        raise SystemExit("graph view: --app-project is required for scoped views")
+
     from mnemosyne.graph.cloud import load_cloud
     from mnemosyne.graph.knowledge_graph import KnowledgeGraph
     from mnemosyne.graph.view import run
+
+    if args.app_project is not None:
+        import os
+        from functools import partial
+
+        from mnemosyne.experience import PROVIDER_ENV
+        from mnemosyne.experience.graph import ProjectViewError, load_project_cloud
+
+        loader = partial(
+            load_project_cloud, app_project=args.app_project,
+            provider_config=args.provider_config if args.provider_config is not None
+            else os.environ.get(PROVIDER_ENV),
+            collaborators=args.collaborator, expected_store=args.db_path,
+        )
+        try:
+            cloud = loader(args.mode)
+        except ProjectViewError as exc:
+            raise SystemExit(str(exc)) from None
+        run(cloud, mode=args.mode, loader=loader)
+        return
 
     kg = KnowledgeGraph(args.db_path)
     try:
