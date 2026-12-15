@@ -18,6 +18,20 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import mnemosyne_core as _native
+except ModuleNotFoundError as exc:
+    if exc.name != "mnemosyne_core":
+        raise
+    _native = None
+
+if getattr(_native, "LIFECYCLE_FORMAT", None) != 1:
+    _native = None
+elif getattr(_native, "SQLITE_DRIVER_FORMAT", None) == 1 and not hasattr(
+    sqlite3.Connection, "enable_load_extension"
+):
+    _native = None
+
 
 class LifecycleError(ValueError):
     """A lifecycle precondition failed; no partial mutation was committed."""
@@ -157,7 +171,7 @@ class LifecycleStore:
     def __init__(self, kg):
         self.kg = kg
         self.conn = kg.conn
-        self.lock = writer_lock(kg.db_path)
+        self.lock = kg._writer_lock
 
     def status(self):
         row = self.conn.execute(
@@ -220,9 +234,15 @@ class LifecycleStore:
             self.conn.execute("PRAGMA synchronous=FULL")
             try:
                 self.conn.execute("BEGIN IMMEDIATE")
-                self.conn.execute("UPDATE lifecycle_state SET writing=1 WHERE id=1")
+                if self.conn.execute(
+                    "UPDATE lifecycle_state SET writing=1 WHERE id=1 AND writing=0"
+                ).rowcount != 1:
+                    raise LifecycleError("invalid lifecycle writing gate")
                 yield
-                self.conn.execute("UPDATE lifecycle_state SET writing=0 WHERE id=1")
+                if self.conn.execute(
+                    "UPDATE lifecycle_state SET writing=0 WHERE id=1 AND writing=1"
+                ).rowcount != 1:
+                    raise LifecycleError("invalid lifecycle writing gate")
                 self.conn.commit()
             except BaseException:
                 self.conn.rollback()
@@ -241,9 +261,28 @@ class LifecycleStore:
             raise LifecycleError("request must be an object")
         # Validate JSON before opening a transaction, including nonfinite numbers.
         try:
-            request = json.loads(_json(request))
+            canonical = _json(request)
         except (ValueError, TypeError) as exc:
             raise LifecycleError("request must contain finite JSON values") from exc
+        if _native is not None:
+            with self.lock:
+                cached = self.kg._nx_graph is not None
+                current = cached and self.kg._nx_changes == self.conn.total_changes
+                projection = getattr(_native, "PROJECTION_FORMAT", None)
+                try:
+                    if projection == 3:
+                        response = _native.lifecycle_apply(self.conn, canonical, emit_delta=cached)
+                    else:
+                        response = _native.lifecycle_apply(self.conn, canonical)
+                    result = json.loads(response)
+                except ValueError as exc:
+                    raise LifecycleError(str(exc)) from exc
+                if cached and request["action"] in {"replace", "delete", "execute"} and result["status"] != "duplicate":
+                    self.kg._refresh_projection(projection if current else None)
+                elif current:
+                    self.kg._nx_changes = self.conn.total_changes
+                return result
+        request = json.loads(canonical)
         action = _text(request, "action")
         handlers = {
             "observe": self._observe,
@@ -280,7 +319,7 @@ class LifecycleStore:
                     "INSERT INTO lifecycle_jobs VALUES (?,?,?,?)",
                     (job_id, digest, _json(result), _now()),
                 )
-        self.kg.nx_graph = self.kg._build_networkx()
+        # The Python writer has no delta. nx_graph detects the commit via total_changes.
         return result
 
     def _bump(self, *, dirty=True):
@@ -304,6 +343,12 @@ class LifecycleStore:
             _text(req, key)
         return {key: req[key] for key in _TOKEN}
 
+    def _validate_scope(self, scope):
+        if scope is not None and self.conn.execute(
+            "SELECT 1 FROM scopes WHERE id=? AND source_channel='work-slack'", (scope,)
+        ).fetchone():
+            raise LifecycleError("isolated scope cannot enter lifecycle graph")
+
     def _observe(self, req):
         sid = _text(req, "source_id")
         if sid.startswith("legacy:"):
@@ -319,6 +364,7 @@ class LifecycleStore:
         scope = req.get("scope_id")
         if scope is not None and (not isinstance(scope, str) or not scope):
             raise LifecycleError("scope_id must be null or a nonempty string")
+        self._validate_scope(scope)
         prior = self.conn.execute(
             "SELECT * FROM lifecycle_sources WHERE source_id=?", (sid,)
         ).fetchone()
@@ -355,6 +401,7 @@ class LifecycleStore:
 
     def _fence(self, req):
         source = self._source(_text(req, "source_id"))
+        self._validate_scope(source["scope_id"])
         token = self._validate_token(req)
         if any(source[k] != v for k, v in token.items()):
             raise LifecycleError("stale extraction: source or processing rules changed")
@@ -527,9 +574,13 @@ class LifecycleStore:
         if row:
             return row["scope_id"]
         table = "entities" if kind == "entity" else "relations"
-        row = self.conn.execute(f"SELECT scope_id FROM {table} WHERE id=?", (identity,)).fetchone()
+        row = self.conn.execute(
+            f"SELECT scope_id,source_channel FROM {table} WHERE id=?", (identity,)
+        ).fetchone()
         if row is None:
             raise LifecycleError("unknown target")
+        if row["source_channel"] == "work-slack":
+            raise LifecycleError("isolated source channel cannot enter lifecycle graph")
         return row["scope_id"]
 
     def _validate_change(self, change):
@@ -545,6 +596,7 @@ class LifecycleStore:
         kind, identity = _text(change, "target_kind"), _text(change, "target_id")
         if "scope_id" not in change or change["scope_id"] != self._target_scope(kind, identity):
             raise LifecycleError("approval scope does not match target")
+        self._validate_scope(change["scope_id"])
         if action == "revise-note":
             if kind != "source" or self._source(identity)["kind"] != "user-note":
                 raise LifecycleError("revise-note must target a user-authored source")

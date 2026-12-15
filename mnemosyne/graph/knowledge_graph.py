@@ -1,30 +1,24 @@
 """
 Knowledge Graph Database
-SQLite + NetworkX for temporal knowledge graph storage and querying
+SQLite storage with an on-demand NetworkX compatibility graph.
 """
+
+from __future__ import annotations
 
 import json
 import logging
 import sqlite3
 from pathlib import Path
 from mnemosyne.timestamps import utc_now_iso
-from typing import Dict, List, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass, field
-import networkx as nx
-from functools import wraps
 
+if TYPE_CHECKING:
+    import networkx as nx
 
-def _serialized_write(method):
-    """Share the lifecycle writer lock with legacy graph mutation entry points."""
-    @wraps(method)
-    def wrapped(self, *args, **kwargs):
-        from mnemosyne.graph.lifecycle import LifecycleStore, writer_lock
-        with writer_lock(self.db_path):
-            record = args[0] if args else kwargs.get("entity", kwargs.get("relation"))
-            kind = "entity" if "entity" in method.__name__ else "relation"
-            LifecycleStore(self).assert_unmanaged(kind, record.id)
-            return method(self, *args, **kwargs)
-    return wrapped
+from mnemosyne._topology import connected_components, shortest_path
+from mnemosyne.graph import lifecycle
+from mnemosyne.graph.hash_sync import compute_content_hash, should_skip
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +96,7 @@ class Relation:
 
 class KnowledgeGraph:
     """
-    Temporal knowledge graph with SQLite persistence and NetworkX analysis
+    Temporal knowledge graph with SQLite persistence and optional NetworkX export
     """
 
     def __init__(self, db_path: Optional[str] = None, synchronous: str = "NORMAL"):
@@ -121,8 +115,17 @@ class KnowledgeGraph:
 
         self._synchronous = synchronous.upper()
         self.conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+        if getattr(lifecycle._native, "SQLITE_DRIVER_FORMAT", None) == 1:
+            try:
+                self._statement_cache = lifecycle._native.install_sqlite_driver(self.conn)
+            except BaseException:
+                self.conn.close()
+                raise
+        self._read_graph = (
+            lifecycle._native.read_graph
+            if getattr(lifecycle._native, "GRAPH_READ_FORMAT", None) == 1 else None
+        )
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute(f"PRAGMA synchronous={self._synchronous}")
 
         # Connection pool for concurrent read access (Tier 2 hardening).
@@ -130,18 +133,39 @@ class KnowledgeGraph:
         from mnemosyne.graph.connection_pool import ConnectionPool
         self._pool = ConnectionPool(self.db_path, synchronous=self._synchronous)
 
-        from mnemosyne.graph.lifecycle import (
-            init_lifecycle_schema, prepare_lifecycle_backup, writer_lock,
-        )
-        with writer_lock(self.db_path):
-            self.lifecycle_backup_path = prepare_lifecycle_backup(self.conn, self.db_path)
-            self._init_db()
-            init_lifecycle_schema(self.conn, self.db_path)
-        self.nx_graph = self._build_networkx()
+        self._writer_lock = lifecycle.writer_lock(self.db_path)
+        with self._writer_lock:
+            try:
+                migrate = getattr(lifecycle._native, "GRAPH_MIGRATION_FORMAT", None) == 1 and self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entities' "
+                    "AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name='lifecycle_state')"
+                ).fetchone()
+                if migrate:
+                    try:
+                        self.lifecycle_backup_path = lifecycle._native.migrate_graph(self.conn)
+                    except ValueError as exc:
+                        raise lifecycle.LifecycleError(str(exc)) from exc
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                if migrate:
+                    self._init_application_schema()
+                else:
+                    self.lifecycle_backup_path = lifecycle.prepare_lifecycle_backup(self.conn, self.db_path)
+                    self._init_db()
+                    lifecycle.init_lifecycle_schema(self.conn, self.db_path)
+            except BaseException:
+                self.close()
+                raise
+        self._nx_graph: Optional[nx.DiGraph] = None
+        self._nx_changes = None
+        self._nx_data_version = None
 
         # Wire ScopeManager after DB is initialized
         from mnemosyne.graph.scope_manager import ScopeManager
-        self.scope_manager = ScopeManager(self.conn)
+        self._registry = (
+            lifecycle._native.graph_registry
+            if getattr(lifecycle._native, "GRAPH_REGISTRY_FORMAT", None) == 1 else None
+        )
+        self.scope_manager = ScopeManager(self.conn, registry=self._registry, writer_lock=self._writer_lock)
 
     def _init_db(self):
         """Initialize database schema with session support"""
@@ -291,7 +315,9 @@ class KnowledgeGraph:
         # degrades gracefully when FTS5 is unavailable.
         from mnemosyne.graph.fts import create_entity_fts
         create_entity_fts(self.conn)
+        self._init_application_schema()
 
+    def _init_application_schema(self):
         # SPEC-LONGDOC-001 REQ-LD-003: page-index style long-doc tree tables.
         # Additive, idempotent (guarded by sqlite_master existence checks),
         # no ALTER, no backfill. See mnemosyne/graph/longdoc_schema.py.
@@ -316,143 +342,108 @@ class KnowledgeGraph:
         result = cursor.execute(f"PRAGMA table_info({table_name})").fetchall()
         return [row['name'] for row in result]
 
+    @property
+    def nx_graph(self) -> nx.DiGraph:
+        """Unfiltered compatibility view. Use query() for visibility-scoped reads."""
+        with self._writer_lock:
+            if self.conn.in_transaction:
+                # Never publish a caller's uncommitted rows into the shared cache.
+                return self._build_networkx()
+            if (
+                self._nx_graph is None
+                or self._nx_changes != self.conn.total_changes
+                or self._nx_data_version != self.conn.execute("PRAGMA data_version").fetchone()[0]
+            ):
+                self._refresh_projection(None)
+            return self._nx_graph
+
     def _build_networkx(self) -> nx.DiGraph:
-        """Build NetworkX graph from database"""
-        G: nx.DiGraph = nx.DiGraph()
+        """Build the optional compatibility view from the database."""
+        try:
+            import networkx as nx
+        except ModuleNotFoundError as exc:
+            if exc.name != "networkx":
+                raise
+            raise ModuleNotFoundError(
+                'kg.nx_graph requires NetworkX. Install with pip install "mnemosyne-kg[networkx]".',
+                name="networkx",
+            ) from exc
+
+        G = nx.DiGraph()
 
         cursor = self.conn.cursor()
 
-        # Add entities as nodes
         for row in cursor.execute('SELECT id, type, name, properties, scope_id, source_channel FROM entities'):
-            G.add_node(
-                row['id'],
-                type=row['type'],
-                name=row['name'],
-                properties=json.loads(row['properties'] or '{}'),
-                scope_id=row['scope_id'] if 'scope_id' in row.keys() else None,
-                source_channel=row['source_channel'] if 'source_channel' in row.keys() else 'legacy'
-            )
-
-        # Add relations as edges
-        for row in cursor.execute('SELECT source_id, target_id, relation_type, properties, scope_id, source_channel FROM relations'):
-            G.add_edge(
-                row['source_id'],
-                row['target_id'],
-                relation_type=row['relation_type'],
-                properties=json.loads(row['properties'] or '{}'),
-                scope_id=row['scope_id'] if 'scope_id' in row.keys() else None,
-                source_channel=row['source_channel'] if 'source_channel' in row.keys() else 'legacy'
-            )
-
+            self._set_node(G, row)
+        for row in cursor.execute('SELECT source_id, target_id, relation_type, properties, scope_id, source_channel FROM relations ORDER BY rowid'):
+            self._set_edge(G, row)
         return G
 
-    @_serialized_write
+    @staticmethod
+    def _set_node(graph, row):
+        graph.add_node(
+            row["id"], type=row["type"], name=row["name"],
+            properties=json.loads(row["properties"] or "{}"),
+            scope_id=row["scope_id"], source_channel=row["source_channel"],
+        )
+
+    @staticmethod
+    def _set_edge(graph, row):
+        graph.add_edge(
+            row["source_id"], row["target_id"], relation_type=row["relation_type"],
+            properties=json.loads(row["properties"] or "{}"),
+            scope_id=row["scope_id"], source_channel=row["source_channel"],
+        )
+
+    def _refresh_projection(self, projection_format):
+        """Apply the committed delta only to its matching in-memory snapshot."""
+        self.conn.execute("BEGIN")
+        try:
+            version = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if (
+                projection_format not in (1, 2, 3)
+                or self._nx_data_version != version
+                or (projection_format in (2, 3) and self.conn.execute(
+                    "SELECT 1 FROM temp.lifecycle_projection_delta WHERE kind='full'"
+                ).fetchone())
+            ):
+                self._nx_graph = self._build_networkx()
+            else:
+                graph = self._nx_graph
+                for row in self.conn.execute("""
+                    SELECT d.first,e.id,e.type,e.name,e.properties,e.scope_id,e.source_channel
+                    FROM temp.lifecycle_projection_delta d LEFT JOIN entities e ON e.id=d.first
+                    WHERE d.kind='node'"""):
+                    if row["id"] is not None:
+                        self._set_node(graph, row)
+                    elif row["first"] in graph:
+                        graph.remove_node(row["first"])
+                # DiGraph keeps only the last row for each directed pair. If
+                # one parallel relation disappears, expose its predecessor.
+                for row in self.conn.execute("""
+                    SELECT d.first,d.second,r.source_id,r.target_id,r.relation_type,r.properties,
+                           r.scope_id,r.source_channel
+                    FROM temp.lifecycle_projection_delta d LEFT JOIN relations r ON r.rowid=(
+                        SELECT rowid FROM relations WHERE source_id=d.first AND target_id=d.second
+                        ORDER BY rowid DESC LIMIT 1)
+                    WHERE d.kind='edge'"""):
+                    if row["source_id"] is not None:
+                        self._set_edge(graph, row)
+                    elif graph.has_edge(row["first"], row["second"]):
+                        graph.remove_edge(row["first"], row["second"])
+            self._nx_data_version = version
+            self._nx_changes = self.conn.total_changes
+        finally:
+            self.conn.rollback()
+
     def add_entity(self, entity: Entity, scope_id: Optional[str] = None,
                    source_channel: str = 'legacy') -> Entity:
-        """Add a new entity to the graph"""
-        cursor = self.conn.cursor()
-        now = utc_now_iso()
+        return self._save_record(entity, True, scope_id, source_channel)
 
-        entity.created_at = now
-        entity.updated_at = now
-        entity.version = 1
-        entity.scope_id = scope_id
-        entity.source_channel = source_channel
-
-        try:
-            cursor.execute('''
-                INSERT INTO entities (id, type, name, properties, created_at, updated_at, version, scope_id, source_channel)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                entity.id,
-                entity.type,
-                entity.name,
-                json.dumps(entity.properties),
-                entity.created_at,
-                entity.updated_at,
-                entity.version,
-                entity.scope_id,
-                entity.source_channel
-            ))
-
-            # Record history
-            cursor.execute('''
-                INSERT INTO entity_history (entity_id, type, name, properties, changed_at, change_type, version)
-                VALUES (?, ?, ?, ?, ?, 'created', ?)
-            ''', (
-                entity.id,
-                entity.type,
-                entity.name,
-                json.dumps(entity.properties),
-                now,
-                entity.version
-            ))
-
-            self.conn.commit()
-        except sqlite3.Error:
-            logger.error("Failed to add entity %s (%s)", entity.id, entity.type)
-            raise
-
-        self.nx_graph.add_node(
-            entity.id,
-            type=entity.type,
-            name=entity.name,
-            properties=entity.properties,
-            scope_id=entity.scope_id,
-            source_channel=entity.source_channel
-        )
-        logger.info("Added entity %s:%s (%s)", entity.type, entity.name, entity.id)
-        logger.debug("Entity %s created with scope_id=%s, channel=%s", entity.id, entity.scope_id, entity.source_channel)
-
-        return entity
-
-    @_serialized_write
     def add_relation(self, relation: Relation, scope_id: Optional[str] = None,
                      source_channel: str = 'legacy') -> Relation:
-        """Add a new relation to the graph"""
-        cursor = self.conn.cursor()
-        now = utc_now_iso()
+        return self._save_record(relation, True, scope_id, source_channel)
 
-        relation.created_at = now
-        relation.version = 1
-        relation.scope_id = scope_id
-        relation.source_channel = source_channel
-
-        try:
-            cursor.execute('''
-                INSERT INTO relations (id, source_id, target_id, relation_type, properties, created_at, version, scope_id, source_channel)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                relation.id,
-                relation.source_id,
-                relation.target_id,
-                relation.relation_type,
-                json.dumps(relation.properties),
-                relation.created_at,
-                relation.version,
-                relation.scope_id,
-                relation.source_channel
-            ))
-
-            self.conn.commit()
-        except sqlite3.Error:
-            logger.error("Failed to add relation %s: %s -> %s", relation.relation_type, relation.source_id, relation.target_id)
-            raise
-
-        self.nx_graph.add_edge(
-            relation.source_id,
-            relation.target_id,
-            relation_type=relation.relation_type,
-            properties=relation.properties,
-            scope_id=relation.scope_id,
-            source_channel=relation.source_channel
-        )
-        logger.info("Added relation %s: %s -> %s", relation.relation_type, relation.source_id, relation.target_id)
-        logger.debug("Relation %s created with scope_id=%s, channel=%s", relation.id, relation.scope_id, relation.source_channel)
-
-        return relation
-
-    @_serialized_write
     def update_entity(
         self,
         entity: Entity,
@@ -460,186 +451,142 @@ class KnowledgeGraph:
         skip_if_unchanged: bool = False,
         source_content: Optional[str] = None,
     ) -> Entity:
-        """Update an existing entity and append temporal history.
-
-        SPEC-HEADROOM-001 REQ-007: when ``skip_if_unchanged`` is True and
-        ``source_content`` is provided, the SHA-256 of ``source_content`` is
-        compared to the stored ``content_hash``. On equality the UPDATE and
-        the ``entity_history`` append are both skipped (no write emitted) and
-        the existing entity is returned unchanged. The fast path is opt-in so
-        existing callers that expect a write on every call are unaffected.
-        """
-        cursor = self.conn.cursor()
-        existing = self.get_entity(entity.id)
-        if existing is None:
-            raise KeyError(f"Entity not found: {entity.id}")
-
-        # SPEC-HEADROOM-001 REQ-007: opt-in skip-unchanged fast path.
-        if skip_if_unchanged and source_content is not None:
-            from mnemosyne.graph.hash_sync import compute_content_hash, should_skip
-
-            new_hash = compute_content_hash(source_content)
-            stored_hash_row = cursor.execute(
-                "SELECT content_hash FROM entities WHERE id = ?", (entity.id,)
-            ).fetchone()
-            stored_hash = stored_hash_row["content_hash"] if stored_hash_row else None
-            if should_skip(stored_hash=stored_hash, new_hash=new_hash):
-                logger.debug(
-                    "Skipping unchanged entity %s (content_hash match)", entity.id
-                )
-                return existing
-
-        now = utc_now_iso()
-        entity.created_at = existing.created_at
-        entity.updated_at = now
-        entity.version = existing.version + 1
-        entity.scope_id = entity.scope_id if entity.scope_id is not None else existing.scope_id
-        entity.source_channel = source_channel or entity.source_channel or existing.source_channel
-
-        # SPEC-HEADROOM-001 REQ-007: persist content_hash when the caller
-        # supplied source_content, so the next call can skip.
-        new_content_hash: Optional[str] = None
-        if source_content is not None:
-            from mnemosyne.graph.hash_sync import compute_content_hash
-
-            new_content_hash = compute_content_hash(source_content)
-
-        cursor.execute('''
-            UPDATE entities
-            SET type = ?, name = ?, properties = ?, updated_at = ?, version = ?,
-                scope_id = ?, source_channel = ?, content_hash = COALESCE(?, content_hash)
-            WHERE id = ?
-        ''', (
-            entity.type,
-            entity.name,
-            json.dumps(entity.properties),
-            entity.updated_at,
-            entity.version,
-            entity.scope_id,
-            entity.source_channel,
-            new_content_hash,
-            entity.id,
-        ))
-        cursor.execute('''
-            INSERT INTO entity_history (entity_id, type, name, properties, changed_at, change_type, version)
-            VALUES (?, ?, ?, ?, ?, 'updated', ?)
-        ''', (
-            entity.id,
-            entity.type,
-            entity.name,
-            json.dumps(entity.properties),
-            now,
-            entity.version,
-        ))
-        self.conn.commit()
-
-        self.nx_graph.add_node(
-            entity.id,
-            type=entity.type,
-            name=entity.name,
-            properties=entity.properties,
-            scope_id=entity.scope_id,
-            source_channel=entity.source_channel,
-        )
-        return entity
-
-    def get_relation(self, relation_id: str) -> Optional[Relation]:
-        """Get relation by ID."""
-        row = self.conn.execute(
-            'SELECT * FROM relations WHERE id = ?', (relation_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        return Relation(
-            id=row['id'],
-            source_id=row['source_id'],
-            target_id=row['target_id'],
-            relation_type=row['relation_type'],
-            properties=json.loads(row['properties'] or '{}'),
-            created_at=row['created_at'],
-            version=row['version'],
-            scope_id=row['scope_id'] if 'scope_id' in row.keys() else None,
-            source_channel=row['source_channel'] if 'source_channel' in row.keys() else 'legacy',
+        """Append history unless the caller opts into skipping an identical content hash."""
+        content_hash = compute_content_hash(source_content) if source_content is not None else None
+        return self._save_record(
+            entity, False, entity.scope_id, source_channel or entity.source_channel,
+            content_hash, skip_if_unchanged,
         )
 
-    @_serialized_write
     def update_relation(
         self, relation: Relation, source_channel: Optional[str] = None
     ) -> Relation:
         """Update relation metadata without changing endpoints/type."""
-        existing = self.get_relation(relation.id)
-        if existing is None:
-            raise KeyError(f"Relation not found: {relation.id}")
-
-        relation.created_at = existing.created_at
-        relation.version = existing.version + 1
-        relation.scope_id = relation.scope_id if relation.scope_id is not None else existing.scope_id
-        relation.source_channel = source_channel or relation.source_channel or existing.source_channel
-        self.conn.execute('''
-            UPDATE relations
-            SET properties = ?, version = ?, scope_id = ?, source_channel = ?
-            WHERE id = ?
-        ''', (
-            json.dumps(relation.properties),
-            relation.version,
-            relation.scope_id,
-            relation.source_channel,
-            relation.id,
-        ))
-        self.conn.commit()
-        self.nx_graph.add_edge(
-            relation.source_id,
-            relation.target_id,
-            relation_type=relation.relation_type,
-            properties=relation.properties,
-            scope_id=relation.scope_id,
-            source_channel=relation.source_channel,
+        return self._save_record(
+            relation, False, relation.scope_id, source_channel or relation.source_channel,
         )
-        return relation
+
+    def _save_record(self, record, create, scope, channel, content_hash=None, skip=False):
+        kind = "entity" if isinstance(record, Entity) else "relation"
+        properties = json.dumps(record.properties)
+        with self._writer_lock:
+            current = self._nx_graph is not None and self._nx_changes == self.conn.total_changes
+            stamp = utc_now_iso()
+            if lifecycle._native is not None:
+                try:
+                    metadata = lifecycle._native.write_graph_record(
+                        self.conn, kind, create, record, properties, stamp, scope, channel,
+                        content_hash, skip,
+                    )
+                except ValueError as exc:
+                    raise lifecycle.LifecycleError(str(exc)) from exc
+            else:
+                metadata = self._save_python(
+                    kind, create, record, properties, stamp, scope, channel, content_hash, skip,
+                )
+            if metadata is None:
+                return self.get_entity(record.id)
+
+            # Publish caller-visible changes only after the DB and history commit.
+            record.created_at, record.version, record.scope_id, record.source_channel = metadata
+            if kind == "entity":
+                record.updated_at = stamp
+            if current:
+                attrs = dict(properties=record.properties, scope_id=record.scope_id,
+                             source_channel=record.source_channel)
+                if kind == "entity":
+                    self._nx_graph.add_node(record.id, type=record.type, name=record.name, **attrs)
+                else:
+                    self._nx_graph.add_edge(
+                        record.source_id, record.target_id, relation_type=record.relation_type, **attrs,
+                    )
+                self._nx_changes = self.conn.total_changes
+            return record
+
+    def _save_python(self, kind, create, record, properties, stamp, scope, channel, content_hash, skip):
+        """Compatibility writer for installations without a v1 lifecycle core."""
+        if self.conn.in_transaction:
+            raise lifecycle.LifecycleError("lifecycle mutation cannot join an existing transaction")
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            store = lifecycle.LifecycleStore(self)
+            store.assert_unmanaged(kind, record.id)
+            created, version = stamp, 1
+            if not create:
+                getter = self.get_entity if kind == "entity" else self.get_relation
+                old = getter(record.id)
+                if old is None:
+                    raise KeyError(f"{kind.title()} not found: {record.id}")
+                if skip and content_hash is not None:
+                    stored = self.conn.execute(
+                        "SELECT content_hash FROM entities WHERE id=?", (record.id,)
+                    ).fetchone()
+                    if should_skip(stored["content_hash"], content_hash):
+                        return None
+                created, version = old.created_at, old.version + 1
+                if scope is None:
+                    scope = old.scope_id
+                channel = channel or old.source_channel
+
+            if kind == "entity":
+                if create:
+                    self.conn.execute(
+                        """INSERT INTO entities
+                           (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
+                           VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (record.id, record.type, record.name, properties, stamp, stamp, version, scope, channel),
+                    )
+                else:
+                    self.conn.execute(
+                        """UPDATE entities SET type=?,name=?,properties=?,updated_at=?,version=?,
+                           scope_id=?,source_channel=?,content_hash=COALESCE(?,content_hash) WHERE id=?""",
+                        (record.type, record.name, properties, stamp, version, scope, channel, content_hash, record.id),
+                    )
+                self.conn.execute(
+                    """INSERT INTO entity_history
+                       (entity_id,type,name,properties,changed_at,change_type,version)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (record.id, record.type, record.name, properties, stamp,
+                     "created" if create else "updated", version),
+                )
+            elif create:
+                self.conn.execute(
+                    """INSERT INTO relations
+                       (id,source_id,target_id,relation_type,properties,created_at,version,scope_id,source_channel)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (record.id, record.source_id, record.target_id, record.relation_type,
+                     properties, stamp, version, scope, channel),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE relations SET properties=?,version=?,scope_id=?,source_channel=? WHERE id=?",
+                    (properties, version, scope, channel, record.id),
+                )
+            return created, version, scope, channel
+
+    def get_relation(self, relation_id: str) -> Optional[Relation]:
+        """Get relation by ID, including only visible endpoints."""
+        rows = self._relation_rows("relation_id", (relation_id,), {})
+        if not rows:
+            return None
+        key, src, dst, kind, props, created, version, scope, channel = rows[0]
+        return Relation(key, src, dst, kind, json.loads(props or '{}'), created, version, scope, channel)
 
     def get_entity(self, entity_id: str) -> Optional[Entity]:
-        """Get entity by ID"""
-        cursor = self.conn.cursor()
-        row = cursor.execute(
-            f'SELECT * FROM entities WHERE id = ? AND {_isolation_clause()}',
-            (entity_id, *_ISOLATION_PARAMS),
-        ).fetchone()
+        """Get entity by ID."""
+        rows = self._entity_rows("entity_id", (entity_id,), {})
+        return self._entity(rows[0]) if rows else None
 
-        if row:
-            return Entity(
-                id=row['id'],
-                type=row['type'],
-                name=row['name'],
-                properties=json.loads(row['properties'] or '{}'),
-                created_at=row['created_at'],
-                updated_at=row['updated_at'],
-                version=row['version'],
-                scope_id=row['scope_id'] if 'scope_id' in row.keys() else None,
-                source_channel=row['source_channel'] if 'source_channel' in row.keys() else 'legacy'
-            )
-        return None
+    @staticmethod
+    def _entity(row):
+        key, kind, name, props, created, updated, version, scope, channel = row
+        return Entity(key, kind, name, json.loads(props or '{}'), created, updated, version, scope, channel)
 
     def get_entities_by_type(self, entity_type: str) -> List[Entity]:
-        """Get all entities of a specific type"""
-        cursor = self.conn.cursor()
-        rows = cursor.execute(
-            f'SELECT * FROM entities WHERE type = ? AND {_isolation_clause()}',
-            (entity_type, *_ISOLATION_PARAMS),
-        ).fetchall()
+        """Get all entities of a specific type."""
+        return [self._entity(row) for row in self._entity_rows("entity", (entity_type,), {})]
 
-        return [Entity(
-            id=row['id'],
-            type=row['type'],
-            name=row['name'],
-            properties=json.loads(row['properties'] or '{}'),
-            created_at=row['created_at'],
-            updated_at=row['updated_at'],
-            version=row['version'],
-            scope_id=row['scope_id'] if 'scope_id' in row.keys() else None,
-            source_channel=row['source_channel'] if 'source_channel' in row.keys() else 'legacy'
-        ) for row in rows]
-
-    def query(self, query_str: str) -> Dict[str, Any]:
+    def query(self, query_str: str, *, project_hash: Optional[str] = None) -> Dict[str, Any]:
         """
         Query the knowledge graph using a simple query language.
 
@@ -684,6 +631,12 @@ class KnowledgeGraph:
         if base_query.startswith('scope:'):
             return self._query_scope_hierarchy(base_query, modifiers)
 
+        # Resolve against this DB, not the default DB or a possibly duplicated display name.
+        if project_hash and 'project' not in modifiers and 'session' not in modifiers:
+            project = self.get_project_by_hash(project_hash)
+            if project:
+                modifiers['project_id'] = project['scope_id']
+
         # Entity query: entity:type[name]
         if base_query.startswith('entity:'):
             return self._query_entity(base_query, modifiers)
@@ -694,7 +647,7 @@ class KnowledgeGraph:
 
         # Path query: path(source, target)
         elif base_query.startswith('path:'):
-            return self._query_path(base_query)
+            return self._query_path(base_query, modifiers)
 
         # Search query: search:term
         elif base_query.startswith('search:'):
@@ -735,46 +688,27 @@ class KnowledgeGraph:
         Returns None if no scope filtering is needed (return all).
         Returns a list of scope IDs (including None for global) to filter by.
         """
-        scope_filter: Optional[List[Optional[str]]] = None
-
-        # Check for scope-type modifiers
-        for scope_type in ('session', 'project', 'topic'):
-            if scope_type in modifiers:
-                scope = self.scope_manager.find_scope_by_name(
-                    modifiers[scope_type], scope_type=scope_type
-                )
-                if scope is None:
-                    # Scope not found; return empty filter
-                    return []
-                visible_ids = self.scope_manager.resolve_visible_scope_ids(scope.id)
-                if scope_filter is None:
-                    scope_filter = visible_ids
-                else:
-                    # Intersect with existing filter
-                    scope_filter = [s for s in scope_filter if s in visible_ids]
-                break
-
-        # Expand to include siblings if requested
-        if 'siblings' in modifiers:
-            for scope_type in ('session', 'project', 'topic'):
-                if scope_type in modifiers:
-                    scope = self.scope_manager.find_scope_by_name(
-                        modifiers[scope_type], scope_type=scope_type
-                    )
-                    if scope is not None:
-                        siblings = self.scope_manager.get_siblings(scope.id)
-                        for sibling in siblings:
-                            sibling_ids = self.scope_manager.resolve_visible_scope_ids(
-                                sibling.id
-                            )
-                            for sid in sibling_ids:
-                                if scope_filter is None:
-                                    scope_filter = [sid]
-                                elif sid not in scope_filter:
-                                    scope_filter.append(sid)
-                    break
-
-        return scope_filter
+        for kind in ('session', 'project', 'topic'):
+            if kind == 'project' and 'project_id' in modifiers:
+                key = modifiers['project_id']
+                scope = self.scope_manager.get_scope(key) if key else None
+            elif kind in modifiers:
+                scope = self.scope_manager.find_scope_by_name(modifiers[kind], scope_type=kind)
+            else:
+                continue
+            if scope is None or _is_isolated_channel(scope.source_channel):
+                return []
+            visible = self.scope_manager.resolve_visible_scope_ids(scope.id)
+            if 'siblings' in modifiers:
+                seen = set(visible)
+                for sibling in self.scope_manager.get_siblings(scope.id):
+                    if not _is_isolated_channel(sibling.source_channel):
+                        for key in self.scope_manager.resolve_visible_scope_ids(sibling.id):
+                            if key not in seen:
+                                visible.append(key)
+                                seen.add(key)
+            return visible
+        return None
 
     def _build_where_clauses(
         self,
@@ -843,8 +777,21 @@ class KnowledgeGraph:
         name = query_str.replace('scope:', '').strip()
 
         scope = self.scope_manager.find_scope_by_name(name)
-        if scope is None:
+        if scope is None or _is_isolated_channel(scope.source_channel):
             return {'type': 'scope_query', 'error': f'Scope "{name}" not found'}
+
+        if self._read_graph:
+            rows = self._read_graph(self.conn, "scope", (scope.id,))
+            if not rows:
+                return {'type': 'scope_query', 'error': f'Scope "{name}" not found'}
+            nodes = {
+                key: dict(id=key, name=label, type=kind, entity_count=count, children=[])
+                for key, _, label, kind, count in rows
+            }
+            for key, parent, *_ in rows:
+                if key != scope.id:
+                    nodes[parent]['children'].append(nodes[key])
+            return {'type': 'scope_query', 'scope': nodes[scope.id]}
 
         # Build hierarchy tree
         def build_tree(s: Scope) -> Dict[str, Any]:
@@ -861,154 +808,137 @@ class KnowledgeGraph:
                 'name': s.name,
                 'type': s.scope_type,
                 'entity_count': entity_count,
-                'children': [build_tree(c) for c in children],
+                'children': [build_tree(c) for c in children if not _is_isolated_channel(c.source_channel)],
             }
 
         tree = build_tree(scope)
         return {'type': 'scope_query', 'scope': tree}
 
+    def _read_filters(self, modifiers):
+        if not modifiers:
+            return ()
+        return (self._resolve_scope_filter(modifiers), modifiers.get('channel'),
+                modifiers.get('after'), modifiers.get('before'))
+
+    def _entity_rows(self, operation, args, modifiers):
+        if self._read_graph:
+            return self._read_graph(self.conn, operation, args, *self._read_filters(modifiers))
+        clauses, params = self._build_where_clauses(modifiers)
+        if operation == "entity_id":
+            clauses.append("e.id=?")
+        else:
+            clauses.append("e.type=?")
+            if len(args) == 2:
+                clauses.append("e.name LIKE ?" if operation == "wildcard" else "e.name=?")
+        return self.conn.execute(
+            "SELECT e.id,e.type,e.name,e.properties,e.created_at,e.updated_at,e.version,"
+            "e.scope_id,e.source_channel FROM entities e WHERE " + " AND ".join(clauses),
+            (*params, *args),
+        ).fetchall()
+
     def _query_entity(
         self, query_str: str, modifiers: Optional[Dict[str, str]] = None
     ) -> Dict[str, Any]:
-        """Handle entity queries with optional scope/channel/temporal filters"""
-        if modifiers is None:
-            modifiers = {}
-
-        # Parse entity:type[name]
+        """Handle entity queries with optional scope/channel/temporal filters."""
         parts = query_str.replace('entity:', '').split('[')
-        type_part = parts[0]
-        name_part = parts[1].rstrip(']') if len(parts) > 1 else None
-
-        cursor = self.conn.cursor()
-
-        # Build base conditions
-        conditions = ['e.type = ?']
-        params: List[Any] = [type_part]
-
-        if name_part:
-            if '*' in name_part:
-                pattern = name_part.replace('*', '%')
-                conditions.append('e.name LIKE ?')
-                params.append(pattern)
-            else:
-                conditions.append('e.name = ?')
-                params.append(name_part)
-
-        # Apply modifier-based filters
-        mod_clauses, mod_params = self._build_where_clauses(modifiers, table_alias='e')
-        conditions.extend(mod_clauses)
-        params.extend(mod_params)
-
-        where = ' AND '.join(conditions)
-        rows = cursor.execute(
-            f'SELECT e.* FROM entities e WHERE {where}', params
-        ).fetchall()
-
-        entities = [{
-            'id': row['id'],
-            'type': row['type'],
-            'name': row['name'],
-            'properties': json.loads(row['properties'] or '{}'),
-            'version': row['version'],
-            'scope_id': row['scope_id'] if 'scope_id' in row.keys() else None,
-            'source_channel': row['source_channel'] if 'source_channel' in row.keys() else 'legacy',
-        } for row in rows]
-
+        name = parts[1].rstrip(']') if len(parts) > 1 else ''
+        operation = "wildcard" if '*' in name else "entity"
+        args = (parts[0], name.replace('*', '%')) if name else (parts[0],)
+        rows = self._entity_rows(operation, args, modifiers or {})
+        entities = [
+            dict(id=key, type=kind, name=label, properties=json.loads(props or '{}'),
+                 version=version, scope_id=scope, source_channel=channel)
+            for key, kind, label, props, _, _, version, scope, channel in rows
+        ]
         logger.info("Entity query returned %d results", len(entities))
         return {'type': 'entity_query', 'results': entities, 'count': len(entities)}
+
+    def _visible_relations(self, modifiers: Dict[str, str]) -> Tuple[str, List[Any]]:
+        """An edge must not disclose the ID of a hidden or missing endpoint."""
+        clauses, params = self._build_where_clauses(modifiers, 'r')
+        scope = {k: v for k, v in modifiers.items() if k in ('project', 'session', 'topic', 'siblings')}
+        for alias in ('s', 't'):
+            endpoint, values = self._build_where_clauses(scope, alias)
+            clauses.extend(endpoint)
+            params.extend(values)
+        return (
+            'FROM relations r JOIN entities s ON s.id = r.source_id '
+            'JOIN entities t ON t.id = r.target_id WHERE ' + ' AND '.join(clauses),
+            params,
+        )
+
+    def _relation_rows(self, operation, args, modifiers):
+        if self._read_graph:
+            return self._read_graph(self.conn, operation, args, *self._read_filters(modifiers))
+        visible, params = self._visible_relations(modifiers)
+        condition = "r.id=?" if operation == "relation_id" else "r.relation_type=?"
+        if len(args) == 3:
+            condition += " AND r.source_id=? AND r.target_id=?"
+        return self.conn.execute(
+            "SELECT r.id,r.source_id,r.target_id,r.relation_type,r.properties,r.created_at,"
+            f"r.version,r.scope_id,r.source_channel {visible} AND {condition} ORDER BY r.rowid",
+            (*params, *args),
+        ).fetchall()
 
     def _query_relation(
         self, query_str: str, modifiers: Optional[Dict[str, str]] = None
     ) -> Dict[str, Any]:
-        """Handle relation queries with optional scope/channel/temporal filters"""
-        if modifiers is None:
-            modifiers = {}
-
-        # Parse relation:type(source_id, target_id)
+        """Handle relation queries with optional scope/channel/temporal filters."""
         parts = query_str.replace('relation:', '').split('(')
-        rel_type = parts[0]
-
-        cursor = self.conn.cursor()
-
-        conditions = ['r.relation_type = ?']
-        params: List[Any] = [rel_type]
-
+        args = [parts[0]]
         if len(parts) > 1:
-            args = parts[1].rstrip(')').split(',')
-            conditions.append('r.source_id = ?')
-            params.append(args[0].strip())
-            conditions.append('r.target_id = ?')
-            params.append(args[1].strip())
-
-        # Apply modifier-based filters
-        mod_clauses, mod_params = self._build_where_clauses(modifiers, table_alias='r')
-        conditions.extend(mod_clauses)
-        params.extend(mod_params)
-
-        where = ' AND '.join(conditions)
-        rows = cursor.execute(
-            f'SELECT r.* FROM relations r WHERE {where}', params
-        ).fetchall()
-
-        relations = [{
-            'id': row['id'],
-            'source_id': row['source_id'],
-            'target_id': row['target_id'],
-            'type': row['relation_type'],
-            'properties': json.loads(row['properties'] or '{}'),
-            'version': row['version'],
-            'scope_id': row['scope_id'] if 'scope_id' in row.keys() else None,
-            'source_channel': row['source_channel'] if 'source_channel' in row.keys() else 'legacy',
-        } for row in rows]
-
+            endpoints = parts[1].rstrip(')').split(',')
+            args.extend((endpoints[0].strip(), endpoints[1].strip()))
+        rows = self._relation_rows("relation", args, modifiers or {})
+        relations = [
+            dict(id=key, source_id=src, target_id=dst, type=kind, properties=json.loads(props or '{}'),
+                 version=version, scope_id=scope, source_channel=channel)
+            for key, src, dst, kind, props, _, version, scope, channel in rows
+        ]
         logger.info("Relation query returned %d results", len(relations))
         return {'type': 'relation_query', 'results': relations, 'count': len(relations)}
 
-    def _query_path(self, query_str: str) -> Dict[str, Any]:
-        """Find path between two entities"""
-        # Lifecycle commits can originate in another process/connection.
-        # Do not traverse an obsolete in-memory projection after visibility changes.
-        self.nx_graph = self._build_networkx()
-        # Parse path(source_name, target_name)
-        parts = query_str.replace('path:', '').strip().lstrip('(').rstrip(')').split(',')
-        source_name, target_name = parts[0].strip(), parts[1].strip()
-
-        # Find entity IDs
-        source_id = self._find_entity_id_by_name(source_name)
-        target_id = self._find_entity_id_by_name(target_name)
-
-        if not source_id or not target_id:
-            return {'error': 'Entity not found', 'source': source_name, 'target': target_name}
-
-        # Route around isolated nodes rather than filtering the result:
-        # a path that merely passes through isolated content would still
-        # leak that the content exists.
-        graph = nx.subgraph_view(
-            self.nx_graph,
-            filter_node=lambda n: not _is_isolated_channel(
-                self.nx_graph.nodes[n].get('source_channel')
-            ),
+    def _visible_topology(self, modifiers: Dict[str, str], *, for_path: bool):
+        """Read one snapshot and filter both endpoints before collapsing parallel rows."""
+        clauses, params = self._build_where_clauses(modifiers, 'item')
+        where = ' AND '.join(clauses)
+        field, label = ('name', ', relation_type') if for_path else ('type', '')
+        # Start both cursors before exhausting either so they share SQLite's read transaction.
+        rows = self.conn.execute(
+            f'SELECT id, {field} FROM entities item WHERE {where} ORDER BY item.rowid', params
         )
+        edges = self.conn.execute(
+            f'SELECT source_id, target_id{label} FROM relations item '
+            f'WHERE {where} ORDER BY item.rowid', params
+        )
+        nodes = dict(rows)
+        return nodes, (row for row in edges if row[0] in nodes and row[1] in nodes)
 
-        try:
-            path = nx.shortest_path(graph, source_id, target_id)
-            edges = []
-            for i in range(len(path) - 1):
-                edge_data = graph.get_edge_data(path[i], path[i+1])
-                edges.append({
-                    'from': path[i],
-                    'to': path[i+1],
-                    'relation': edge_data.get('relation_type', 'connected_to')
-                })
+    def _query_path(self, query_str: str, modifiers: Dict[str, str]) -> Dict[str, Any]:
+        """Find a path using only visible names, intermediate nodes and edges."""
+        parts = query_str.replace('path:', '').strip().lstrip('(').rstrip(')').split(',')
+        source, target = parts[0].strip(), parts[1].strip()
+        if self._read_graph:
+            result = self._read_graph(self.conn, "path", (source, target), *self._read_filters(modifiers))
+        else:
+            result = self._python_path(source, target, modifiers)
+        if result is None or not result[0]:
+            error = 'Entity not found' if result is None else 'No path found'
+            return {'error': error, 'source': source, 'target': target}
+        path, labels = result
+        edges = [
+            {'from': src, 'to': dst, 'relation': label}
+            for src, dst, label in zip(path, path[1:], labels)
+        ]
+        return {'type': 'path', 'path': path, 'edges': edges, 'length': len(edges)}
 
-            return {
-                'type': 'path',
-                'path': path,
-                'edges': edges,
-                'length': len(path) - 1
-            }
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
-            return {'error': 'No path found', 'source': source_name, 'target': target_name}
+    def _python_path(self, source, target, modifiers):
+        names, edges = self._visible_topology(modifiers, for_path=True)
+        start = next((key for key, name in names.items() if name == source), None)
+        end = next((key for key, name in names.items() if name == target), None)
+        if start is None or end is None:
+            return None
+        return shortest_path(start, end, edges)
 
     def _query_search(
         self, query_str: str, modifiers: Optional[Dict[str, str]] = None
@@ -1025,56 +955,42 @@ class KnowledgeGraph:
             modifiers = {}
 
         term = query_str.replace('search:', '').strip()
-
-        cursor = self.conn.cursor()
-
-        # Apply modifier-based filters (composed on the 'e' entities alias).
-        mod_clauses, mod_params = self._build_where_clauses(modifiers, table_alias='e')
-
         from mnemosyne.graph import fts as fts_mod
 
+        if self._read_graph:
+            filters = self._read_filters(modifiers)
+        else:
+            clauses, params = self._build_where_clauses(modifiers)
         rows = None
-        if fts_mod.fts_search_ready(self.conn):
-            try:
-                rows = fts_mod.ranked_search(
-                    self.conn, term, where_clauses=mod_clauses, where_params=mod_params
-                )
-            except sqlite3.OperationalError as exc:
-                # Malformed MATCH expression or transient FTS error: fall back.
-                logger.warning("FTS5 search failed (%s); falling back to LIKE", exc)
-                rows = None
-
-        if rows is None:
-            if not fts_mod.fts_search_ready(self.conn):
+        try:
+            if self._read_graph:
+                rows = self._read_graph(self.conn, "fts", (fts_mod.build_match_term(term),), *filters)
+            elif fts_mod.fts_search_ready(self.conn):
+                rows = fts_mod.ranked_search(self.conn, term, clauses, params)
+            if rows is None:
                 logger.warning(
                     "FTS5 unavailable or entity_fts absent; search:'%s' using LIKE fallback", term
                 )
-            # Use normalized variants for LIKE fallback to match Korean aliases
-            terms = fts_mod.normalize_search_tokens(term)
-            conditions = []
-            params: List[Any] = []
-            like_clauses = []
-            for t in terms:
-                pattern = f'%{t}%'
-                like_clauses.append('(e.name LIKE ? OR e.properties LIKE ?)')
-                params.extend([pattern, pattern])
-            conditions.append('(' + ' OR '.join(like_clauses) + ')')
-            conditions.extend(mod_clauses)
-            params.extend(mod_params)
-            where = ' AND '.join(conditions)
-            rows = cursor.execute(
-                f'SELECT e.* FROM entities e WHERE {where}', params
-            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            logger.warning("FTS5 search failed (%s); falling back to LIKE", exc)
 
-        entities = [{
-            'id': row['id'],
-            'type': row['type'],
-            'name': row['name'],
-            'properties': json.loads(row['properties'] or '{}'),
-            'scope_id': row['scope_id'] if 'scope_id' in row.keys() else None,
-            'source_channel': row['source_channel'] if 'source_channel' in row.keys() else 'legacy',
-        } for row in rows]
-
+        if rows is None:
+            patterns = [f'%{t}%' for t in fts_mod.normalize_search_tokens(term)]
+            if self._read_graph:
+                rows = self._read_graph(self.conn, "like", patterns, *filters)
+            else:
+                like = ' OR '.join('(e.name LIKE ? OR e.properties LIKE ?)' for _ in patterns)
+                where = ' AND '.join([f'({like})', *clauses])
+                rows = self.conn.execute(
+                    "SELECT e.id,e.type,e.name,e.properties,e.scope_id,e.source_channel "
+                    f"FROM entities e WHERE {where}",
+                    [p for p in patterns for _ in range(2)] + params,
+                )
+        entities = [
+            dict(id=key, type=kind, name=name, properties=json.loads(props or '{}'),
+                 scope_id=scope, source_channel=channel)
+            for key, kind, name, props, scope, channel in rows
+        ]
         logger.info("Search query '%s' returned %d results", term, len(entities))
         return {'type': 'search', 'term': term, 'results': entities, 'count': len(entities)}
 
@@ -1089,22 +1005,18 @@ class KnowledgeGraph:
 
     def get_entity_history(self, entity_id: str) -> List[Dict[str, Any]]:
         """Get temporal history of an entity"""
-        cursor = self.conn.cursor()
-        rows = cursor.execute('''
-            SELECT * FROM entity_history
-            WHERE entity_id = ?
-            ORDER BY version DESC
-        ''', (entity_id,)).fetchall()
-
-        return [{
-            'entity_id': row['entity_id'],
-            'type': row['type'],
-            'name': row['name'],
-            'properties': json.loads(row['properties'] or '{}'),
-            'changed_at': row['changed_at'],
-            'change_type': row['change_type'],
-            'version': row['version']
-        } for row in rows]
+        if self._read_graph:
+            rows = self._read_graph(self.conn, "history", (entity_id,))
+        else:
+            rows = self.conn.execute(
+                "SELECT entity_id,type,name,properties,changed_at,change_type,version "
+                "FROM entity_history WHERE entity_id=? ORDER BY version DESC", (entity_id,),
+            )
+        return [
+            dict(entity_id=key, type=kind, name=name, properties=json.loads(props or '{}'),
+                 changed_at=stamp, change_type=change, version=version)
+            for key, kind, name, props, stamp, change, version in rows
+        ]
 
     def get_stats(self) -> Dict[str, Any]:
         """Get graph statistics including scope distribution"""
@@ -1113,36 +1025,41 @@ class KnowledgeGraph:
         # Isolated channels are left out of every count. No separate
         # "excluded" figure is reported: a count would itself disclose
         # that the content exists.
-        entity_filter = _isolation_clause()
-        entity_count = cursor.execute(
-            f'SELECT COUNT(*) FROM entities WHERE {entity_filter}',
-            _ISOLATION_PARAMS,
-        ).fetchone()[0]
-        relation_count = cursor.execute(
-            f'SELECT COUNT(*) FROM relations WHERE {entity_filter}',
-            _ISOLATION_PARAMS,
-        ).fetchone()[0]
-
-        type_counts = {}
-        for row in cursor.execute(
-            f'SELECT type, COUNT(*) FROM entities WHERE {entity_filter} GROUP BY type',
-            _ISOLATION_PARAMS,
-        ):
-            type_counts[row['type']] = row[1]
-
+        if self._read_graph:
+            size, relation_count, counts, unique, components = self._read_graph(self.conn, "stats", ())
+            type_counts = dict(counts)
+        else:
+            types, edges = self._visible_topology({}, for_path=False)
+            size = len(types)
+            type_counts = {}
+            for kind in types.values():
+                type_counts[kind] = type_counts.get(kind, 0) + 1
+            neighbors = {key: [] for key in types}
+            pairs = set()
+            relation_count = 0
+            for source, target in edges:
+                relation_count += 1
+                pair = (source, target)
+                if pair not in pairs:
+                    pairs.add(pair)
+                    neighbors[source].append(target)
+                    neighbors[target].append(source)
+            unique = len(pairs)
+            components = sum(1 for _ in connected_components(neighbors))
         stats = {
-            'entities': entity_count,
+            'entities': size,
             'relations': relation_count,
             'by_type': type_counts,
-            'density': nx.density(self.nx_graph),
-            'connected_components': nx.number_weakly_connected_components(self.nx_graph),
+            'density': unique / (size * (size - 1)) if unique and size > 1 else 0,
+            'connected_components': components,
         }
 
         # Add scope distribution
         try:
             scope_type_counts = {}
             for row in cursor.execute(
-                'SELECT scope_type, COUNT(*) FROM scopes GROUP BY scope_type'
+                f'SELECT scope_type, COUNT(*) FROM scopes WHERE {_isolation_clause()} GROUP BY scope_type',
+                _ISOLATION_PARAMS,
             ):
                 scope_type_counts[row['scope_type']] = row[1]
 
@@ -1152,8 +1069,9 @@ class KnowledgeGraph:
                 FROM scopes s
                 LEFT JOIN entities e
                     ON e.scope_id = s.id AND {_isolation_clause('e')}
+                WHERE {_isolation_clause('s')}
                 GROUP BY s.id
-            ''', _ISOLATION_PARAMS):
+            ''', _ISOLATION_PARAMS * 2):
                 entity_scope_counts[row['name']] = {
                     'scope_type': row['scope_type'],
                     'entity_count': row['cnt'],
@@ -1234,32 +1152,25 @@ class KnowledgeGraph:
         Like ``get_entities_by_type`` but excludes tombstoned entities.
         Optionally filtered by scope and/or entity type.
         """
-        cursor = self.conn.cursor()
-        sql = (
-            "SELECT * FROM entities "
-            "WHERE (properties IS NULL OR properties NOT LIKE '%tombstoned_at%') "
-            f"AND {_isolation_clause()}"
-        )
-        params: List[Any] = list(_ISOLATION_PARAMS)
-        if scope_id is not None:
-            sql += " AND scope_id = ?"
-            params.append(scope_id)
-        if entity_type is not None:
-            sql += " AND type = ?"
-            params.append(entity_type)
-
-        rows = cursor.execute(sql, params).fetchall()
-        return [Entity(
-            id=row['id'],
-            type=row['type'],
-            name=row['name'],
-            properties=json.loads(row['properties'] or '{}'),
-            created_at=row['created_at'],
-            updated_at=row['updated_at'],
-            version=row['version'],
-            scope_id=row['scope_id'] if 'scope_id' in row.keys() else None,
-            source_channel=row['source_channel'] if 'source_channel' in row.keys() else 'legacy'
-        ) for row in rows]
+        if self._read_graph:
+            scopes = None if scope_id is None else [scope_id]
+            args = () if entity_type is None else (entity_type,)
+            rows = self._read_graph(self.conn, "active", args, scopes)
+        else:
+            sql = (
+                "SELECT id,type,name,properties,created_at,updated_at,version,scope_id,source_channel "
+                "FROM entities WHERE (properties IS NULL OR properties NOT LIKE '%tombstoned_at%') "
+                f"AND {_isolation_clause()}"
+            )
+            params: List[Any] = list(_ISOLATION_PARAMS)
+            if scope_id is not None:
+                sql += " AND scope_id = ?"
+                params.append(scope_id)
+            if entity_type is not None:
+                sql += " AND type = ?"
+                params.append(entity_type)
+            rows = self.conn.execute(sql, params)
+        return [self._entity(row) for row in rows]
 
     def get_entity_timeline(self, entity_id: str) -> Dict[str, Any]:
         """Return the current entity state and its full temporal history.
@@ -1314,8 +1225,10 @@ class KnowledgeGraph:
 
     def close(self):
         """Close database connections (write conn + pool)."""
-        self._pool.close()
-        self.conn.close()
+        with self._writer_lock:
+            self._pool.close()
+            self._statement_cache = None
+            self.conn.close()
 
     # -- Project registry helpers --
 
@@ -1327,46 +1240,34 @@ class KnowledgeGraph:
         domain: str = "coding",
         metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """Register a project and return its scope_id. Idempotent."""
-        cursor = self.conn.cursor()
-
-        existing = cursor.execute(
-            "SELECT scope_id FROM projects WHERE project_hash = ?",
-            (project_hash,),
-        ).fetchone()
-        if existing:
-            return existing["scope_id"]
-
-        now = utc_now_iso()
-
-        scope = self.create_scope(
-            scope_type="project",
-            name=project_name,
-            source_channel="auto-detect",
-            metadata=metadata or {},
-        )
-
-        cursor.execute(
-            """INSERT INTO projects
-               (project_hash, project_name, project_path, scope_id, domain, created_at, updated_at, metadata)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                project_hash,
-                project_name,
-                project_path,
-                scope.id,
-                domain,
-                now,
-                now,
-                json.dumps(metadata or {}),
-            ),
-        )
-        self.conn.commit()
-        logger.info("Registered project %s (%s)", project_name, project_hash[:12])
-        return scope.id
+        """Register the project and its root in one transaction. First registration wins."""
+        with self.scope_manager._write():
+            if self._registry:
+                return self._registry(self.conn, "register", (
+                    project_hash, project_name, str(project_path), domain,
+                    json.dumps(metadata or {}, allow_nan=False),
+                ))
+            if not project_hash.strip():
+                raise ValueError("project_hash must be a nonempty string")
+            existing = self.get_project_by_hash(project_hash)
+            if existing:
+                return existing["scope_id"]
+            scope = self.scope_manager._insert_scope(
+                "project", project_name, None, "auto-detect", metadata or {}
+            )
+            self.conn.execute(
+                """INSERT INTO projects
+                   (project_hash, project_name, project_path, scope_id, domain, created_at, updated_at, metadata)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (project_hash, project_name, str(project_path), scope.id, domain,
+                 scope.created_at, scope.created_at, json.dumps(scope.metadata)),
+            )
+            return scope.id
 
     def get_project_by_hash(self, project_hash: str) -> Optional[Dict[str, Any]]:
         """Get project details by hash."""
+        if self._registry:
+            return json.loads(self._registry(self.conn, "hash", (project_hash,)))
         row = self.conn.execute(
             "SELECT * FROM projects WHERE project_hash = ?",
             (project_hash,),
@@ -1377,6 +1278,8 @@ class KnowledgeGraph:
 
     def get_project_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """Get project details by name."""
+        if self._registry:
+            return json.loads(self._registry(self.conn, "name", (name,)))
         row = self.conn.execute(
             "SELECT * FROM projects WHERE project_name = ?",
             (name,),
@@ -1386,12 +1289,15 @@ class KnowledgeGraph:
         return dict(row)
 
     def list_projects(self) -> List[Dict[str, Any]]:
-        """List all registered projects with entity counts."""
+        """List registered projects with direct, non-isolated entity counts."""
+        if self._registry:
+            return json.loads(self._registry(self.conn, "list", ()))
         cursor = self.conn.cursor()
         rows = cursor.execute(
             """SELECT p.*, COUNT(e.id) AS entity_count
                FROM projects p
-               LEFT JOIN entities e ON e.scope_id = p.scope_id
+               LEFT JOIN entities e ON e.scope_id = p.scope_id AND e.source_channel IS NOT 'work-slack'
+               WHERE NOT EXISTS (SELECT 1 FROM scopes s WHERE s.id=p.scope_id AND s.source_channel='work-slack')
                GROUP BY p.project_hash
                ORDER BY p.updated_at DESC"""
         ).fetchall()
@@ -1399,6 +1305,8 @@ class KnowledgeGraph:
 
     def get_project_scope_id(self, project_path: str) -> Optional[str]:
         """Look up scope_id for a project by its canonical path."""
+        if self._registry:
+            return self._registry(self.conn, "path", (str(project_path),))
         row = self.conn.execute(
             "SELECT scope_id FROM projects WHERE project_path = ?",
             (project_path,),
@@ -1407,20 +1315,27 @@ class KnowledgeGraph:
 
     def unregister_project(self, project_hash: str) -> bool:
         """Remove a project registration (does not delete entities)."""
-        cursor = self.conn.cursor()
-        row = cursor.execute(
-            "SELECT scope_id FROM projects WHERE project_hash = ?",
-            (project_hash,),
-        ).fetchone()
-        if row is None:
-            return False
-        cursor.execute(
-            "DELETE FROM projects WHERE project_hash = ?",
-            (project_hash,),
-        )
-        self.conn.commit()
-        logger.info("Unregistered project %s", project_hash[:12])
-        return True
+        with self.scope_manager._write():
+            if self._registry:
+                return self._registry(self.conn, "unregister", (project_hash,))
+            return self.conn.execute(
+                "DELETE FROM projects WHERE project_hash = ?", (project_hash,)
+            ).rowcount == 1
+
+    def migrate_projects(self) -> int:
+        """Backfill registrations for unregistered scopes with visible entities."""
+        with self.scope_manager._write():
+            if self._registry:
+                return self._registry(self.conn, "migrate", ())
+            return self.conn.execute(
+                """INSERT INTO projects
+                   (project_hash,project_name,project_path,scope_id,domain,created_at,updated_at,metadata)
+                   SELECT 'migrated-' || substr(s.id,1,16),s.name,NULL,s.id,'coding',?1,?1,'{"migrated": true}'
+                   FROM scopes s WHERE s.source_channel IS NOT 'work-slack'
+                   AND EXISTS(SELECT 1 FROM entities e WHERE e.scope_id=s.id AND e.source_channel IS NOT 'work-slack')
+                   AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.scope_id=s.id)""",
+                (utc_now_iso(),),
+            ).rowcount
 
 
 def main():

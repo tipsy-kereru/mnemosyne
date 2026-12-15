@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from mnemosyne.ingest.ingester import Ingester, IngestResult, result_to_dict
-from mnemosyne.ingest.llm_extractor import is_supported_file
+from mnemosyne.ingest.documents import collect_files, snapshot
+from mnemosyne.ingest.ingester import Ingester, IngestResult, is_generated_wiki, result_to_dict
+from mnemosyne.ingest.llm_extractor import SUPPORTED_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +47,9 @@ class Updater:
         self.wiki_root = wiki_root
         self.include_wiki_excerpts = include_wiki_excerpts
         self.dry_run = dry_run
-        self.exclude_paths = tuple(
-            path.expanduser().resolve() for path in (exclude_paths or [])
-        )
+        self.exclude_paths = tuple(path.expanduser() for path in (exclude_paths or []))
+        if wiki_root is not None:
+            self.exclude_paths += (wiki_root,)
 
     def update(
         self,
@@ -60,113 +60,76 @@ class Updater:
         prune: bool = False,
     ) -> UpdateStats:
         """Walk ``path`` (default: ``raw_root``) and re-extract changed files."""
+        return self._scan(path, domain, scope_id, source_channel, prune, stats_only=False)
+
+    def stats_only(self, path: Optional[Path] = None) -> UpdateStats:
+        """Compute change stats without performing extraction."""
+        return self._scan(path, stats_only=True)
+
+    def _scan(
+        self,
+        path: Optional[Path],
+        domain: Optional[str] = None,
+        scope_id: Optional[str] = None,
+        source_channel: str = "cli",
+        prune: bool = False,
+        *,
+        stats_only: bool,
+    ) -> UpdateStats:
         scan_root = path.expanduser() if path else self.raw_root
-        scan_root.mkdir(parents=True, exist_ok=True)
+        if not scan_root.exists():
+            scan_root.mkdir(parents=True, exist_ok=True)
 
         ingester = Ingester(
             db_path=self.db_path,
             raw_root=self.raw_root,
             wiki_root=self.wiki_root,
             include_wiki_excerpts=self.include_wiki_excerpts,
-            dry_run=self.dry_run,
+            dry_run=self.dry_run or stats_only,
         )
         stats = UpdateStats()
         try:
             kg = ingester._get_kg()  # noqa: SLF001 -- intentional internal access
             cache = self._load_cache(kg.conn)
-
-            for file_path in self._iter_files(scan_root, self.exclude_paths):
-                stats.total += 1
-                resolved = str(file_path)
-                content_hash = self._hash_file(file_path)
-
-                cached = cache.get(resolved)
-                if cached == content_hash:
-                    stats.unchanged += 1
-                    continue
-
-                resolved_domain = domain or self._infer_domain(file_path)
-
+            for file_path in collect_files(scan_root, SUPPORTED_EXTENSIONS, self.exclude_paths):
+                source = str(file_path)
+                cached = cache.get(source)
                 try:
-                    result = ingester._add_file(  # noqa: SLF001
-                        file_path,
-                        domain=resolved_domain,
-                        scope_id=scope_id,
-                        source_channel=source_channel,
-                    )
+                    file_snapshot = snapshot(file_path)
+                    if is_generated_wiki(file_path, file_snapshot[1]):
+                        continue
+                    if cached == file_snapshot[0]:
+                        stats.unchanged += 1
+                        continue
+                    if not stats_only:
+                        result = ingester._add_file(  # noqa: SLF001
+                            file_path,
+                            domain=domain or self._infer_domain(file_path),
+                            scope_id=scope_id,
+                            source_channel=source_channel,
+                            file_snapshot=file_snapshot,
+                        )
+                        stats.results.append(result)
+                        if result.errors:
+                            stats.errors += 1
+                            continue
                 except (OSError, sqlite3.Error, ValueError) as exc:
                     stats.errors += 1
-                    stats.results.append(
-                        IngestResult(source=resolved, errors=[str(exc)])
-                    )
+                    stats.results.append(IngestResult(source=source, errors=[str(exc)]))
                     logger.error("Update failed for %s: %s", file_path, exc)
                     continue
 
-                stats.results.append(result)
-                if result.errors:
-                    stats.errors += 1
                 if cached is None:
                     stats.new_files += 1
                 else:
                     stats.changed += 1
 
+            stats.total = stats.new_files + stats.changed + stats.unchanged + stats.errors
             if prune:
                 stats.pruned = self._prune(kg.conn, cache)
         finally:
             ingester.close()
-
         return stats
-
-    def stats_only(self, path: Optional[Path] = None) -> UpdateStats:
-        """Compute change stats without performing extraction."""
-        scan_root = path.expanduser() if path else self.raw_root
-        scan_root.mkdir(parents=True, exist_ok=True)
-
-        ingester = Ingester(
-            db_path=self.db_path,
-            raw_root=self.raw_root,
-            wiki_root=None,
-            dry_run=True,
-        )
-        stats = UpdateStats()
-        try:
-            kg = ingester._get_kg()  # noqa: SLF001
-            cache = self._load_cache(kg.conn)
-            for file_path in self._iter_files(scan_root, self.exclude_paths):
-                stats.total += 1
-                content_hash = self._hash_file(file_path)
-                cached = cache.get(str(file_path))
-                if cached is None:
-                    stats.new_files += 1
-                elif cached != content_hash:
-                    stats.changed += 1
-                else:
-                    stats.unchanged += 1
-        finally:
-            ingester.close()
-        return stats
-
-    @staticmethod
-    def _iter_files(
-        root: Path,
-        exclude_paths: tuple[Path, ...] = (),
-    ) -> list[Path]:
-        out: list[Path] = []
-        for p in sorted(root.rglob("*")):
-            if not p.is_file():
-                continue
-            candidate = p.expanduser().resolve()
-            if any(
-                candidate == excluded or excluded in candidate.parents
-                for excluded in exclude_paths
-            ):
-                continue
-            if any(part.startswith(".") for part in p.relative_to(root).parts):
-                continue
-            if not is_supported_file(p):
-                continue
-            out.append(p)
-        return out
 
     @staticmethod
     def _infer_domain(path: Path) -> str:
@@ -178,25 +141,7 @@ class Updater:
         return "daily"
 
     @staticmethod
-    def _hash_file(path: Path) -> str:
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-        return h.hexdigest()
-
-    @staticmethod
     def _load_cache(conn: sqlite3.Connection) -> dict[str, str]:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ingest_cache (
-                file_path TEXT PRIMARY KEY,
-                content_hash TEXT NOT NULL,
-                ingested_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.commit()
         rows = conn.execute(
             "SELECT file_path, content_hash FROM ingest_cache"
         ).fetchall()

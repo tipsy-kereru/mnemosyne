@@ -6,8 +6,7 @@ import json
 import time
 from collections import defaultdict
 
-import networkx as nx
-
+from mnemosyne._topology import connected_components
 from mnemosyne.evidence.search import _term_matches, tokenize
 
 
@@ -54,19 +53,20 @@ def _expand(nodes, edges, seeds, hops):
 
 def _collaborations(nodes):
     # A list of recipients alone is not evidence that a pair/team collaborated.
-    graph = nx.Graph()
+    neighbors = defaultdict(list)
     for key, node in nodes.items():
         if len(node["members"]) == 1:
             continue
         for link in node["links"]:
             target = nodes.get(link["target"])
             if target and target["members"] == node["members"]:
-                graph.add_edge(key, target["id"])
-    for component in nx.connected_components(graph):
+                neighbors[key].append(target["id"])
+                neighbors[target["id"]].append(key)
+    for component in connected_components(neighbors):
         witnesses = {}
         for key in sorted(component):
             witnesses[nodes[key]["owner"]] = key
-        if len(witnesses) == len(nodes[next(iter(component))]["members"]):
+        if len(witnesses) == len(nodes[component[0]]["members"]):
             for member in component:
                 yield member, witnesses
 

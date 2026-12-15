@@ -368,6 +368,20 @@ def translate_error(exc: sqlite3.Error) -> Exception:
     return StoreUnavailable("store_unreadable", "the knowledge store is not a readable database")
 
 
+def require_scope(conn: sqlite3.Connection, scope_id: str) -> sqlite3.Row:
+    """A grant cannot open a missing, ambiguous or isolated scope."""
+    from mnemosyne.graph.knowledge_graph import ISOLATED_SOURCE_CHANNELS
+
+    rows = conn.execute(
+        "SELECT * FROM scopes WHERE id COLLATE BINARY = ? LIMIT 2", (scope_id,)
+    ).fetchall()
+    if len(rows) != 1 or (
+        "source_channel" in rows[0].keys() and rows[0]["source_channel"] in ISOLATED_SOURCE_CHANNELS
+    ):
+        raise StoreUnavailable("scope_unavailable", "the authorized scope is not available")
+    return rows[0]
+
+
 def check_schema(conn: sqlite3.Connection) -> bool:
     """Verify required tables/columns exist; returns whether lifecycle tables exist."""
     try:

@@ -6,8 +6,9 @@
 # To install all optional deps:    pip install -e ".[all]"
 
 # Core dependencies
-networkx>=3.2.1
 sqlalchemy>=2.0.25
+
+# Optional kg.nx_graph compatibility view: pip install -e ".[networkx]"
 
 # NLP and parsing (optional - installed on demand)
 # spacy>=3.7.2

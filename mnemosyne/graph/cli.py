@@ -39,7 +39,7 @@ Isolated channels:
 """
 
 
-def main(argv=None):
+def main(argv=None, *, project_hash=None):
     """Knowledge Graph CLI entry point."""
     parser = argparse.ArgumentParser(
         prog="mnemosyne-query",
@@ -69,7 +69,7 @@ def main(argv=None):
         if args.stats:
             print(json.dumps(kg.get_stats(), indent=2))
         elif args.query:
-            result = kg.query(args.query)
+            result = kg.query(args.query, project_hash=project_hash) if project_hash else kg.query(args.query)
             print(json.dumps(result, indent=2, default=str))
             if result.get("error") == "slack_isolated":
                 return 2

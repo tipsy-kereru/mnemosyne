@@ -58,21 +58,17 @@ def test_help_exits_zero() -> None:
     assert "usage" in result.stdout.lower() or "usage" in result.stderr.lower()
 
 
-def test_mnemosyne_core_imports_inside_binary() -> None:
-    """AC2 (R-PKG-001 POC): the embedded interpreter can import mnemosyne_core.
-
-    Runs the binary with a `-c` flag executing ``import mnemosyne_core``. If
-    PyOxidizer froze the .so resource correctly, the import succeeds and prints
-    the extension version.
-    """
+def test_mnemosyne_core_imports_inside_binary(tmp_path) -> None:
+    """AC2: call an actual native operation in the packaged interpreter."""
+    (tmp_path / "probe.md").write_text("# Packaged wiki", encoding="utf-8")
+    (tmp_path / "ignored.txt").touch()
     result = _run_binary(
         "-c",
-        "import mnemosyne_core; print(getattr(mnemosyne_core, '__version__', 'ok'))",
+        "import mnemosyne_core as core; from pathlib import Path; "
+        f"print([Path(p).name for p in core.glob_markdown({str(tmp_path)!r}, False)])",
     )
-    assert result.returncode == 0, (
-        f"import mnemosyne_core failed (rc={result.returncode})\n"
-        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "['probe.md']"
 
 
 def test_mcp_serve_starts() -> None:

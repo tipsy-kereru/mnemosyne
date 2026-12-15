@@ -9,7 +9,7 @@
 #   * the `mnemosyne` Python package (via read_package_root)
 #   * the `mnemosyne-core` Rust extension, as a *pre-built* wheel produced
 #     by `maturin build --release` (consumed via pip_install, NOT rebuilt)
-#   * the lightweight runtime deps from a pre-built venv (networkx, sqlalchemy,
+#   * the lightweight runtime deps from a pre-built venv (sqlalchemy, textual,
 #     python-dateutil, pyyaml, python-dotenv, mcp, httpx + transitive closure)
 #   * data-heavy packages that PyOxidizer's frozen importer cannot serve via
 #     `importlib.resources.iterdir()` (jsonschema_specifications, referencing)

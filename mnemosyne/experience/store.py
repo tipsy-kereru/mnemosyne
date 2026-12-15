@@ -109,7 +109,7 @@ class Records:
         for key in ids:
             row = self.graph.execute(
                 "SELECT type, name, properties, version, updated_at, source_channel FROM entities "
-                "WHERE id=? AND scope_id=?", (key, self.binding.scope_id),
+                "WHERE id=? AND scope_id COLLATE BINARY=?", (key, self.binding.scope_id),
             ).fetchone()
             if row is None or row["source_channel"] in ISOLATED_SOURCE_CHANNELS:
                 return None

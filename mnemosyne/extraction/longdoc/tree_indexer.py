@@ -90,6 +90,11 @@ def split_markdown(text: str) -> List[Section]:
     sections so a tree node's ``token_range`` reflects its position in the
     full document.
     """
+    from mnemosyne.graph import lifecycle
+
+    if getattr(lifecycle._native, "GRAPH_DOCUMENT_FORMAT", None) == 1:
+        return [Section(*row) for row in lifecycle._native.markdown_sections(text)]
+
     sections: List[Section] = []
     matches = list(_HEADING_RE.finditer(text))
 

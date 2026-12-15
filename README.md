@@ -4,7 +4,7 @@ Local-first, zero-API-cost knowledge memory system for AI agents. Provides persi
 
 Based on Google's Gemini Universal Temporal Knowledge Graph research and Andrej Karpathy's insight: *"Obsidian is the IDE, the language model is the programmer, and the wiki is the codebase."*
 
-> 한국어 문서는 [README.ko.md](README.ko.md)를 참고하세요. · Full manual: [MANUAL.md](MANUAL.md) · Binary install: [docs/BINARY_INSTALL.md](docs/BINARY_INSTALL.md)
+> 한국어 문서는 [README.ko.md](README.ko.md)를 참고하세요. · Full manual: [MANUAL.md](MANUAL.md) · Binary install: [docs/BINARY_INSTALL.md](docs/BINARY_INSTALL.md) · [Rust-first development roadmap (Korean)](docs/EXPERIENCE_GOVERNANCE_ROADMAP.ko.md)
 
 ## Name
 
@@ -34,7 +34,7 @@ Wiki Layer (Markdown + [[wiki-links]])
        ↓
 Schema Layer (CLAUDE.md / AGENTS.md)
        ↓
-Knowledge Graph (SQLite + NetworkX)
+Knowledge Graph (SQLite)
 ```
 
 **Four-layer extraction pipeline:**
@@ -322,6 +322,33 @@ or replacing file sync. Reinstall previously materialized binary hooks to pick u
 The local `lifecycle` commands implement source replacement and user-change
 contracts. They require an explicit `--db-path`; they do not fetch sources, call
 models, authenticate chat users, or activate connectors/schedulers.
+
+The [optional Rust core](docs/RUST_CORE_GUIDE.md) with `SQLITE_DRIVER_FORMAT = 1`
+executes graph writes and lifecycle transactions through `rusqlite` on the
+existing SQLite connection. This requires Python SQLite extension loading.
+The first projection adds tracking tables, indexes and triggers. Subsequent
+projections update affected claims and dependent edges. Projection formats 2 and 3
+also switch to a full refresh for broad changes.
+With `GRAPH_READ_FORMAT = 1`, `KnowledgeGraph` reads entities, relations and
+history, runs search and traverses visible paths on the same SQLite connection.
+The Python query path remains available without a compatible wheel.
+The separate [`mnemosyne-native` CLI](docs/RUST_CORE_GUIDE.md#standalone-graph-cli)
+can initialize, query and write local graphs, publish with `lifecycle apply --wiki-root`
+and recover the Wiki with `lifecycle rebuild` without Python. `status` and `inspect`
+are also available. Use `graph backup --db-path FILE` for a snapshot or
+`graph migrate --db-path FILE` to back up and upgrade a pre-lifecycle graph.
+`project register PATH --db-path FILE` registers a directory and its root in one
+transaction. `scope` manages topics, nested sessions and hierarchy traversal.
+`ingest index PATH --db-path FILE` indexes local Markdown and text without a model.
+Use a **dedicated graph**: this stores section text and history, and starts lifecycle
+tracking. See [local document indexing](docs/RUST_CORE_GUIDE.md#local-document-indexing).
+The default install and standalone binaries do not need NetworkX, including for
+Python path queries, statistics and experience recall. Only Python callers using
+`kg.nx_graph` need `pip install "mnemosyne-kg[networkx]"` (from a checkout:
+`pip install -e ".[networkx]"`). This optional view is unfiltered; use the query
+API for scoped reads. Format 3 skips cache updates until the view is requested.
+No manual migration or command changes are needed. Native write failures are
+not retried in Python.
 
 ```bash
 mnemosyne lifecycle apply observe.json --db-path ./knowledge.db
@@ -724,8 +751,8 @@ simultaneous writes to the same wiki root.
 - Locking is intended for local filesystems; distributed/network filesystem
   semantics are not guaranteed.
 
-The Markdown wiki is the readable, compounding artifact; SQLite + NetworkX remain
-the queryable knowledge graph layer.
+The Markdown wiki is the readable, compounding artifact; SQLite stores the
+queryable knowledge graph.
 
 ### Extraction Pipeline Options
 
@@ -755,7 +782,16 @@ python -m mnemosyne.extraction.deterministic.code_parser ~/project \
   --scope-id impl-session --source-channel vscode
 ```
 
-Supported languages: **Python, JavaScript, TypeScript, TSX, Go, Rust**
+Supported grammars: **Python, JavaScript/JSX, TypeScript, TSX, Go, Rust**.
+`mnemosyne-native ingest extract ./src` prints declarations without Python.
+Use `ingest index ./src --code --db-path ./code.db` on a dedicated initialized
+graph to search modules, definitions, imports and calls. See
+[code indexing](docs/RUST_CORE_GUIDE.md#code-indexing).
+For [cross-file symbols and dependencies](docs/RUST_CORE_GUIDE.md#project-dependency-graph),
+run `ingest index ROOT --code --project-graph --db-path DB` at a registered root.
+Preview impact with `--dry-run`: the snapshot also reflects deleted and excluded files.
+Keep that graph current with `ingest watch ROOT --db-path DB`. It reconciles at startup,
+then batches file events until Ctrl-C. See [watch mode](docs/RUST_CORE_GUIDE.md#watch-mode).
 
 ## Python API
 
@@ -897,7 +933,7 @@ mnemosyne-knowledge-graph/
 │   ├── cli.py                    # Main CLI (query, extract)
 │   ├── graph/                    # Knowledge graph engine
 │   │   ├── cli.py                # Graph query CLI
-│   │   ├── knowledge_graph.py    # SQLite + NetworkX
+│   │   ├── knowledge_graph.py    # SQLite graph and optional NetworkX view
 │   │   └── scope_manager.py      # Hierarchical scopes
 │   ├── extraction/               # Extraction pipelines
 │   │   ├── cli.py                # Extraction CLI
@@ -940,69 +976,24 @@ Sequential write locks are processed safely. To prevent disk lock delays (especi
 export MNEMOSYNE_LOCK_DIR=/tmp
 ```
 
-### 3. Native Rust Accelerator Core (mnemosyne-core)
-Mnemosyne integrates a PyO3/Rayon based Rust extension module to speed up directory globbing and index page generation:
-*   **Automatic Build**: Automatically built on package installs if `cargo` is present.
-*   **Graceful Fallback**: If no Rust compiler is found, the system switches to the native Python logic seamlessly without errors.
+### 3. Rust core (`mnemosyne-core`)
 
-Install the Rust toolchain (provides `cargo`) to enable the accelerator on a new machine:
+The native extension is optional for source installs and bundled in supported release binaries.
+A compatible wheel (`WIKI_INDEX_FORMAT = 1`) renders the regular Wiki index in Rust.
+Without it, Python renders the index. Python still selects pages and preserves manual notes.
+Evidence, experience and project views re-read the provider configuration on every call.
+Wheels with `resolve_grants` evaluate the grants in Rust; older or absent wheels use Python.
+The scope filters on local graph and database bindings do not grant access.
+
+With a Rust toolchain and an activated development environment, run from the repository root:
+
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-Then reinstall the package so the build picks up `cargo`:
-```bash
-pip install --force-reinstall --no-deps "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git"
+python -m pip install maturin
+python -m maturin develop --release --manifest-path mnemosyne-core/Cargo.toml
+python -m pytest -q tests/test_rust_core_db.py tests/test_rust_core_graph.py tests/test_rust_core_integration.py
 ```
 
-#### Rust Core Modules (v0.6.0+)
-The Rust extension provides three core modules with 2-5x performance improvements:
-
-| Module | Functions | Performance Gain |
-|--------|-----------|-----------------|
-| **Wiki** | `glob_markdown`, `rebuild_index`, `write_entity_page`, `write_source_page` | 2.5-5x faster |
-| **Graph** | `query_entities`, `query_relations`, `find_path`, `get_stats` | 2.5-5x faster |
-| **Database** | `execute_query`, `batch_insert_entities`, `batch_insert_relations`, `batch_update_entities` | 3-5x faster |
-
-**Features:**
-- FTS5 full-text search with BM25 ranking
-- BFS shortest path finding
-- Transaction-safe batch operations
-- Skip-unchanged optimization for incremental updates
-- Content hash tracking
-
-**Usage (Python API):**
-```python
-import mnemosyne_core
-
-# Wiki operations
-markdown_files = mnemosyne_core.glob_markdown("/path/to/wiki")
-mnemosyne_core.rebuild_index("/path/to/wiki", entities)
-mnemosyne_core.write_entity_page("/path/to/wiki", entity_data)
-
-# Graph queries
-query = mnemosyne_core.EntityQuery(search_term="auth", limit=100)
-results = mnemosyne_core.query_entities("/path/to/graph.db", query)
-
-path = mnemosyne_core.find_path("/path/to/graph.db", "EntityA", "EntityB")
-stats = mnemosyne_core.get_stats("/path/to/graph.db")
-
-# Database operations
-batch_result = mnemosyne_core.batch_insert_entities("/path/to/db.db", entities)
-query_result = mnemosyne_core.execute_query("/path/to/db.db", "SELECT * FROM entities", None)
-```
-
-**Building from source:**
-```bash
-# Clone and build
-git clone https://github.com/tipsy-kereru/mnemosyne.git
-cd mnemosyne/mnemosyne-core
-
-# Build release wheel
-maturin build --release
-
-# Install locally
-pip install target/wheels/mnemosyne_core-*.whl
-```
+[Core guide](docs/RUST_CORE_GUIDE.md) · [Compatibility and migration criteria (Korean)](docs/EXPERIENCE_GOVERNANCE_ROADMAP.ko.md)
 
 ## Chat Retention
 

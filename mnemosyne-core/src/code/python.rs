@@ -1,0 +1,347 @@
+use super::*;
+use std::collections::HashSet;
+
+fn docstring<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
+    let first = node.child_by_field_name("body")?.child(0)?;
+    let inner = first.child(0)?;
+    if first.kind() != "expression_statement" || inner.kind() != "string" {
+        return None;
+    }
+    let mut value = text(inner, src);
+    for quote in ["\"\"\"", "'''"] {
+        if let Some(body) = value
+            .strip_prefix(quote)
+            .and_then(|s| s.strip_suffix(quote))
+        {
+            value = body;
+            break;
+        }
+    }
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn decorators(wrapper: Node<'_>, src: &[u8], extended: bool) -> Value {
+    let mut names = Vec::new();
+    let mut cursor = wrapper.walk();
+    for child in wrapper.named_children(&mut cursor) {
+        if child.kind() != "decorator" {
+            continue;
+        }
+        let mut children = child.walk();
+        for expr in child.named_children(&mut children) {
+            let name = if extended {
+                let target = expr.child_by_field_name("function").unwrap_or(expr);
+                match target.kind() {
+                    "identifier" => text(target, src),
+                    "attribute" => field(target, "attribute", src).unwrap_or_default(),
+                    _ => continue,
+                }
+            } else if matches!(expr.kind(), "identifier" | "attribute") {
+                let raw = text(expr, src);
+                let before_args = raw.split_once('(').map_or(raw, |(head, _)| head);
+                before_args.rsplit('.').next().unwrap_or_default().trim()
+            } else {
+                continue;
+            };
+            if !name.is_empty() {
+                names.push(Value::from(name));
+            }
+            break;
+        }
+    }
+    Value::Array(names)
+}
+
+fn properties(node: Node<'_>, src: &[u8], parent: Option<&str>, extended: bool) -> Value {
+    let mut props = json!({"extraction_method": "tree-sitter"});
+    let function = node.kind() == "function_definition";
+    if function {
+        let is_async = if extended {
+            node.child(0).is_some_and(|first| first.kind() == "async")
+        } else {
+            // PythonExtractor looks for the substring in the first 30 Unicode characters.
+            let raw = text(node, src);
+            let end = raw.char_indices().nth(30).map_or(raw.len(), |(i, _)| i);
+            raw[..end].contains("async")
+        };
+        props["is_async"] = is_async.into();
+    }
+    if function || extended {
+        if let Some(name) = parent.filter(|name| !name.is_empty()) {
+            props["parent"] = name.into();
+        }
+    }
+    // The structural index must not persist literals in defaults, annotations or docs.
+    if !extended {
+        if function {
+            props["parameters"] = field(node, "parameters", src).unwrap_or_default().into();
+            props["return_type"] = field(node, "return_type", src).into();
+        } else {
+            let mut bases = Vec::new();
+            if let Some(args) = node.child_by_field_name("superclasses") {
+                let mut cursor = args.walk();
+                for base in args.named_children(&mut cursor) {
+                    if matches!(base.kind(), "identifier" | "attribute" | "subscript") {
+                        bases.push(Value::from(text(base, src)));
+                    }
+                }
+            }
+            props["bases"] = Value::Array(bases);
+        }
+        if let Some(doc) = docstring(node, src) {
+            props["docstring"] = doc.into();
+        }
+    }
+    props
+}
+
+fn imports<'a>(
+    node: Node<'_>,
+    src: &'a [u8],
+    extended: bool,
+    seen: &mut HashSet<(&'a str, &'a str)>,
+    out: &mut Vec<Import>,
+    mut bindings: Option<&mut Bindings>,
+) {
+    let module = node.child_by_field_name("module_name");
+    let local = module.is_some_and(|m| m.kind() == "relative_import");
+    let mut push = |path: &'a str, name: &'a str, line: usize| {
+        if seen.insert((path, name)) {
+            out.push(Import {
+                module_path: path.to_owned(),
+                imported_names: if name.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![name.to_owned()]
+                },
+                is_local: local,
+                line_number: line + 1,
+            });
+        }
+    };
+    let from = match module {
+        Some(m) if local && !extended => {
+            // The legacy relative-import query captures the module only.
+            push(text(m, src), "", m.start_position().row);
+            return;
+        }
+        Some(m) => Some((text(m, src), m.start_position().row)),
+        None if node.kind() == "future_import_statement" && extended => {
+            Some(("__future__", node.start_position().row))
+        }
+        None if node.kind() == "import_statement" => None,
+        None => return,
+    };
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if Some(child) == module {
+            continue;
+        }
+        let name = match child.kind() {
+            "dotted_name" => text(child, src),
+            "aliased_import" if extended => field(child, "name", src).unwrap_or_default(),
+            "wildcard_import" if extended => "*",
+            _ => continue,
+        };
+        let (path, line) = from.unwrap_or_else(|| (name, child.start_position().row));
+        if let Some(b) = bindings.as_deref_mut() {
+            // A dotted_name may contain line continuations and comments between identifiers.
+            if [path, name]
+                .iter()
+                .any(|s| s.contains(['#', '\\', '\r', '\n']))
+            {
+                continue;
+            }
+            if node.kind() != "future_import_statement" {
+                let alias = field(child, "alias", src).unwrap_or(name);
+                if name == "*" {
+                    b.import(node, path, None, "");
+                } else {
+                    if !node.parent().is_some_and(|p| p.kind() == "module") {
+                        b.shadow(alias.split('.').next().unwrap_or(alias));
+                    }
+                    b.import(node, path, from.map(|_| name), alias);
+                }
+            }
+        }
+        push(path, name, line);
+    }
+}
+
+fn callee(
+    node: Node<'_>,
+    src: &[u8],
+    extended: bool,
+    bindings: Option<&mut Bindings>,
+) -> Option<(String, bool)> {
+    let mut target = node.child_by_field_name("function")?;
+    if !extended || target.kind() == "identifier" {
+        let raw = text(target, src);
+        return (!raw.is_empty()).then(|| (raw.to_owned(), raw.contains('.')));
+    }
+    // Keep only the static suffix of a dynamic receiver (factory(secret).obj.run).
+    let mut parts = Vec::new();
+    loop {
+        match target.kind() {
+            "attribute" => {
+                parts.push(field(target, "attribute", src)?);
+                target = target.child_by_field_name("object")?;
+            }
+            "parenthesized_expression" => target = target.named_child(0)?,
+            _ => break,
+        }
+    }
+    let method = !parts.is_empty();
+    if target.kind() == "identifier" {
+        parts.push(text(target, src));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.reverse();
+    let name = parts.join(".");
+    if target.kind() != "identifier" && name.contains('.') {
+        if let Some(b) = bindings {
+            b.shadow(&name);
+        }
+    }
+    Some((name, method))
+}
+
+enum Frame<'tree, 'src> {
+    Other,
+    Decorated(Node<'tree>),
+    Call,
+    Definition {
+        parent: Option<&'src str>,
+        caller: &'src str,
+        index: usize,
+        branches: usize,
+    },
+}
+
+pub(super) fn extract(
+    root: Node<'_>,
+    src: &[u8],
+    extended: bool,
+    out: &mut Parsed,
+    mut bindings: Option<&mut Bindings>,
+) {
+    let mut cursor = root.walk();
+    let mut stack = Vec::new();
+    let mut seen = HashSet::new();
+    let mut parent = None;
+    let mut caller = "<module>";
+    let mut calls_from = 0;
+    let mut branches = 0;
+    loop {
+        let node = cursor.node();
+        let mut frame = Frame::Other;
+        match node.kind() {
+            "decorated_definition" => frame = Frame::Decorated(node),
+            "decorator" => calls_from = node.end_byte(),
+            "function_definition" | "class_definition" => {
+                let function = node.kind() == "function_definition";
+                let kind = if function { "function" } else { "class" };
+                let name = field(node, "name", src);
+                let mut props = properties(node, src, parent, extended);
+                let decorated = if let Some(Frame::Decorated(wrapper)) = stack.last() {
+                    props["decorators"] = decorators(*wrapper, src, extended);
+                    true
+                } else {
+                    false
+                };
+                frame = Frame::Definition {
+                    parent,
+                    caller,
+                    index: out.entities.len(),
+                    branches,
+                };
+                let entity_name = name.unwrap_or("<unknown>");
+                if let Some(b) = bindings.as_deref_mut() {
+                    b.definition(node, entity_name, "python");
+                }
+                out.entities
+                    .push(symbol(node, kind, entity_name, "python", props));
+                parent = Some(entity_name);
+                // Legacy decorated definitions walked the whole inner node in the outer caller.
+                if extended || !decorated {
+                    calls_from = node
+                        .child_by_field_name("body")
+                        .map_or(node.end_byte(), |body| body.start_byte());
+                    if function {
+                        caller = name.unwrap_or("<anonymous>");
+                    }
+                }
+            }
+            "if_statement" | "elif_clause" | "for_statement" | "while_statement"
+            | "except_clause" | "with_statement" | "boolean_operator" | "ternary_expression" => {
+                branches += 1;
+                if let Some(b) = bindings.as_deref_mut() {
+                    b.observe(node, src);
+                }
+            }
+            "import_statement" | "import_from_statement" | "future_import_statement" => {
+                imports(
+                    node,
+                    src,
+                    extended,
+                    &mut seen,
+                    &mut out.imports,
+                    bindings.as_deref_mut(),
+                );
+            }
+            // Legacy _walk_calls visits grandchildren, not direct call children, of a call.
+            "call"
+                if node.start_byte() >= calls_from
+                    && (extended || !matches!(stack.last(), Some(Frame::Call))) =>
+            {
+                frame = Frame::Call;
+                if let Some((callee_name, method)) =
+                    callee(node, src, extended, bindings.as_deref_mut())
+                {
+                    out.calls.push(Call {
+                        caller_name: caller.to_owned(),
+                        callee_name,
+                        callee_line: node.start_position().row + 1,
+                        call_type: if method {
+                            "method_call"
+                        } else {
+                            "function_call"
+                        },
+                    });
+                }
+            }
+            _ => {
+                if let Some(b) = bindings.as_deref_mut().filter(|_| node.is_named()) {
+                    b.observe(node, src);
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            stack.push(frame);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+            if let Some(Frame::Definition {
+                parent: outer,
+                caller: owner,
+                index,
+                branches: start,
+            }) = stack.pop()
+            {
+                parent = outer;
+                caller = owner;
+                // Prefix counts include nested branches without rescanning any function body.
+                let entity = &mut out.entities[index];
+                if entity.kind == "function" {
+                    entity.properties["complexity"] = (1 + branches - start).into();
+                }
+            }
+        }
+    }
+}

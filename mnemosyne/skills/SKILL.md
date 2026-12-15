@@ -51,7 +51,7 @@ mnemosyne-slack status                                    # sources, checkpoints
 
 ## What mnemosyne is for
 
-mnemosyne provides persistent, compounding knowledge memory that survives across sessions. Instead of re-reading everything each time, the agent stores entities and relations in a local SQLite + NetworkX graph and a Markdown wiki.
+mnemosyne provides persistent, compounding knowledge memory that survives across sessions. Instead of re-reading everything each time, the agent stores entities and relations in a local SQLite graph and a Markdown wiki.
 
 Three things it does that an agent alone cannot:
 1. **Persistent memory** — entities and relations stored in `~/mnemosyne/graph/knowledge.db` survive across sessions. Query them weeks later without re-reading source files.

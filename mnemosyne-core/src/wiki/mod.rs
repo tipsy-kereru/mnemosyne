@@ -2,12 +2,12 @@
 //!
 //! Provides fast wiki page generation with parallel processing.
 
-use crate::types::{EntityData, IndexOptions, RelationData, SourceData, SourcePageData, WikiUpdate};
+use crate::types::{EntityData, IndexOptions, RelationData, SourceData, SourcePageData};
 use chrono::Utc;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path};
 use walkdir::WalkDir;
 
 #[cfg(test)]
@@ -15,14 +15,6 @@ mod tests;
 
 const GENERATED_START: &str = "<!-- MNEMOSYNE:GENERATED:START -->";
 const GENERATED_END: &str = "<!-- MNEMOSYNE:GENERATED:END -->";
-
-const EDITOR_GUIDANCE: &[&str] = &[
-    "## Editing guidance",
-    "",
-    "- This generated section is replaced by `mnemosyne add`, `mnemosyne update`, and `mnemosyne wiki rebuild`.",
-    "- Add human notes outside the `MNEMOSYNE:GENERATED` markers, preferably under `## Notes`.",
-    "- Raw sources plus the graph database remain authoritative; editor pages are readable views plus manual notes.",
-];
 
 // ============================================================================
 // Public API
@@ -75,83 +67,91 @@ pub fn rebuild_index(
     source_pages: Vec<String>,
     options: &IndexOptions,
 ) -> PyResult<String> {
-    let wiki_root_path = Path::new(wiki_root);
+    let root = Path::new(wiki_root);
+    let mut output = format!(
+        "---\npage_type: \"index\"\nupdated_at: {}\n---\n\n# Mnemosyne LLM Wiki Index\n\n\
+         {GENERATED_START}\n\n{}\n\nLast updated: {}\n",
+        serde_json::json!(&options.updated_at),
+        options.editor_guidance.join("\n"),
+        options.updated_at,
+    );
 
-    // Helper to format wiki links
-    let format_link = |p: &str| -> String {
-        let abs = Path::new(p);
-        if let Ok(rel) = abs.strip_prefix(wiki_root_path) {
-            let rel_str = rel.to_string_lossy().replace("\\", "/");
-            let name = rel.file_stem().map_or("", |s| s.to_str().unwrap_or(""));
-            format!("[[{}]](file://{})", name, rel_str)
-        } else {
-            format!("[[{}]]", p)
+    for (heading, pages, empty) in [
+        ("Entity", entity_pages, "entity"),
+        ("Source", source_pages, "source"),
+    ] {
+        output.push_str(&format!("\n## {heading} pages\n\n"));
+        if pages.is_empty() {
+            output.push_str(&format!("- _No {empty} pages yet._\n"));
+            continue;
         }
+
+        // Preserve caller order. Only inspect the explicitly selected wiki pages.
+        let links: Vec<_> = Python::with_gil(|py| {
+            py.allow_threads(|| {
+                pages.par_iter().map(|page| index_link(root, Path::new(page))).collect()
+            })
+        });
+        for link in links {
+            let (path, title) = link?;
+            let title = match title {
+                Some(title) => title,
+                // Match Python's Unicode title casing for pages without a heading.
+                None => {
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                    let name = stem.replace('-', " ");
+                    Python::with_gil(|py| {
+                        pyo3::types::PyString::new(py, &name)
+                            .call_method0("title")?
+                            .extract::<String>()
+                    })?
+                }
+            };
+            let target = path.with_extension("").to_string_lossy().replace('\\', "/");
+            output.push_str(&format!("- [[{target}|{title}]]\n"));
+        }
+    }
+
+    output.push_str("\n## Maintenance\n\n");
+    output.push_str(if options.include_log_link {
+        "- [[log]] records ingest chronology.\n"
+    } else {
+        "- Log page is created on first ingest event.\n"
+    });
+    output.push_str("- Knowledge graph queries remain available through `mnemosyne query`.\n");
+    output.push_str("- Raw sources remain outside this wiki and should be treated as source of truth.\n\n");
+    output.push_str(GENERATED_END);
+    output.push('\n');
+    Ok(output)
+}
+
+fn index_link<'a>(root: &Path, page: &'a Path) -> PyResult<(&'a Path, Option<String>)> {
+    let relative = page.strip_prefix(root).unwrap_or(page);
+    if relative.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(pyo3::exceptions::PyValueError::new_err("invalid wiki page path"));
+    }
+    let Ok(bytes) = fs::read(root.join(relative)) else {
+        return Ok((relative, None));
     };
-
-    // Parallel formatting using Rayon
-    let entity_links: Vec<String> = entity_pages
-        .par_iter()
-        .map(|p| format!("- {}", format_link(p)))
-        .collect();
-
-    let source_links: Vec<String> = source_pages
-        .par_iter()
-        .map(|p| format!("- {}", format_link(p)))
-        .collect();
-
-    // Build index content
-    let mut lines = Vec::new();
-
-    // Frontmatter
-    lines.push(format!(
-        "---\npage_type: index\nupdated_at: {}\n---\n",
-        options.updated_at
-    ));
-
-    // Header
-    lines.push("# Mnemosyne LLM Wiki Index\n".to_string());
-    lines.push(format!("{}\n", GENERATED_START));
-
-    // Editor guidance
-    for line in &options.editor_guidance {
-        lines.push(format!("{}\n", line));
+    let content = std::str::from_utf8(&bytes).map_err(|err| {
+        Python::with_gil(|py| {
+            pyo3::exceptions::PyUnicodeDecodeError::new_utf8(py, &bytes, err)
+                .map_or_else(|err| err, PyErr::from)
+        })
+    })?;
+    let mut metadata = false;
+    // Match str.splitlines(); empty segments in CRLF pairs cannot be headings.
+    for line in content.split(['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}']) {
+        if line == "---" {
+            metadata = !metadata;
+        } else if !metadata {
+            if let Some(title) = line.strip_prefix("# ") {
+                let title = title.trim_matches(|c: char| c.is_whitespace() || c == '\x1f');
+                return Ok((relative, Some(title.to_owned())));
+            }
+        }
     }
-    lines.push("\n".to_string());
-    lines.push(format!("Last updated: {}\n\n", options.updated_at));
-
-    // Entity pages
-    lines.push("## Entity pages\n\n".to_string());
-    if entity_links.is_empty() {
-        lines.push("- _No entity pages yet._\n".to_string());
-    } else {
-        lines.push(entity_links.join("\n"));
-        lines.push("\n".to_string());
-    }
-
-    // Source pages
-    lines.push("\n## Source pages\n\n".to_string());
-    if source_links.is_empty() {
-        lines.push("- _No source pages yet._\n".to_string());
-    } else {
-        lines.push(source_links.join("\n"));
-        lines.push("\n".to_string());
-    }
-
-    // Maintenance section
-    lines.push("\n## Maintenance\n\n".to_string());
-
-    if options.include_log_link {
-        lines.push("- [[log]] records ingest chronology.\n".to_string());
-    } else {
-        lines.push("- Log page is created on first ingest event.\n".to_string());
-    }
-
-    lines.push("- Knowledge graph queries remain available through `mnemosyne query`.\n".to_string());
-    lines.push("- Raw sources remain outside this wiki and should be treated as source of truth.\n\n".to_string());
-    lines.push(format!("{}\n", GENERATED_END));
-
-    Ok(lines.concat())
+    Ok((relative, None))
 }
 
 /// Write a single entity wiki page.
@@ -169,16 +169,6 @@ pub fn write_entity_page(
     if let Some(parent) = wiki_path_buf.parent() {
         fs::create_dir_all(parent)?;
     }
-
-    // Read existing content to preserve manual notes
-    let existing_content = if wiki_path_buf.exists() {
-        fs::read_to_string(&wiki_path).unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    // Extract manual notes (outside generated markers)
-    let manual_notes = extract_manual_notes(&existing_content);
 
     // Build page content
     let mut content = String::new();
@@ -240,14 +230,7 @@ pub fn write_entity_page(
     }
 
     content.push_str(GENERATED_END);
-    content.push_str("\n\n");
-
-    // Manual notes section
-    content.push_str("## Notes\n\n");
-    content.push_str(&manual_notes);
-
-    // Atomic write
-    write_atomic(&wiki_path, &content)?;
+    write_page(&wiki_path, content)?;
 
     Ok(wiki_path)
 }
@@ -345,13 +328,7 @@ pub fn write_source_page(
     content.push_str("_Omitted by default. Use `--wiki-excerpts` to opt in._\n\n");
 
     content.push_str(GENERATED_END);
-    content.push_str("\n\n");
-
-    // Manual notes section
-    content.push_str("## Notes\n\n");
-
-    // Atomic write
-    write_atomic(&wiki_path, &content)?;
+    write_page(&wiki_path, content)?;
 
     Ok(wiki_path)
 }
@@ -402,15 +379,20 @@ pub fn sanitize_type(t: &str) -> String {
         .collect()
 }
 
-fn extract_manual_notes(content: &str) -> String {
-    // Find the manual notes section (after GENERATED_END)
-    if let Some(pos) = content.find(GENERATED_END) {
-        let after_generated = &content[pos + GENERATED_END.len()..];
-        if let Some(notes_pos) = after_generated.find("## Notes") {
-            return after_generated[notes_pos + "## Notes".len()..].trim().to_string() + "\n";
+fn write_page(path: &str, mut content: String) -> std::io::Result<()> {
+    match fs::read_to_string(path) {
+        Ok(previous) => {
+            let suffix = previous.split_once(GENERATED_START)
+                .and_then(|(_, body)| body.split_once(GENERATED_END))
+                .ok_or_else(|| std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "refusing to overwrite an unmanaged wiki page",
+                ))?.1;
+            content.push_str(suffix);
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => content.push_str("\n\n## Notes\n\n"),
+        Err(e) => return Err(e),
     }
-    String::new()
+    write_atomic(path, &content)
 }
 
 fn write_atomic(path: &str, content: &str) -> std::io::Result<()> {

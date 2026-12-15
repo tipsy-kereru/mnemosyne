@@ -1,0 +1,659 @@
+"""Real-wheel checks at the live SQLite boundary, including mixed-version writers."""
+
+import json
+import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Barrier
+
+import pytest
+from mnemosyne_core import install_sqlite_driver, lifecycle_apply
+
+from mnemosyne.graph import lifecycle
+from mnemosyne.graph.knowledge_graph import Entity, KnowledgeGraph, Relation
+from mnemosyne.graph.lifecycle import LifecycleError, LifecycleStore
+from tests.test_lifecycle import change, entity, observe, relation, replace, source, token
+
+
+@pytest.fixture
+def graph(tmp_path):
+    with closing(KnowledgeGraph(str(tmp_path / "knowledge.db"))) as kg:
+        yield kg
+
+
+def test_document_parser_and_chunks_match_without_wheel(monkeypatch, tmp_path):
+    from mnemosyne.extraction.longdoc.tree_indexer import split_markdown
+    from mnemosyne.ingest.documents import collect_files, snapshot
+    from mnemosyne.ingest.llm_extractor import LLMExtractor
+
+    assert lifecycle._native.GRAPH_DOCUMENT_FORMAT == 1
+    sample = tmp_path / "경로.MD"
+    sample.write_bytes("문서\r\n".encode())
+    (tmp_path / ".hidden.md").write_bytes(b"skip")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "result.md").write_bytes(b"skip")
+
+    def read():
+        rows = []
+        for text in ("", "  ", "앞말\n# 한글\n가 나 다\n## Empty\n# End\n", "##   \n", "a\r\n# H\r\nb",
+                     "####### not a heading", "단락\n\n두 번째\n\n" * 3, "\U00020000가나다\n\n  "):
+            rows.append((split_markdown(text), [LLMExtractor._chunk(text, n) for n in (1, 2, 5, 10)]))
+        assert collect_files(tmp_path, {".md"}, [tmp_path / "out"]) == [sample]
+        with pytest.raises(OSError):
+            snapshot(sample, 2)
+        return rows, snapshot(sample, sample.stat().st_size)
+
+    actual = read()
+    monkeypatch.setattr(lifecycle, "_native", None)
+    assert actual == read()
+
+
+@pytest.mark.parametrize("use_native", [True, False])
+def test_document_scope_atomic_retry_and_cross_engine_resume(graph, tmp_path, monkeypatch, use_native):
+    from mnemosyne.ingest.documents import index_documents, index_path
+
+    core = lifecycle._native
+    scope = graph.create_scope("project", "document test").id
+    monkeypatch.setattr(lifecycle, "_native", core if use_native else None)
+    note = tmp_path / "local.markdown"
+    note.write_bytes(f"\ufeff---\r\nscope_id: '{scope}'\r\n---\r\n# A\r\nfirsttoken\r\n# A\r\nsecondtoken".encode())
+    with pytest.raises(ValueError, match="scope"):
+        index_documents(graph, note)
+    initial = index_path(graph.db_path, note, scope_id=scope, dry_run=True)
+    assert initial["entities"] == 4 and initial["relations"] == 3
+    assert not graph.query("search:firsttoken")["results"]
+    assert index_documents(graph, note, scope_id=scope) == initial
+    assert graph.query("search:firsttoken")["results"]
+    with pytest.raises(ValueError, match="channel"):
+        index_documents(graph, note, scope_id=scope, source_channel="different")
+    monkeypatch.setattr(lifecycle, "_native", None if use_native else core)
+    assert index_documents(graph, note, scope_id=scope)["unchanged"] == 1
+    note.write_text("# A\nreplacementtoken", encoding="utf-8")
+    graph.conn.executescript("""CREATE TRIGGER fail_job BEFORE INSERT ON lifecycle_jobs
+                                BEGIN SELECT RAISE(ABORT,'no job'); END;""")
+    with pytest.raises(sqlite3.Error, match="no job"):
+        index_documents(graph, note, scope_id=scope)
+    assert graph.query("search:secondtoken")["results"]
+    assert not graph.query("search:replacementtoken")["results"]
+    assert graph.conn.execute("SELECT revision FROM lifecycle_sources").fetchone()[0] == 1
+    graph.conn.execute("DROP TRIGGER fail_job")
+    assert index_path(graph.db_path, note, scope_id=scope)["changed"] == 1
+    assert not graph.query("search:secondtoken")["results"]
+    note.unlink()
+    assert index_documents(graph, tmp_path, scope_id=scope)["total"] == 0
+    assert graph.query("search:replacementtoken")["results"]
+    assert graph.conn.execute("SELECT count(*) FROM lifecycle_versions").fetchone()[0] == 2
+
+
+def test_document_redaction_before_splitting_and_invalid_input(graph, tmp_path):
+    from mnemosyne.extraction.longdoc.security import redact
+    from mnemosyne.ingest.documents import index_documents
+
+    file = tmp_path / "records.md"
+    body = ("가" * 1196 + "whsec_examplevalue\npostgres://user:secret@host\n"
+            "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----\n"
+            "ghp_" + "a" * 36 + "\nAKIA" + "0" * 16 + "\n"
+            "eyJ0123456789.1234567890.1234567890\nxoxb-token\n"
+            "Bearer " + "x" * 21 + "\nPASSWORD=private\nsessionid=" + "s" * 20)
+    file.write_text(body, encoding="utf-8")
+    assert index_documents(graph, file)["relations"] == 2
+    parts = [json.loads(row[0]) for row in graph.conn.execute(
+        "SELECT payload FROM lifecycle_evidence WHERE kind='entity' AND json_extract(payload,'$.type')='section' "
+        "ORDER BY json_extract(payload,'$.properties.part')"
+    )]
+    assert "".join(p["excerpt"] for p in parts) == redact(body)
+    for invalid in (b"a\0b", b"\xff", b"# Header\n" * 5001):
+        file.write_bytes(invalid)
+        with pytest.raises(ValueError):
+            index_documents(graph, file)
+    assert graph.conn.execute("SELECT count(*) FROM lifecycle_versions").fetchone()[0] == 1
+
+
+def test_registry_respects_live_transaction_and_closed_gate(graph):
+    assert lifecycle._native.GRAPH_REGISTRY_FORMAT == 1
+    key = graph.register_project("hash", "root", "/local", metadata={"value": 2**82})
+    assert graph.get_scope(key).metadata == {"value": 2**82}
+    graph.conn.execute("UPDATE scopes SET name='pending' WHERE id=?", (key,))
+    assert graph.get_scope(key).name == "pending"
+    with pytest.raises(ValueError, match="existing transaction"):
+        graph.create_scope("topic", "child", key)
+    with pytest.raises(ValueError, match="existing transaction"):
+        graph.unregister_project("hash")
+    assert graph.conn.in_transaction
+    graph.conn.rollback()
+    assert graph.get_scope(key).name == "root"
+    graph.conn.execute("DROP TRIGGER lifecycle_guard_entities_update")
+    with pytest.raises(ValueError, match="incomplete lifecycle"):
+        graph.unregister_project("hash")
+    assert graph.get_project_by_hash("hash")["scope_id"] == key
+
+
+def test_registry_concurrent_registration_across_handles(tmp_path):
+    path = str(tmp_path / "registry.db")
+    start = Barrier(2)
+    with closing(KnowledgeGraph(path)) as first, closing(KnowledgeGraph(path)) as second:
+        def register(kg):
+            start.wait(timeout=5)
+            return kg.register_project("same", "공동", "/project")
+
+        with ThreadPoolExecutor(2) as workers:
+            a, b = workers.map(register, (first, second))
+        assert a == b == first.get_project_scope_id("/project")
+        assert first.conn.execute("SELECT count(*) FROM scopes").fetchone()[0] == 1
+        assert second.get_scope(a).name == "공동"
+
+
+def test_backup_snapshot_reopens_with_managed_rows(graph, tmp_path):
+    import shutil
+
+    assert lifecycle._native.GRAPH_MIGRATION_FORMAT == 1
+    source(graph, token(), [entity(status="verified")])
+    expected = LifecycleStore(graph).status()
+    path = lifecycle._native.backup_graph(graph.conn)
+    restored = tmp_path / "restored.db"
+    shutil.copyfile(path, restored)
+    with closing(KnowledgeGraph(str(restored))) as kg:
+        assert kg.lifecycle_backup_path is None
+        assert LifecycleStore(kg).status() == expected
+        assert kg.get_entity("project").properties["status"] == "verified"
+        with pytest.raises(sqlite3.IntegrityError):
+            kg.conn.execute("DELETE FROM entities WHERE id='project'")
+
+
+def test_interrupted_migration_recovers_and_retries(tmp_path):
+    from scripts.smoke_native import seed_legacy
+
+    path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(path)) as conn:
+        seed_legacy(conn, 2)
+        original = conn.execute("SELECT * FROM entities ORDER BY id").fetchall()
+    # Terminate the writer after graph ALTERs and FTS backfill, before lifecycle DDL.
+    code = """
+import os, sqlite3, sys, mnemosyne_core as core
+conn = sqlite3.connect(sys.argv[1])
+cache = core.install_sqlite_driver(conn)
+def stop(action, name, *args):
+    if action == sqlite3.SQLITE_CREATE_TABLE and name == 'lifecycle_state':
+        os._exit(73)
+    return sqlite3.SQLITE_OK
+conn.set_authorizer(stop)
+core.migrate_graph(conn)
+"""
+    assert subprocess.run([sys.executable, "-c", code, str(path)], timeout=15).returncode == 73
+    backup, = tmp_path.glob("legacy.db.pre-lifecycle-*.bak")
+    for db in (path, backup):
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert conn.execute("SELECT * FROM entities ORDER BY id").fetchall() == original
+            assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='entity_fts'").fetchone()
+    with closing(KnowledgeGraph(str(path))) as kg:
+        assert kg.lifecycle_backup_path and kg.lifecycle_backup_path != str(backup)
+        assert kg.get_entity("1").version == 3
+        assert LifecycleStore(kg).status()["generation"] == 0
+
+
+def test_migration_does_not_join_or_commit_callers_transaction(tmp_path):
+    from scripts.smoke_native import seed_legacy
+
+    with closing(sqlite3.connect(tmp_path / "legacy.db")) as conn:
+        seed_legacy(conn, 2)
+        cache = install_sqlite_driver(conn)
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("DELETE FROM entities")
+        with pytest.raises(ValueError, match="existing transaction"):
+            lifecycle._native.migrate_graph(conn)
+        assert conn.in_transaction and not list(tmp_path.glob("*.bak"))
+        conn.rollback()
+        conn.set_authorizer(lambda action, *args: sqlite3.SQLITE_DENY
+                            if action == sqlite3.SQLITE_ALTER_TABLE else sqlite3.SQLITE_OK)
+        with pytest.raises(sqlite3.DatabaseError, match="authorized"):
+            lifecycle._native.migrate_graph(conn)
+        assert not conn.in_transaction and conn.execute("PRAGMA synchronous").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM entities").fetchone() == (2,)
+        assert len(list(tmp_path.glob("*.bak"))) == 1
+        del cache
+
+
+def test_wiki_snapshot_matches_python_order_numbers_and_visibility(graph, tmp_path, monkeypatch):
+    from mnemosyne.graph.lifecycle_wiki import read_current_wiki, rebuild_wiki
+
+    wiki = tmp_path / "위키"
+    assert lifecycle._native.LIFECYCLE_WIKI_FORMAT == 1
+    graph.add_entity(Entity("a", "task", "시작", {
+        "z": [1e-7, 1e16, 10**32, {"z": True, "a": None}], "a": "한글\n인용",
+    }, "", ""))
+    graph.add_entity(Entity("b", "task", "끝", {}, "", ""))
+    graph.add_entity(Entity("hidden", "task", "isolated", {}, "", ""), source_channel="work-slack")
+    graph.add_relation(Relation("ab", "a", "b", "next", {"z": 1, "a": 2}, ""))
+    graph.add_relation(Relation("secret", "a", "hidden", "private", {}, ""))
+    result = rebuild_wiki(graph, wiki)
+    text = read_current_wiki(graph, wiki)
+    assert "isolated" not in text and "private" not in text
+    assert result["entities"] == 2 and result["relations"] == 1
+    with monkeypatch.context() as fallback:
+        fallback.setattr(lifecycle, "_native", None)
+        assert rebuild_wiki(graph, wiki) == result
+        assert read_current_wiki(graph, wiki) == text
+    graph.conn.execute("UPDATE entities SET properties='bad json' WHERE id='a'")
+    graph.conn.commit()
+    with pytest.raises(LifecycleError, match="wiki JSON"):
+        rebuild_wiki(graph, wiki)
+    assert LifecycleStore(graph).status()["wiki_dirty"]
+    assert (wiki / "index.md").read_text(encoding="utf-8") == text
+
+
+def approval(graph, value):
+    return {
+        "action": "approve", "actor": "owner", "approval_id": "approved",
+        "expected_generation": LifecycleStore(graph).status()["generation"],
+        "change": {
+            "action": "correct", "target_kind": "entity", "target_id": "project",
+            "scope_id": None, "property": "status", "value": value,
+            "effective_scope": {"kind": "claim"},
+        },
+    }
+
+
+def execute(job="execution"):
+    return {"action": "execute", "actor": "owner", "approval_id": "approved", "job_id": job}
+
+
+@pytest.mark.parametrize("native_first", [False, True])
+def test_reopen_cross_engine_hashes_and_approval(tmp_path, monkeypatch, native_first):
+    path = str(tmp_path / "mixed.db")
+    native = lifecycle._native
+    assert native is not None
+    values = [1e-7, 10**32, "교정", {"z": 1.0, "a": False}]
+    evidence = [entity(status="pending", metrics=values)]
+    monkeypatch.setattr(lifecycle, "_native", native if native_first else None)
+    with closing(KnowledgeGraph(path)) as kg:
+        observe(kg, token())
+        applied = replace(kg, token(), evidence)
+        request = approval(kg, values)
+        LifecycleStore(kg).apply(request)
+    monkeypatch.setattr(lifecycle, "_native", None if native_first else native)
+    with closing(KnowledgeGraph(path)) as kg:
+        store = LifecycleStore(kg)
+        assert replace(kg, token(), evidence)["applied_generation"] == applied["generation"]
+        assert replace(kg, token(), evidence, job_id="new-job")["status"] == "duplicate"
+        assert store.apply(request)["status"] == "duplicate"
+        result = store.apply(execute())
+        assert kg.get_entity("project").properties["metrics"] == values
+        assert kg.get_entity("project").properties["status"] == values
+    monkeypatch.setattr(lifecycle, "_native", native if native_first else None)
+    with closing(KnowledgeGraph(path)) as kg:
+        assert LifecycleStore(kg).apply(execute())["record_id"] == result["record_id"]
+        assert kg.get_entity("project").properties["status"] == values
+
+
+def test_failed_job_does_not_consume_approval_or_publish_history(graph):
+    store = LifecycleStore(graph)
+    graph.add_entity(Entity("project", "project", "project", {"status": "old"}, "", ""))
+    store.apply(approval(graph, "new"))
+    before = store.status()
+    mode = graph.conn.execute("PRAGMA synchronous").fetchone()[0]
+    graph.conn.execute("""CREATE TEMP TRIGGER fail_completion BEFORE INSERT ON lifecycle_jobs
+                          BEGIN SELECT RAISE(ABORT, 'completion failed'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="completion failed"):
+        store.apply(execute())
+    assert not graph.conn.in_transaction
+    assert graph.conn.execute("PRAGMA synchronous").fetchone()[0] == mode
+    assert graph.conn.execute("SELECT writing FROM lifecycle_state").fetchone()[0] == 0
+    assert store.status() == before
+    assert graph.get_entity("project").properties == {"status": "old"}
+    assert graph.nx_graph.nodes["project"]["properties"] == {"status": "old"}
+    assert len(graph.get_entity_history("project")) == 1
+    for table in ("lifecycle_legacy", "lifecycle_managed", "lifecycle_changes", "lifecycle_reviews", "lifecycle_jobs"):
+        assert graph.conn.execute(f"SELECT 1 FROM {table}").fetchone() is None
+    graph.conn.execute("DROP TRIGGER fail_completion")
+    assert store.apply(execute())["status"] == "applied"
+    assert graph.get_entity("project").properties["status"] == "new"
+    assert len(graph.get_entity_history("project")) == 2
+
+
+def test_skipped_approval_consumption_cannot_publish_a_change(graph):
+    graph.add_entity(Entity("project", "project", "project", {}, "", ""))
+    store = LifecycleStore(graph)
+    store.apply(approval(graph, "new"))
+    graph.conn.execute("""CREATE TEMP TRIGGER skip_consumption BEFORE UPDATE ON lifecycle_approvals
+                          BEGIN SELECT RAISE(IGNORE); END""")
+    with pytest.raises(LifecycleError, match="not applied"):
+        store.apply(execute())
+    assert graph.get_entity("project").properties == {}
+    assert graph.conn.execute("SELECT 1 FROM lifecycle_changes").fetchone() is None
+    graph.conn.execute("DROP TRIGGER skip_consumption")
+    assert store.apply(execute())["status"] == "applied"
+
+
+def test_two_sqlite_writers_cannot_consume_one_approval_twice(graph):
+    graph.add_entity(Entity("project", "project", "project", {}, "", ""))
+    LifecycleStore(graph).apply(approval(graph, "accepted"))
+    start = Barrier(2)
+
+    def attempt(job):
+        # Bypass the Python per-path lock to exercise SQLite writer serialization.
+        with closing(sqlite3.connect(graph.db_path)) as conn:
+            install_sqlite_driver(conn)
+            conn.row_factory = sqlite3.Row
+            start.wait(timeout=5)
+            try:
+                return json.loads(lifecycle_apply(conn, lifecycle._json(execute(job))))["status"]
+            except ValueError as exc:
+                return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(attempt, ["first", "second"]))
+    assert sorted(outcomes) == ["applied", "approval consumed or stale"]
+    assert graph.conn.execute("SELECT count(*) FROM lifecycle_jobs").fetchone()[0] == 1
+    assert graph.get_entity("project").properties["status"] == "accepted"
+
+
+def test_graph_write_rollback_and_caller_transaction_ownership(graph):
+    record = Entity("project", "project", "name", {}, "", "")
+    graph.conn.execute("BEGIN")
+    graph.conn.execute("UPDATE lifecycle_state SET generation=77")
+    with pytest.raises(LifecycleError, match="existing transaction"):
+        graph.add_entity(record)
+    with pytest.raises(LifecycleError, match="existing transaction"):
+        observe(graph, token())
+    assert graph.conn.in_transaction and LifecycleStore(graph).status()["generation"] == 77
+    graph.conn.rollback()
+    graph.conn.execute("""CREATE TEMP TRIGGER fail_history BEFORE INSERT ON entity_history
+                          BEGIN SELECT RAISE(ABORT, 'history failed'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="history failed"):
+        graph.add_entity(record)
+    assert not graph.conn.in_transaction
+    assert not record.created_at and graph.get_entity(record.id) is None
+    assert record.id not in graph.nx_graph
+    graph.conn.execute("DROP TRIGGER fail_history")
+    graph.add_entity(record)
+    assert graph.get_entity(record.id).version == 1
+
+
+def test_busy_writer_releases_gate_and_preserves_sync_policy(graph):
+    graph.conn.execute("PRAGMA busy_timeout=0")
+    with closing(sqlite3.connect(graph.db_path)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            observe(graph, token())
+        assert not graph.conn.in_transaction
+        assert graph.conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert graph.conn.execute("SELECT writing FROM lifecycle_state").fetchone()[0] == 0
+        other.rollback()
+    assert observe(graph, token())["status"] == "observed"
+
+
+def test_cached_statements_respect_new_triggers_and_release_file(tmp_path):
+    path = tmp_path / "cached.db"
+    with closing(KnowledgeGraph(str(path))) as kg:
+        record = kg.add_entity(Entity("cached", "project", "before", {}, "", ""))
+        kg.update_entity(record)
+        kg.conn.execute("""CREATE TEMP TRIGGER reject_cached_update BEFORE UPDATE ON entities
+                           BEGIN SELECT RAISE(ABORT, 'reject update'); END""")
+        record.name = "after"
+        with pytest.raises(sqlite3.IntegrityError, match="reject update"):
+            kg.update_entity(record)
+        assert kg.get_entity("cached").name == "before"
+        assert record.version == 2 and len(kg.get_entity_history("cached")) == 2
+        kg.conn.execute("DROP TRIGGER reject_cached_update")
+        kg.update_entity(record)
+    moved = path.rename(tmp_path / "reopened.db")
+    with closing(KnowledgeGraph(str(moved))) as kg:
+        assert kg.get_entity("cached").name == "after"
+        assert kg.get_entity("cached").version == 3
+
+
+def test_driver_obeys_authorizer_and_cannot_be_invoked_by_sql(graph):
+    with pytest.raises(sqlite3.OperationalError, match="not authorized"):
+        graph.conn.execute("SELECT load_extension('not-allowed')")
+    with pytest.raises(sqlite3.Error):
+        graph.conn.execute("SELECT mnemosyne_dispatch()")
+
+    def authorize(op, table, *_):
+        if op == sqlite3.SQLITE_INSERT and table == "entity_history":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    graph.conn.set_authorizer(authorize)
+    record = Entity("secure", "project", "name", {}, "", "")
+    with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+        graph.add_entity(record)
+    assert graph.get_entity("secure") is None
+    assert not graph.conn.in_transaction
+    graph.conn.set_authorizer(None)
+    graph.add_entity(record)
+    assert graph.get_entity("secure").name == "name"
+
+
+def test_driver_cannot_redirect_a_write_from_a_trace_callback(graph):
+    with closing(KnowledgeGraph(":memory:")) as other:
+        def trace(sql):
+            if "mnemosyne_dispatch" in sql:
+                try:
+                    other.conn.execute("SELECT mnemosyne_dispatch()")
+                except sqlite3.Error:
+                    pass
+
+        graph.conn.set_trace_callback(trace)
+        graph.add_entity(Entity("local", "project", "here", {}, "", ""))
+        graph.conn.set_trace_callback(None)
+        assert other.get_entity("local") is None
+        assert graph.get_entity("local").name == "here"
+        observe(other, token())
+        replace(other, token(), [entity(status="memory")])
+        assert other.get_entity("project").properties["status"] == "memory"
+
+
+def test_native_work_without_networkx_then_incremental_visibility(graph, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "networkx", None)
+        source(graph, token(), [entity(), entity("task")], [relation()])
+        source(graph, token("other"), [entity("unrelated")])
+        assert graph.query("path:project,task")["path"] == ["project", "task"]
+        assert graph.get_stats()["entities"] == 3
+        assert graph.conn.execute(
+            "SELECT 1 FROM sqlite_temp_master WHERE name='lifecycle_projection_delta'"
+        ).fetchone() is None
+
+    view = graph.nx_graph
+    assert view.has_edge("project", "task")
+    hidden = change(graph, "exclude")
+    assert "project" not in view and "unrelated" in view
+    change(graph, "restore", record_id=hidden["record_id"])
+    assert view.has_edge("project", "task")
+    assert graph.nx_graph is view
+
+
+def full_refresh(graph):
+    return graph.conn.execute(
+        "SELECT 1 FROM temp.lifecycle_projection_delta WHERE kind='full'"
+    ).fetchone() is not None
+
+
+def test_adaptive_boundary_counts_relations_and_removals(graph):
+    assert not graph.nx_graph
+    nodes = [entity(), *(entity(f"n{i}") for i in range(4))]
+    edges = [relation(f"e{i}", target=f"n{i}") for i in range(4)]
+    source(graph, token("cold"), [entity("cold")])
+    source(graph, token(), nodes, edges)
+    assert full_refresh(graph)  # Five entities + four relations out of ten targets.
+    hidden = change(graph, "exclude")
+    assert not full_refresh(graph)
+    assert not graph.nx_graph.edges
+
+    source(graph, token(revision=2), nodes, edges)
+    assert full_refresh(graph)
+    assert "project" not in graph.nx_graph
+    change(graph, "restore", record_id=hidden["record_id"])
+    assert not full_refresh(graph)
+    assert set(graph.nx_graph.edges) == {("project", f"n{i}") for i in range(4)}
+
+    source(graph, token(revision=3), [])
+    assert full_refresh(graph)
+    assert set(graph.nx_graph) == {"cold"}
+    source(graph, token("cold", 2), [entity("cold", status="changed")])
+    assert not full_refresh(graph)
+    assert graph.nx_graph.nodes["cold"]["properties"]["status"] == "changed"
+
+
+def test_adaptive_full_preserves_other_claims_reviews_and_embeddings(graph):
+    assert not graph.nx_graph
+    hot = [entity(f"h{i}") for i in range(9)]
+    source(graph, token("a"), [entity(status=1)])
+    source(graph, token("b"), [entity(status=2)])
+    source(graph, token("hot"), hot)
+    before = graph.get_entity_history("project")
+    graph.conn.execute("CREATE TABLE embeddings(entity_id TEXT PRIMARY KEY, vector BLOB)")
+    graph.conn.executemany("INSERT INTO embeddings VALUES (?,x'01')", [("project",), ("h0",)])
+    graph.conn.commit()
+    observe(graph, token("a", 2))
+    assert source(graph, token("hot", 2), hot)["status"] == "review"
+    assert full_refresh(graph)
+    assert graph.get_entity_history("project") == before
+    assert [r[0] for r in graph.conn.execute("SELECT entity_id FROM embeddings")] == ["project"]
+    assert dict(graph.conn.execute("SELECT source_id,state FROM lifecycle_sources")) == {
+        "a": "pending", "b": "review", "hot": "applied",
+    }
+    assert replace(graph, token("a", 2), [entity(status=2)])["status"] == "applied"
+    assert not full_refresh(graph)
+    assert not graph.nx_graph.nodes["project"]["properties"]["review_required"]
+
+
+def test_adaptive_below_threshold_includes_unmanaged_rows_and_rolls_back(graph):
+    assert not graph.nx_graph
+    source(graph, token(), [entity(f"h{i}") for i in range(8)])
+    for name in ("left", "right"):
+        graph.add_entity(Entity(name, "project", name, {}, "", ""))
+    source(graph, token(revision=2), [entity(f"h{i}") for i in range(8)])
+    assert not full_refresh(graph)
+    t = token(revision=3)
+    observe(graph, t)
+    graph.conn.execute("""CREATE TEMP TRIGGER abort_job BEFORE INSERT ON lifecycle_jobs
+                          BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    nodes = [entity(f"h{i}") for i in range(10)]
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        replace(graph, t, nodes)
+    assert not full_refresh(graph)
+    assert "h9" not in graph.nx_graph and graph.get_entity("h9") is None
+    graph.conn.execute("DROP TRIGGER abort_job")
+    replace(graph, t, nodes)
+    assert full_refresh(graph)
+    assert set(graph.nx_graph) == {"left", "right", *(node["id"] for node in nodes)}
+
+
+def test_incremental_review_is_global_but_does_not_rewrite_unrelated_claims(graph):
+    source(graph, token("one"), [entity(status=1), entity("task", status=1)])
+    source(graph, token("two"), [entity(status=2), entity("task", status=2)])
+    before = graph.get_entity_history("task")
+    graph.conn.execute("CREATE TABLE embeddings(entity_id TEXT PRIMARY KEY, vector BLOB)")
+    graph.conn.executemany("INSERT INTO embeddings VALUES (?,x'01')", [("task",), ("project",)])
+    graph.conn.commit()
+
+    # Removing one conflict cannot clear a second one for the same sources.
+    change(graph, "archive")
+    assert graph.get_entity_history("task") == before
+    assert [r[0] for r in graph.conn.execute("SELECT entity_id FROM embeddings")] == ["task"]
+    assert graph.conn.execute("SELECT count(*) FROM lifecycle_sources WHERE state='review'").fetchone()[0] == 2
+    observe(graph, token("unrelated"))
+    assert replace(graph, token("unrelated"), [entity("other")])["status"] == "review"
+    change(graph, "exclude", identity="task")
+    assert graph.conn.execute("SELECT count(*) FROM lifecycle_sources WHERE state='review'").fetchone()[0] == 0
+
+
+def test_rewire_parallel_edges_and_recover_hidden_legacy_edges(graph):
+    nodes = [entity(), entity("task"), entity("next")]
+    source(graph, token(), nodes, [relation("first", weight=1), relation("second", weight=2)])
+    assert graph.nx_graph["project"]["task"]["properties"]["weight"] == 2
+    source(graph, token(revision=2), nodes,
+           [relation("first", weight=1), relation("second", target="next", weight=3)])
+    assert graph.nx_graph["project"]["task"]["properties"]["weight"] == 1
+    assert graph.nx_graph["project"]["next"]["properties"]["weight"] == 3
+    graph.add_relation(Relation("legacy", "next", "project", "returns", {}, ""))
+    hidden = change(graph, "exclude")
+    assert "project" not in graph.nx_graph and graph.get_relation("legacy") is None
+    with closing(KnowledgeGraph(str(graph.db_path))) as reopened:
+        change(reopened, "restore", record_id=hidden["record_id"])
+        assert set(reopened.nx_graph.edges) == {
+            ("project", "task"), ("project", "next"), ("next", "project")
+        }
+        assert reopened.get_relation("legacy").relation_type == "returns"
+
+
+def test_cache_refreshes_external_and_raw_changes_without_losing_pending_moves(graph):
+    source(graph, token(), [entity()])
+    assert "project" in graph.nx_graph
+    observe(graph, token(revision=2), location="app://moved")
+    with closing(KnowledgeGraph(str(graph.db_path))) as other:
+        source(other, token("external"), [entity("another")])
+    source(graph, token("local"), [entity("local")])
+    assert graph.nx_graph.nodes["project"]["properties"]["source_file"] == "app://moved"
+    assert "another" in graph.nx_graph
+    assert LifecycleStore(graph).inspect("source", "meeting-1")["source"]["state"] == "pending"
+
+    graph.add_entity(Entity("plain", "project", "before", {}, "", ""))
+    graph.conn.execute("UPDATE entities SET name='from SQL' WHERE id='plain'")
+    graph.conn.commit()
+    source(graph, token("local", 2), [entity("local", status="changed")])
+    assert graph.nx_graph.nodes["plain"]["name"] == "from SQL"
+
+
+def test_old_database_bootstraps_and_alternating_writers_retain_shared_evidence(tmp_path, monkeypatch):
+    path = str(tmp_path / "upgrade.db")
+    native = lifecycle._native
+    monkeypatch.setattr(lifecycle, "_native", None)
+    with closing(KnowledgeGraph(path)) as kg:
+        source(kg, token(), [entity(status="old"), entity("gone")])
+        source(kg, token("shared"), [entity(shared=True)])
+    monkeypatch.setattr(lifecycle, "_native", native)
+    with closing(KnowledgeGraph(path)) as kg:
+        source(kg, token(revision=2), [entity(status="new")])
+        assert kg.get_entity("gone") is None
+        assert kg.get_entity("project").properties["shared"] is True
+    monkeypatch.setattr(lifecycle, "_native", None)
+    with closing(KnowledgeGraph(path)) as kg:
+        source(kg, token("shared", 2), [entity(shared=False)])
+    monkeypatch.setattr(lifecycle, "_native", native)
+    with closing(KnowledgeGraph(path)) as kg:
+        source(kg, token("third"), [entity("third")])
+        assert kg.nx_graph.nodes["project"]["properties"]["shared"] is False
+        assert kg.nx_graph.nodes["project"]["properties"]["status"] == "new"
+        assert len(kg.get_entity_history("project")) == 4
+
+
+def test_failed_projection_preserves_review_work_and_allows_retry(graph):
+    source(graph, token(), [entity(status=1)])
+    source(graph, token("other"), [entity(status=2)])
+    t = token("other", 2)
+    observe(graph, t)
+    graph.conn.execute("""CREATE TEMP TRIGGER abort_publish BEFORE INSERT ON lifecycle_jobs
+                          BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        replace(graph, t, [])
+    assert graph.nx_graph.nodes["project"]["properties"]["review_required"]
+    graph.conn.execute("DROP TRIGGER abort_publish")
+    assert replace(graph, t, [])["status"] == "applied"
+    assert not graph.nx_graph.nodes["project"]["properties"]["review_required"]
+    assert graph.get_entity("project").properties["status"] == 1
+
+
+def test_damaged_projection_tracking_fails_before_committing_stale_answers(graph):
+    source(graph, token(), [entity(status="original")])
+    graph.conn.execute("DROP TRIGGER lifecycle_project_revision")
+    t = token(revision=2)
+    observe(graph, t)
+    with pytest.raises(LifecycleError, match="incomplete projection schema"):
+        replace(graph, t, [entity(status="replacement")])
+    assert graph.get_entity("project").properties["status"] == "original"
+    assert graph.conn.execute("SELECT applied_revision FROM lifecycle_sources").fetchone()[0] == 1
+
+
+def test_damaged_gate_never_falls_back_to_unprotected_writes(graph):
+    graph.conn.execute("DROP TRIGGER lifecycle_dirty_entities_update")
+    with pytest.raises(LifecycleError, match="incomplete lifecycle schema"):
+        observe(graph, token())
+    with pytest.raises(LifecycleError, match="incomplete lifecycle schema"):
+        graph.add_entity(Entity("unsafe", "project", "name", {}, "", ""))
+    assert graph.conn.execute("SELECT 1 FROM lifecycle_sources").fetchone() is None
+    assert graph.get_entity("unsafe") is None

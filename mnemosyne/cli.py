@@ -714,6 +714,36 @@ def build_parser() -> argparse.ArgumentParser:
         see_also="mnemosyne graph, mnemosyne wiki",
     )
     ingest_sub = ingest.add_subparsers(dest="ingest_command")
+    index = _new_parser(
+        ingest_sub, "index", help="Index local documents or code without a model",
+        description="Store document sections or code structure in an existing, dedicated lifecycle graph.",
+    )
+    watch = _new_parser(
+        ingest_sub, "watch", help="Watch a registered code project and emit JSON lines",
+        description="Index a registered project, then update its graph on file changes until Ctrl-C.",
+    )
+    for command in (index, watch):
+        command.add_argument("path")
+        command.add_argument("--db-path", required=True)
+        command.add_argument("--scope-id")
+        command.add_argument("--source-channel", default="cli")
+        command.add_argument("--exclude", action="append", default=[])
+    watch.add_argument("--debounce-ms", type=int, default=25,
+                       help="Group saves after a quiet interval (1–5000 ms, default 25)")
+    watch.add_argument("--reconcile-secs", type=int, default=300,
+                       help="Recheck file contents periodically (1–86400 seconds, default 300)")
+    watch.set_defaults(func=_run_watch, group="ingest", verb="watch")
+    index.add_argument("--dry-run", action="store_true")
+    index.add_argument("--code", action="store_true", help="Index Tree-sitter code structure instead of text")
+    index.add_argument("--project-graph", action="store_true",
+                       help="Link files in a registered root and replace the complete snapshot (requires --code)")
+    index.add_argument("--changed", action="append", default=[], metavar="REL_PATH",
+                       help="Always hash this project-relative file (repeatable)")
+    index.add_argument("--git-changes", action="store_true",
+                       help="Also hash files reported by Git in the registered repository")
+    index.add_argument("--full-scan", action="store_true",
+                       help="Verify every project file by content instead of reusing change stamps")
+    index.set_defaults(func=_run_index, group="ingest", verb="index")
     ingest_add = _new_parser(
         ingest_sub, "add", help="Add a file, directory, URL, or text",
         description="Add a file, directory, URL, or text to the knowledge graph.",
@@ -1502,8 +1532,17 @@ def _run_graph_query(args):
     # is mirrored into the positional slot before dispatch.
     if getattr(args, "query_flag", None) and not getattr(args, "query", None):
         args.query = args.query_flag
-    _inject_project_scope(args)
-    graph_main(argv=_build_query_argv(args))
+    project_hash = None
+    if getattr(args, "query", None) and not getattr(args, "global_scope", False) and "@project:" not in args.query:
+        if getattr(args, "project", None):
+            args.query = f"{args.query}@project:{args.project}"
+        else:
+            from mnemosyne.graph.project import detect_project
+
+            detected = detect_project()
+            if detected:
+                project_hash = detected[1]
+    graph_main(argv=_build_query_argv(args), project_hash=project_hash)
 
 
 def _run_graph_search(args):
@@ -1720,6 +1759,46 @@ def _build_extract_argv(args):
     return argv
 
 
+def _run_watch(args):
+    import sqlite3
+    from pathlib import Path
+
+    from mnemosyne.ingest.documents import watch_project
+
+    try:
+        watch_project(
+            Path(args.db_path), Path(args.path), scope_id=args.scope_id,
+            source_channel=args.source_channel, exclude_paths=[Path(p) for p in args.exclude],
+            debounce_ms=args.debounce_ms, reconcile_secs=args.reconcile_secs,
+            emit=lambda line: print(line, flush=True),
+        )
+    except KeyboardInterrupt:
+        return
+    except (OSError, ValueError, OverflowError, sqlite3.Error) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+
+def _run_index(args):
+    import json
+    import sqlite3
+    from pathlib import Path
+
+    from mnemosyne.ingest.documents import index_path
+
+    try:
+        stats = index_path(
+            Path(args.db_path), Path(args.path), scope_id=args.scope_id,
+            source_channel=args.source_channel, exclude_paths=[Path(p) for p in args.exclude],
+            dry_run=args.dry_run, code=args.code, project_graph=args.project_graph,
+            changed_paths=args.changed, git_changes=args.git_changes, full_scan=args.full_scan,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    print(json.dumps(stats))
+
+
 def _run_add(args):
     """Execute the ``mnemosyne ingest add`` subcommand."""
     import json
@@ -1755,6 +1834,12 @@ def _run_add(args):
         auto_scope=True,
     )
 
+    errors = [error for item in (result if isinstance(result, list) else [result])
+              for error in item.errors]
+    if errors:
+        for error in errors:
+            print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(1)
     if getattr(args, "quiet", False):
         return
 
@@ -1803,23 +1888,26 @@ def _run_update(args):
         include_wiki_excerpts=getattr(args, "wiki_excerpts", False),
         dry_run=getattr(args, "dry_run", False),
     )
-    stats = updater.update(
-        path=path,
-        domain=domain_filter,
-        scope_id=getattr(args, "scope_id", None),
-        source_channel=getattr(args, "source_channel", "cli"),
-        prune=getattr(args, "prune", False),
-    )
-    if getattr(args, "quiet", False):
-        return
-
-    print(json.dumps({
-        "total": stats.total,
-        "changed": stats.changed,
-        "new_files": stats.new_files,
-        "unchanged": stats.unchanged,
-        "errors": stats.errors,
-    }))
+    if args.stats:
+        stats = updater.stats_only(path)
+    else:
+        stats = updater.update(
+            path=path,
+            domain=domain_filter,
+            scope_id=getattr(args, "scope_id", None),
+            source_channel=getattr(args, "source_channel", "cli"),
+            prune=getattr(args, "prune", False),
+        )
+    if not getattr(args, "quiet", False):
+        print(json.dumps({
+            "total": stats.total,
+            "changed": stats.changed,
+            "new_files": stats.new_files,
+            "unchanged": stats.unchanged,
+            "errors": stats.errors,
+        }))
+    if stats.errors:
+        raise SystemExit(1)
 
 
 def _run_skill(args):
@@ -1941,37 +2029,6 @@ def _run_hook(args):
         status()
 
 
-def _inject_project_scope(args):
-    """Inject @project: modifier into the query string based on --project or auto-detection."""
-    if getattr(args, "global_scope", False):
-        return
-    if not hasattr(args, "query") or not args.query:
-        return
-
-    project_name = getattr(args, "project", None)
-    if project_name:
-        if "@project:" not in args.query:
-            args.query = f"{args.query}@project:{project_name}"
-        return
-
-    # Auto-detect current project
-    from mnemosyne.graph.project import detect_project
-    from mnemosyne.graph.knowledge_graph import KnowledgeGraph
-
-    result = detect_project()
-    if result is None:
-        return
-
-    _, project_hash = result
-    kg = KnowledgeGraph()
-    try:
-        project = kg.get_project_by_hash(project_hash)
-        if project and "@project:" not in args.query:
-            args.query = f"{args.query}@project:{project['project_name']}"
-    finally:
-        kg.close()
-
-
 def _run_project(args):
     """Execute the ``mnemosyne project`` subcommands."""
     import json
@@ -2015,7 +2072,8 @@ def _run_project(args):
             entity_count = 0
             if scope_id:
                 row = kg.conn.execute(
-                    "SELECT COUNT(*) FROM entities WHERE scope_id = ?", (scope_id,)
+                    "SELECT COUNT(*) FROM entities WHERE scope_id = ? AND source_channel IS NOT 'work-slack'",
+                    (scope_id,),
                 ).fetchone()
                 entity_count = row[0]
 
@@ -2062,42 +2120,7 @@ def _run_project(args):
 
 def _run_project_migrate(kg):
     """Back-fill projects table from existing scope_id values."""
-    import json
-    from mnemosyne.timestamps import utc_now_iso
-
-    cursor = kg.conn.cursor()
-    scope_ids = cursor.execute(
-        "SELECT DISTINCT scope_id FROM entities WHERE scope_id IS NOT NULL"
-    ).fetchall()
-
-    migrated = 0
-    for row in scope_ids:
-        sid = row["scope_id"]
-
-        existing = cursor.execute(
-            "SELECT 1 FROM projects WHERE scope_id = ?", (sid,)
-        ).fetchone()
-        if existing:
-            continue
-
-        scope = kg.get_scope(sid)
-        if scope is None:
-            continue
-
-        now = utc_now_iso()
-        project_name = scope.name
-        project_hash = f"migrated-{sid[:16]}"
-
-        cursor.execute(
-            """INSERT INTO projects
-               (project_hash, project_name, project_path, scope_id, domain, created_at, updated_at, metadata)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (project_hash, project_name, None, sid, "coding", now, now, json.dumps({"migrated": True})),
-        )
-        migrated += 1
-
-    kg.conn.commit()
-    print(f"Migrated {migrated} orphan scope(s) into projects table.")
+    print(f"Migrated {kg.migrate_projects()} orphan scope(s) into projects table.")
 
 
 def _run_purge_retention(args):

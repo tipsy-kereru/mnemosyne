@@ -1,10 +1,14 @@
 //! Database operations module.
 //!
-//! Provides high-performance database operations with transaction support.
+//! Trusted file-level operations, not an authorization or lifecycle API.
+//! Batches do not refresh an open Python graph's in-memory projection.
 
 use crate::types::{BatchResult, MnemosyneError, QueryResult};
 use pyo3::prelude::*;
-use rusqlite::{Connection, params_from_iter, Transaction};
+use rusqlite::{
+    params, params_from_iter, Connection, OpenFlags, OptionalExtension, Transaction,
+    TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -172,7 +176,8 @@ impl EntityUpdate {
 // Database Operations
 // ============================================================================
 
-/// Execute a raw SQL query and return results.
+/// Execute trusted raw SQL, including writes, without scope or channel filtering.
+/// Never use this as a graph query or expose it to untrusted callers.
 ///
 /// Args:
 ///     db_path: Path to SQLite database
@@ -187,6 +192,8 @@ pub fn execute_query(
     sql: String,
     params: Option<Vec<String>>,
 ) -> PyResult<QueryResult> {
+    #[cfg(feature = "host-sqlite")]
+    crate::lifecycle::ensure_sqlite()?;
     let conn = Connection::open(db_path)
         .map_err(|e| MnemosyneError::Db(e))?;
 
@@ -281,276 +288,274 @@ pub fn execute_query(
     })
 }
 
-/// Insert multiple entities in a single transaction.
-///
-/// Args:
-///     db_path: Path to SQLite database
-///     entities: List of EntityInsert objects
-///
-/// Returns:
-///     BatchResult with inserted/updated/failed counts
+/// Insert or advance entities by one version. Exact replays are skipped.
+/// A rejected row fails the entire batch; SQLite failures raise RuntimeError.
 #[pyfunction]
 pub fn batch_insert_entities(
     db_path: String,
     entities: Vec<EntityInsert>,
 ) -> PyResult<BatchResult> {
-    let conn = Connection::open(db_path)
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let tx = conn.unchecked_transaction()
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let mut inserted = 0;
-    let mut updated = 0;
-    let mut failed = 0;
-
-    for entity in entities {
-        let result = insert_or_update_entity(&tx, &entity);
-        match result {
-            Ok(true) => inserted += 1,
-            Ok(false) => updated += 1,
-            Err(_) => failed += 1,
-        }
-    }
-
-    tx.commit()
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    Ok(BatchResult {
-        inserted,
-        updated,
-        failed,
-    })
+    Ok(write_batch(db_path, entities, |batch, entity| {
+        let row = EntityUpdate {
+            id: entity.id,
+            entity_type: entity.entity_type,
+            name: entity.name,
+            properties: entity.properties,
+            updated_at: entity.updated_at,
+            scope_id: entity.scope_id,
+            source_channel: entity.source_channel,
+            content_hash: entity.content_hash,
+        };
+        batch.entity(row, Some((entity.created_at, entity.version)), false)
+    })?)
 }
 
-/// Insert multiple relations in a single transaction.
-///
-/// Args:
-///     db_path: Path to SQLite database
-///     relations: List of RelationInsert objects
-///
-/// Returns:
-///     BatchResult with inserted/updated/failed counts
+/// Insert or advance relation metadata without changing endpoints or direction.
+/// A rejected row fails the entire batch; SQLite failures raise RuntimeError.
 #[pyfunction]
 pub fn batch_insert_relations(
     db_path: String,
     relations: Vec<RelationInsert>,
 ) -> PyResult<BatchResult> {
-    let conn = Connection::open(db_path)
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let tx = conn.unchecked_transaction()
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let mut inserted = 0;
-    let mut updated = 0;
-    let mut failed = 0;
-
-    for relation in relations {
-        let result = insert_or_update_relation(&tx, &relation);
-        match result {
-            Ok(true) => inserted += 1,
-            Ok(false) => updated += 1,
-            Err(_) => failed += 1,
-        }
-    }
-
-    tx.commit()
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    Ok(BatchResult {
-        inserted,
-        updated,
-        failed,
-    })
+    Ok(write_batch(db_path, relations, |batch, row| batch.relation(row))?)
 }
 
-/// Update multiple entities in a single transaction.
-///
-/// Args:
-///     db_path: Path to SQLite database
-///     entities: List of EntityUpdate objects
-///     skip_unchanged: If true, skip update when content_hash matches
-///
-/// Returns:
-///     BatchResult with inserted/updated/failed counts
+/// Update entities, optionally skipping matching non-null content hashes.
+/// A rejected row fails the entire batch; SQLite failures raise RuntimeError.
 #[pyfunction]
 pub fn batch_update_entities(
     db_path: String,
     entities: Vec<EntityUpdate>,
     skip_unchanged: bool,
 ) -> PyResult<BatchResult> {
-    let conn = Connection::open(db_path)
-        .map_err(|e| MnemosyneError::Db(e))?;
+    Ok(write_batch(db_path, entities, |batch, row| {
+        batch.entity(row, None, skip_unchanged)
+    })?)
+}
 
-    let tx = conn.unchecked_transaction()
-        .map_err(|e| MnemosyneError::Db(e))?;
+enum Outcome {
+    Inserted,
+    Updated,
+    Skipped,
+    Rejected,
+}
 
-    let mut inserted = 0;
-    let mut updated = 0;
-    let mut failed = 0;
+struct Batch<'a> {
+    tx: Transaction<'a>,
+    history: bool,
+    lifecycle: bool,
+    scope_channels: bool,
+}
 
-    for entity in entities {
-        let result = update_entity(&tx, &entity, skip_unchanged);
-        match result {
-            Ok(true) => updated += 1,
-            Ok(false) => { /* skipped */ }
-            Err(_) => failed += 1,
+// A legacy write must invalidate pending approvals. A lifecycle write must
+// never open a second gate or mutate a partially initialized store.
+const INTACT_LIFECYCLE: &str = include_str!("lifecycle/intact.sql");
+
+fn write_batch<T>(
+    db_path: String,
+    rows: Vec<T>,
+    write: impl Fn(&Batch<'_>, T) -> rusqlite::Result<Outcome>,
+) -> Result<BatchResult, MnemosyneError> {
+    #[cfg(feature = "host-sqlite")]
+    crate::lifecycle::ensure_sqlite()?;
+    let mut conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Standalone batch callers may have only the two legacy tables. Never
+    // create or migrate a schema, or silently omit history on a lifecycle DB.
+    let (history, lifecycle, scope_channels) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_history' COLLATE NOCASE),
+                EXISTS(SELECT 1 FROM sqlite_master WHERE lower(name) GLOB 'lifecycle_*'),
+                EXISTS(SELECT 1 FROM pragma_table_info('scopes') WHERE name='source_channel' COLLATE NOCASE)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if lifecycle {
+        tx.query_row(INTACT_LIFECYCLE, [], |_| Ok(()))?;
+    }
+    let batch = Batch { tx, history, lifecycle, scope_channels };
+    let size = rows.len();
+    let mut result = BatchResult { inserted: 0, updated: 0, failed: 0 };
+    for row in rows {
+        match write(&batch, row)? {
+            Outcome::Inserted => result.inserted += 1,
+            Outcome::Updated => result.updated += 1,
+            Outcome::Skipped => {}
+            Outcome::Rejected => {
+                batch.tx.rollback()?;
+                return Ok(BatchResult { inserted: 0, updated: 0, failed: size });
+            }
         }
     }
-
-    tx.commit()
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    Ok(BatchResult {
-        inserted,
-        updated,
-        failed,
-    })
+    batch.tx.commit()?;
+    Ok(result)
 }
 
-// ============================================================================
-// Internal Helper Functions
-// ============================================================================
-
-/// Insert or update an entity (UPSERT logic).
-/// Returns Ok(true) if inserted, Ok(false) if updated, Err on failure.
-fn insert_or_update_entity(tx: &Transaction, entity: &EntityInsert) -> Result<bool, MnemosyneError> {
-    // Check if entity exists
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM entities WHERE id = ? LIMIT 1)",
-        [&entity.id],
-        |row| row.get(0),
-    ).unwrap_or(false);
-
-    if exists {
-        // Update existing entity
-        tx.execute(
-            "UPDATE entities SET type = ?, name = ?, properties = ?, updated_at = ?, version = ?, scope_id = ?, source_channel = ?, content_hash = ? WHERE id = ?",
-            [
-                &entity.entity_type,
-                &entity.name,
-                &entity.properties,
-                &entity.updated_at,
-                &entity.version.to_string(),
-                &entity.scope_id.clone().unwrap_or_else(|| "NULL".to_string()),
-                &entity.source_channel,
-                &entity.content_hash.clone().unwrap_or_else(|| "NULL".to_string()),
-                &entity.id,
-            ],
-        ).map_err(|e| MnemosyneError::Db(e))?;
-        Ok(false)
-    } else {
-        // Insert new entity
-        tx.execute(
-            "INSERT INTO entities (id, type, name, properties, created_at, updated_at, version, scope_id, source_channel, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                &entity.id,
-                &entity.entity_type,
-                &entity.name,
-                &entity.properties,
-                &entity.created_at,
-                &entity.updated_at,
-                &entity.version.to_string(),
-                &entity.scope_id.clone().unwrap_or_else(|| "NULL".to_string()),
-                &entity.source_channel,
-                &entity.content_hash.clone().unwrap_or_else(|| "NULL".to_string()),
-            ],
-        ).map_err(|e| MnemosyneError::Db(e))?;
-        Ok(true)
-    }
-}
-
-/// Insert or update a relation (UPSERT logic).
-/// Returns Ok(true) if inserted, Ok(false) if updated, Err on failure.
-fn insert_or_update_relation(tx: &Transaction, relation: &RelationInsert) -> Result<bool, MnemosyneError> {
-    // Check if relation exists
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM relations WHERE id = ? LIMIT 1)",
-        [&relation.id],
-        |row| row.get(0),
-    ).unwrap_or(false);
-
-    if exists {
-        // Update existing relation
-        tx.execute(
-            "UPDATE relations SET source_id = ?, target_id = ?, relation_type = ?, properties = ?, version = ?, scope_id = ?, source_channel = ? WHERE id = ?",
-            [
-                &relation.source_id,
-                &relation.target_id,
-                &relation.relation_type,
-                &relation.properties,
-                &relation.version.to_string(),
-                &relation.scope_id.clone().unwrap_or_else(|| "NULL".to_string()),
-                &relation.source_channel,
-                &relation.id,
-            ],
-        ).map_err(|e| MnemosyneError::Db(e))?;
-        Ok(false)
-    } else {
-        // Insert new relation
-        tx.execute(
-            "INSERT INTO relations (id, source_id, target_id, relation_type, properties, created_at, version, scope_id, source_channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                &relation.id,
-                &relation.source_id,
-                &relation.target_id,
-                &relation.relation_type,
-                &relation.properties,
-                &relation.created_at,
-                &relation.version.to_string(),
-                &relation.scope_id.clone().unwrap_or_else(|| "NULL".to_string()),
-                &relation.source_channel,
-            ],
-        ).map_err(|e| MnemosyneError::Db(e))?;
-        Ok(true)
-    }
-}
-
-/// Update an entity with optional skip-unchanged optimization.
-/// Returns Ok(true) if updated, Ok(false) if skipped, Err on failure.
-fn update_entity(tx: &Transaction, entity: &EntityUpdate, skip_unchanged: bool) -> Result<bool, MnemosyneError> {
-    // Check if entity exists
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM entities WHERE id = ? LIMIT 1)",
-        [&entity.id],
-        |row| row.get(0),
-    ).unwrap_or(false);
-
-    if !exists {
-        return Err(MnemosyneError::InvalidInput(format!("Entity not found: {}", entity.id)));
-    }
-
-    // Check for skip-unchanged optimization
-    if skip_unchanged && entity.content_hash.is_some() {
-        let stored_hash: Option<String> = tx.query_row(
-            "SELECT content_hash FROM entities WHERE id = ?",
-            [&entity.id],
-            |row| row.get(0),
-        ).ok();
-
-        if stored_hash == entity.content_hash {
-            // Content unchanged, skip update
+impl Batch<'_> {
+    fn allowed(
+        &self,
+        kind: &str,
+        id: &str,
+        scope: Option<&str>,
+        channel: &str,
+        properties: &str,
+    ) -> rusqlite::Result<bool> {
+        if channel == "work-slack" || properties.contains('\0') {
             return Ok(false);
         }
+        // json_each compares decoded top-level keys, including escaped names
+        // and keys whose value is JSON null. Never interpret nested metadata.
+        let live: bool = self.tx.prepare_cached(
+            "SELECT CASE WHEN json_valid(?1) THEN json_type(?1)='object'
+                AND NOT EXISTS(SELECT 1 FROM json_each(?1) WHERE key='tombstoned_at')
+             ELSE 0 END",
+        )?.query_row([properties], |r| r.get(0))?;
+        if !live {
+            return Ok(false);
+        }
+        if self.scope_channels && scope.is_some() {
+            let isolated: bool = self.tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM scopes WHERE id=? AND source_channel='work-slack')",
+            )?.query_row([scope], |r| r.get(0))?;
+            if isolated {
+                return Ok(false);
+            }
+        }
+        // Check before even a hash skip. Excluded IDs remain managed after
+        // their current row disappears; never open the lifecycle writing gate.
+        if !self.lifecycle {
+            return Ok(true);
+        }
+        self.tx.prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM lifecycle_managed WHERE kind=? AND target_id=?)",
+        )?.query_row([kind, id], |row| row.get(0))
     }
 
-    // Perform update
-    tx.execute(
-        "UPDATE entities SET type = ?, name = ?, properties = ?, updated_at = ?, scope_id = ?, source_channel = ?, content_hash = COALESCE(?, content_hash) WHERE id = ?",
-        [
-            &entity.entity_type,
-            &entity.name,
-            &entity.properties,
-            &entity.updated_at,
-            &entity.scope_id.clone().unwrap_or_else(|| "NULL".to_string()),
-            &entity.source_channel,
-            &entity.content_hash.clone().unwrap_or_else(|| "NULL".to_string()),
-            &entity.id,
-        ],
-    ).map_err(|e| MnemosyneError::Db(e))?;
+    fn entity(
+        &self,
+        row: EntityUpdate,
+        insert: Option<(String, i32)>,
+        skip_unchanged: bool,
+    ) -> rusqlite::Result<Outcome> {
+        if !self.allowed("entity", &row.id, row.scope_id.as_deref(), &row.source_channel, &row.properties)? {
+            return Ok(Outcome::Rejected);
+        }
+        let existing = self.tx.prepare_cached(
+            "SELECT version,
+                    scope_id IS ?2 AND source_channel IS NOT 'work-slack'
+                        AND (?7='legacy' OR source_channel IS 'legacy' OR source_channel IS ?7)
+                        AND NOT EXISTS(SELECT 1 FROM json_each(properties) WHERE key='tombstoned_at'),
+                    content_hash IS ?3,
+                    type=?4 AND name=?5 AND properties IS ?6
+                        AND (?7='legacy' OR source_channel IS ?7)
+             FROM entities WHERE id=?1",
+        )?.query_row(
+            params![row.id, row.scope_id, row.content_hash, row.entity_type, row.name,
+                    row.properties, row.source_channel],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+        ).optional()?;
 
-    Ok(true)
+        let (outcome, action, changed) = if let Some((version, allowed, same_hash, same)) = existing {
+            if !allowed {
+                return Ok(Outcome::Rejected);
+            }
+            if let Some((_, incoming)) = insert {
+                let incoming = i64::from(incoming);
+                if incoming == version && same && (row.content_hash.is_none() || same_hash) {
+                    return Ok(Outcome::Skipped);
+                }
+                if incoming - 1 != version {
+                    return Ok(Outcome::Rejected);
+                }
+            } else if skip_unchanged && row.content_hash.is_some() && same_hash {
+                return Ok(Outcome::Skipped);
+            }
+            let changes = self.tx.prepare_cached(
+                "UPDATE entities SET type=?, name=?, properties=?, updated_at=?, version=version+1,
+                    source_channel=COALESCE(NULLIF(?, 'legacy'), source_channel),
+                    content_hash=COALESCE(?, content_hash) WHERE id=?",
+            )?.execute(params![row.entity_type, row.name, row.properties, row.updated_at,
+                               row.source_channel, row.content_hash, row.id])?;
+            (Outcome::Updated, "updated", changes)
+        } else {
+            let Some((created_at, version)) = insert else {
+                return Ok(Outcome::Rejected);
+            };
+            let changes = self.tx.prepare_cached(
+                "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,
+                    scope_id,source_channel,content_hash) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            )?.execute(params![row.id, row.entity_type, row.name, row.properties, created_at,
+                               row.updated_at, version, row.scope_id, row.source_channel, row.content_hash])?;
+            (Outcome::Inserted, "created", changes)
+        };
+        if changed != 1 {
+            return Ok(Outcome::Rejected);
+        }
+        if self.history {
+            let recorded = self.tx.prepare_cached(
+                "INSERT INTO entity_history (entity_id,type,name,properties,changed_at,change_type,version)
+                 SELECT id,type,name,properties,updated_at,?,version FROM entities WHERE id=?",
+            )?.execute(params![action, row.id])?;
+            if recorded != 1 {
+                return Ok(Outcome::Rejected);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn relation(&self, row: RelationInsert) -> rusqlite::Result<Outcome> {
+        if !self.allowed("relation", &row.id, row.scope_id.as_deref(), &row.source_channel, &row.properties)? {
+            return Ok(Outcome::Rejected);
+        }
+        let mut endpoint = self.tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM entities WHERE id=? AND scope_id IS ?
+                AND source_channel IS NOT 'work-slack'
+                AND NOT EXISTS(SELECT 1 FROM json_each(properties) WHERE key='tombstoned_at'))",
+        )?;
+        for id in [&row.source_id, &row.target_id] {
+            if !endpoint.query_row(params![id, row.scope_id], |r| r.get::<_, bool>(0))? {
+                return Ok(Outcome::Rejected);
+            }
+        }
+        let existing = self.tx.prepare_cached(
+            "SELECT version,
+                    scope_id IS ?2 AND source_channel IS NOT 'work-slack'
+                        AND (?7='legacy' OR source_channel IS 'legacy' OR source_channel IS ?7)
+                        AND NOT EXISTS(SELECT 1 FROM json_each(properties) WHERE key='tombstoned_at')
+                        AND source_id=?3 AND target_id=?4 AND relation_type=?5,
+                    properties IS ?6 AND (?7='legacy' OR source_channel IS ?7)
+             FROM relations WHERE id=?1",
+        )?.query_row(
+            params![row.id, row.scope_id, row.source_id, row.target_id, row.relation_type,
+                    row.properties, row.source_channel],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)),
+        ).optional()?;
+
+        let (outcome, changed) = if let Some((version, allowed, same)) = existing {
+            if !allowed {
+                return Ok(Outcome::Rejected);
+            }
+            if i64::from(row.version) == version && same {
+                return Ok(Outcome::Skipped);
+            }
+            if i64::from(row.version) - 1 != version {
+                return Ok(Outcome::Rejected);
+            }
+            let changes = self.tx.prepare_cached(
+                "UPDATE relations SET properties=?, version=version+1,
+                    source_channel=COALESCE(NULLIF(?, 'legacy'), source_channel) WHERE id=?",
+            )?.execute(params![row.properties, row.source_channel, row.id])?;
+            (Outcome::Updated, changes)
+        } else {
+            let changes = self.tx.prepare_cached(
+                "INSERT INTO relations (id,source_id,target_id,relation_type,properties,created_at,
+                    version,scope_id,source_channel) VALUES (?,?,?,?,?,?,?,?,?)",
+            )?.execute(params![row.id, row.source_id, row.target_id, row.relation_type,
+                               row.properties, row.created_at, row.version, row.scope_id, row.source_channel])?;
+            (Outcome::Inserted, changes)
+        };
+        Ok(if changed == 1 { outcome } else { Outcome::Rejected })
+    }
 }
 
 // ============================================================================

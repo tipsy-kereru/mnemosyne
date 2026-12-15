@@ -23,7 +23,7 @@ def _label(value: str) -> str:
 
 
 def _knowledge(conn, scope_id, nodes, edges):
-    where = f"scope_id = ? AND {_isolation_clause()}"
+    where = f"scope_id COLLATE BINARY = ? AND {_isolation_clause()}"
     params = (scope_id, *_ISOLATION_PARAMS)
     for key, kind, name, props in conn.execute(
         f"SELECT id, type, name, properties FROM entities WHERE {where} ORDER BY id", params

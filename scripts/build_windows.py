@@ -60,6 +60,8 @@ def main() -> None:
         str(root),
         "--recursive-copy-metadata",
         "mnemosyne-kg",
+        "--exclude-module",
+        "networkx",
         "--hidden-import",
         "ctypes",
         "--hidden-import",

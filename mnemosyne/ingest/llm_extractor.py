@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from mnemosyne.ingest.documents import document_core
 from mnemosyne.ingest.llm_bridge import SCHEMA_HINTS, LLMBridge
 
 logger = logging.getLogger(__name__)
@@ -47,10 +48,12 @@ class ParsedIngestResult:
     relations: list[IngestRelation] = field(default_factory=list)
     source_file: str = ""
     domain: str = "daily"
+    error: str = ""
 
 
 _CODE_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".rb"}
-_TEXT_EXTS = {".md", ".txt", ".json", ".yml", ".yaml"}
+MARKDOWN_EXTENSIONS = {".md", ".markdown"}
+SUPPORTED_EXTENSIONS = _CODE_EXTS | MARKDOWN_EXTENSIONS | {".txt", ".json", ".yml", ".yaml"}
 
 
 # @MX:ANCHOR: [AUTO] LLMExtractor is the primary extraction interface.
@@ -81,8 +84,9 @@ class LLMExtractor:
         for chunk in self._chunk(text, _CHUNK_SIZE):
             payload = self.bridge.extract(chunk, schema_hint=schema_hint, domain=domain)
             if payload.get("error"):
-                logger.warning(
-                    "Extraction error on %s: %s", source_file, payload.get("error")
+                # A failed chunk invalidates the whole snapshot, including earlier chunks.
+                return ParsedIngestResult(
+                    source_file=source_file, domain=domain, error=str(payload["error"])
                 )
 
             for raw_node in payload.get("nodes") or []:
@@ -119,7 +123,7 @@ class LLMExtractor:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             logger.error("Could not read %s: %s", path, exc)
-            return ParsedIngestResult(source_file=str(path), domain=domain)
+            return ParsedIngestResult(source_file=str(path), domain=domain, error=str(exc))
 
         return self.extract_text(
             text,
@@ -131,21 +135,27 @@ class LLMExtractor:
 
     @staticmethod
     def _chunk(text: str, size: int) -> list[str]:
+        if size <= 0:
+            raise ValueError("chunk size must be positive")
         if len(text) <= size:
             return [text]
+        native = document_core()
+        if native is not None:
+            return native.document_chunks(text, size)
         chunks: list[str] = []
-        remaining = text
-        while len(remaining) > size:
-            window = remaining[:size]
-            split = window.rfind("\n\n")
-            if split < int(size * 0.5):
-                split = window.rfind("\n")
-            if split <= 0:
-                split = size
-            chunks.append(remaining[:split])
-            remaining = remaining[split:]
-        if remaining.strip():
-            chunks.append(remaining)
+        start = 0
+        while len(text) - start > size:
+            end = start + size
+            split = text.rfind("\n\n", start, end)
+            if split < start + size // 2:
+                split = text.rfind("\n", start, end)
+            if split <= start:
+                split = end
+            chunks.append(text[start:split])
+            start = split
+        tail = text[start:]
+        if tail.strip():
+            chunks.append(tail)
         return chunks
 
     @staticmethod
@@ -204,4 +214,4 @@ def is_code_file(path: Path) -> bool:
 
 def is_supported_file(path: Path) -> bool:
     """Return True if ``path`` is a file the ingester knows how to read."""
-    return path.suffix.lower() in (_CODE_EXTS | _TEXT_EXTS)
+    return path.suffix.lower() in SUPPORTED_EXTENSIONS

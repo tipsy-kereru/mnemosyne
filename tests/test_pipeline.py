@@ -301,10 +301,9 @@ class TestExtractionPipeline:
         pipeline.run()
         # Entities should be updated, not duplicated.
         entities = kg.get_entities_by_type("function")
-        names = [e.name for e in entities]
-        # foo appears once per scope (updated version)
-        foo_count = names.count("foo")
-        assert foo_count <= 2  # at most one per run scope
+        (foo,) = [e for e in entities if e.name == "foo" and e.scope_id == "s1"]
+        assert foo.version == 2
+        assert {row["change_type"] for row in kg.get_entity_history(foo.id)} == {"created", "updated"}
 
     def test_two_pass_relation_storage(self, kg, tmp_path):
         """REQ-004: Relations stored after all entities (name-to-ID resolution)."""

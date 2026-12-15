@@ -67,7 +67,8 @@ fn test_sanitize_type() {
     // Test type sanitization
     let inputs = vec![
         ("function", "function"),
-        ("test-type", "test_type"),
+        ("test-type", "test-type"),
+        ("test_type", "test_type"),
         ("test type", "test_type"),
         ("test:type", "test_type"),
     ];

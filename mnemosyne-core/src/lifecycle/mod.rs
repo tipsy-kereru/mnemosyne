@@ -1,0 +1,277 @@
+//! Graph and lifecycle transactions on the caller's SQLite connection.
+
+use chrono::{SecondsFormat, Utc};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+mod backup;
+mod changes;
+mod code_index;
+mod document;
+#[cfg(feature = "host-sqlite")]
+pub use document::{index_documents, markdown_sections};
+mod file_changes;
+mod graph_write;
+mod migration;
+mod numbers;
+use numbers::normalize_numbers;
+mod project_index;
+mod projection;
+#[cfg(feature = "cli")]
+mod publish;
+mod registry;
+#[cfg(feature = "cli")]
+pub(crate) mod registry_cli;
+mod source;
+mod storage;
+mod watch;
+mod watch_events;
+mod wiki;
+
+#[cfg(feature = "host-sqlite")]
+pub use watch::watch_project;
+
+#[cfg(feature = "host-sqlite")]
+mod driver;
+#[cfg(feature = "host-sqlite")]
+mod graph_read;
+#[cfg(feature = "cli")]
+pub(crate) mod native;
+#[cfg(feature = "host-sqlite")]
+pub(crate) use driver::ensure_sqlite;
+#[cfg(feature = "host-sqlite")]
+pub use driver::{
+    backup_graph, graph_registry, install_sqlite_driver, lifecycle_apply, migrate_graph,
+    render_lifecycle_wiki, write_graph_record,
+};
+#[cfg(feature = "host-sqlite")]
+pub use graph_read::read_graph;
+
+const RESERVED: &[&str] = &[
+    "source_file",
+    "source_files",
+    "evidence",
+    "corrections",
+    "conflicts",
+    "review_required",
+];
+
+#[derive(Debug, thiserror::Error)]
+enum WriteError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Missing(String),
+    #[error(transparent)]
+    Sql(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+type WriteResult<T> = Result<T, WriteError>;
+
+fn invalid(message: impl Into<String>) -> WriteError {
+    WriteError::Invalid(message.into())
+}
+
+fn text<'a>(obj: &'a Value, key: &str) -> WriteResult<&'a str> {
+    obj[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| invalid(format!("{key} must be a nonempty string")))
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)
+}
+
+fn parse(s: &str) -> WriteResult<Value> {
+    serde_json::from_str(s).map_err(|e| invalid(format!("invalid lifecycle JSON: {e}")))
+}
+
+fn encode(value: &Value) -> WriteResult<String> {
+    serde_json::to_string(value).map_err(|e| invalid(e.to_string()))
+}
+
+fn sha256(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+
+fn digest(value: &Value) -> WriteResult<String> {
+    Ok(sha256(&encode(value)?))
+}
+
+// JSON comparisons in the existing store follow Python numeric equality, including
+// nested values. Never coerce large, distinct integers to the same f64.
+fn same(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(v, w)| same(v, w))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
+        }
+        (Value::Bool(v), Value::Number(n)) | (Value::Number(n), Value::Bool(v)) => {
+            n.as_f64() == Some(if *v { 1.0 } else { 0.0 })
+        }
+        (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
+            match (x.as_f64(), y.as_f64()) {
+                (Some(f), Some(g)) if f == g => {
+                    (x.is_f64() || x.to_string() == format!("{f:.0}"))
+                        && (y.is_f64() || y.to_string() == format!("{g:.0}"))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+struct Db<'db> {
+    conn: &'db Connection,
+    emit_delta: bool,
+}
+
+impl Db<'_> {
+    fn state(&self) -> WriteResult<Value> {
+        let mut state = self
+            .one(
+                "SELECT generation, wiki_dirty FROM lifecycle_state WHERE id=1",
+                (),
+            )?
+            .ok_or_else(|| invalid("missing lifecycle state"))?;
+        state["wiki_dirty"] = Value::Bool(state["wiki_dirty"] == 1);
+        Ok(state)
+    }
+
+    fn generation(&self) -> WriteResult<i64> {
+        self.state()?["generation"]
+            .as_i64()
+            .ok_or_else(|| invalid("invalid generation"))
+    }
+
+    fn bump(&self, dirty: bool) -> WriteResult<()> {
+        self.write_one("UPDATE lifecycle_state SET generation=generation+1, wiki_dirty=MAX(wiki_dirty,?) WHERE id=1", (dirty,))
+    }
+
+    fn isolated(&self, channel: &str) -> bool {
+        channel == "work-slack"
+    }
+
+    fn validate_scope(&self, scope: Option<&str>) -> WriteResult<()> {
+        if let Some(id) = scope {
+            if self
+                .one(
+                    "SELECT 1 FROM scopes WHERE id=? AND source_channel='work-slack'",
+                    (id,),
+                )?
+                .is_some()
+            {
+                return Err(invalid("isolated scope cannot enter lifecycle graph"));
+            }
+        }
+        Ok(())
+    }
+
+    fn enroll(&self, kind: &str, id: &str, scope: Option<&str>) -> WriteResult<()> {
+        if let Some(row) = self.one(
+            "SELECT scope_id FROM lifecycle_managed WHERE kind=? AND target_id=?",
+            (kind, id),
+        )? {
+            if row["scope_id"].as_str() != scope {
+                return Err(invalid("target_id collision across scopes"));
+            }
+            return Ok(());
+        }
+        let sql = match kind {
+            "entity" => "SELECT * FROM entities WHERE id=?",
+            "relation" => "SELECT * FROM relations WHERE id=?",
+            _ => return Err(invalid("invalid managed target kind")),
+        };
+        if let Some(mut row) = self.one(sql, (id,))? {
+            if row["scope_id"].as_str() != scope
+                || row["source_channel"]
+                    .as_str()
+                    .is_some_and(|c| self.isolated(c))
+            {
+                return Err(invalid("legacy target scope/channel collision"));
+            }
+            let props = row["properties"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("{}");
+            row["properties"] = parse(props)?;
+            self.write_one(
+                "INSERT INTO lifecycle_legacy VALUES (?,?,?)",
+                (kind, id, encode(&row)?),
+            )?;
+        }
+        self.write_one(
+            "INSERT INTO lifecycle_managed VALUES (?,?,?)",
+            (kind, id, scope),
+        )
+    }
+
+    fn apply_request(&self, request: &Value, canonical: &str) -> WriteResult<String> {
+        if !request.is_object() {
+            return Err(invalid("request must be an object"));
+        }
+        self.transaction(true, || {
+            self.apply(request, canonical, source::Replacement::Full)
+        })
+    }
+
+    fn apply(
+        &self,
+        req: &Value,
+        canonical: &str,
+        mode: source::Replacement,
+    ) -> WriteResult<String> {
+        let action = text(req, "action")?;
+        let job = if matches!(action, "replace" | "delete" | "execute") {
+            let id = text(req, "job_id")?;
+            let hash = sha256(canonical);
+            if let Some(row) = self.one(
+                "SELECT request_digest,result FROM lifecycle_jobs WHERE job_id=?",
+                (id,),
+            )? {
+                if row["request_digest"] != hash {
+                    return Err(invalid("job_id reused for a different request"));
+                }
+                let mut saved = parse(text(&row, "result")?)?;
+                let state = self.state()?;
+                saved["status"] = json!("duplicate");
+                saved["applied_generation"] = saved["generation"].take();
+                saved["generation"] = state["generation"].clone();
+                saved["wiki_dirty"] = state["wiki_dirty"].clone();
+                return encode(&saved);
+            }
+            Some((id, hash))
+        } else {
+            None
+        };
+        let mut result = match action {
+            "observe" => source::observe(self, req)?,
+            "replace" => source::replace(self, req, mode)?,
+            "delete" => source::delete(self, req)?,
+            "approve" => changes::approve(self, req)?,
+            "execute" => changes::execute(self, req)?,
+            _ => return Err(invalid("unknown lifecycle action")),
+        };
+        let mut state = self.state()?;
+        result["generation"] = state["generation"].take();
+        result["wiki_dirty"] = state["wiki_dirty"].take();
+        let response = encode(&result)?;
+        if let Some((id, hash)) = job {
+            self.write_one(
+                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?)",
+                (id, hash, &response, now()),
+            )?;
+        }
+        Ok(response)
+    }
+}

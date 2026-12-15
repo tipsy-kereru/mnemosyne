@@ -1,0 +1,659 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+type Key<'a> = (&'a str, &'a str);
+
+// Legacy graph columns can contain empty strings, unlike new request fields.
+fn column<'a>(row: &'a Value, name: &str) -> WriteResult<&'a str> {
+    row[name]
+        .as_str()
+        .ok_or_else(|| invalid(format!("invalid lifecycle column: {name}")))
+}
+
+fn revision(row: &Value) -> WriteResult<i64> {
+    row["revision"]
+        .as_i64()
+        .ok_or_else(|| invalid("invalid evidence revision"))
+}
+
+#[derive(Default)]
+struct Reviews<'a> {
+    sources: BTreeSet<(&'a str, &'a str, &'a str)>,
+    details: Vec<(&'a str, &'a str, i64, String)>,
+}
+
+fn merge<'a>(
+    (kind, id): Key<'a>,
+    items: &[&'a Value],
+    corrections: &[&'a Value],
+    reviews: &mut Reviews<'a>,
+) -> WriteResult<Value> {
+    let first = items[0];
+    let fields: &[&str] = if kind == "entity" {
+        &["type", "name"]
+    } else {
+        &["source_id", "target_id", "relation_type"]
+    };
+    let mut result = json!({
+        "scope_id": first["scope_id"],
+        "source_channel": first["source_channel"],
+    });
+    for &field in fields {
+        result[field] = first["payload"][field].clone();
+    }
+
+    let mut properties = json!({});
+    let mut conflicts: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    let mut evidence = Vec::with_capacity(items.len());
+    let mut locations = BTreeSet::new();
+    for &meta in items {
+        let item = &meta["payload"];
+        for &field in fields {
+            if item[field] != result[field] {
+                return Err(invalid(format!(
+                    "incompatible identity for {kind} {id}: {field}"
+                )));
+            }
+        }
+        let location = column(meta, "location")?;
+        if !location.is_empty() {
+            locations.insert(location);
+        }
+        let mut provenance = json!({
+            "source_id": meta["source_id"],
+            "revision": meta["revision"],
+            "location": location,
+        });
+        for field in ["locator", "excerpt"] {
+            if let Some(value) = item.get(field) {
+                provenance[field] = value.clone();
+            }
+        }
+        evidence.push(provenance);
+        for (prop, value) in item["properties"]
+            .as_object()
+            .ok_or_else(|| invalid("invalid evidence properties"))?
+        {
+            if RESERVED.contains(&prop.as_str()) {
+                continue;
+            }
+            if let Some(existing) = properties.get(prop) {
+                if !same(existing, value) {
+                    conflicts.entry(prop).or_default().push(json!({
+                        "existing": existing,
+                        "incoming": value,
+                        "source_id": meta["source_id"],
+                        "revision": meta["revision"],
+                        "resolution": "unresolved",
+                    }));
+                }
+            } else {
+                properties[prop] = value.clone();
+            }
+        }
+    }
+    let mut review = !conflicts.is_empty();
+    if review {
+        properties["conflicts"] = json!(conflicts);
+        for &meta in items {
+            if revision(meta)? != 0 {
+                reviews
+                    .sources
+                    .insert((kind, id, column(meta, "source_id")?));
+            }
+        }
+    }
+
+    let mut refs = Vec::with_capacity(corrections.len());
+    for &correction in corrections {
+        let record_id = column(correction, "record_id")?;
+        let change = parse(column(correction, "change_json")?)?;
+        let prop = text(&change, "property")?;
+        for &meta in items {
+            let Some(value) = meta["payload"]["properties"].get(prop) else {
+                continue;
+            };
+            if same(value, &change["value"]) {
+                continue;
+            }
+            review = true;
+            let source = column(meta, "source_id")?;
+            let rev = revision(meta)?;
+            let detail = encode(&json!({
+                "property": prop,
+                "source_value": value,
+                "corrected_value": change["value"],
+            }))?;
+            reviews.details.push((record_id, source, rev, detail));
+            reviews.sources.insert((kind, id, source));
+        }
+        properties[prop] = change["value"].clone();
+        refs.push(json!({
+            "record_id": record_id,
+            "property": prop,
+            "effective_scope": change["effective_scope"],
+        }));
+    }
+    if !refs.is_empty() {
+        properties["corrections"] = Value::Array(refs);
+    }
+    properties["evidence"] = Value::Array(evidence);
+    properties["source_files"] = json!(locations);
+    properties["source_file"] = json!(locations
+        .iter()
+        .next()
+        .copied()
+        .unwrap_or("graph://legacy-unattributed"));
+    properties["review_required"] = Value::Bool(review);
+    result["properties"] = Value::String(encode(&properties)?);
+    Ok(result)
+}
+
+fn endpoints_visible(
+    db: &Db<'_>,
+    row: &Value,
+    visible: &HashSet<&str>,
+    full: bool,
+) -> WriteResult<bool> {
+    for key in ["source_id", "target_id"] {
+        let id = column(row, key)?;
+        // An affected managed node may still have its old row until publish.
+        if visible.contains(id) {
+            continue;
+        }
+        let outside = if full {
+            "SELECT 1 FROM entities WHERE id=?1 AND NOT EXISTS (
+               SELECT 1 FROM lifecycle_managed WHERE kind='entity' AND target_id=?1)"
+        } else {
+            "SELECT 1 FROM entities WHERE id=?1 AND NOT EXISTS (
+               SELECT 1 FROM lifecycle_projection_dirty d JOIN lifecycle_managed m USING(kind,target_id)
+               WHERE d.kind='entity' AND d.target_id=?1)"
+        };
+        if db.one(outside, (id,))?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn block(db: &Db<'_>, id: &str, edge: &Value) -> WriteResult<()> {
+    db.exec(
+        "INSERT OR IGNORE INTO lifecycle_projection_blocked VALUES (?1,?2),(?1,?3)",
+        (id, column(edge, "source_id")?, column(edge, "target_id")?),
+    )?;
+    Ok(())
+}
+
+// Favor incremental work below the noisy crossover in scripts/bench/projection.py.
+const FULL_PERCENT: i64 = 90;
+
+// Install once, in the first delta's transaction. Older full-replacement writers
+// can then retire a project containing rows from more than one applied revision.
+pub(super) fn track_retirements(db: &Db<'_>) -> WriteResult<()> {
+    if db
+        .conn
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='lifecycle_project_revision'
+         AND instr(sql,'OLD.applied_revision')>0",
+        )?
+        .exists(())?
+    {
+        db.batch(
+            "DROP TRIGGER lifecycle_project_revision;
+             CREATE TRIGGER lifecycle_project_retire AFTER UPDATE OF active ON lifecycle_evidence
+             WHEN OLD.active=1 AND NEW.active=0
+             BEGIN
+                INSERT OR IGNORE INTO lifecycle_projection_dirty VALUES (OLD.kind,OLD.target_id);
+             END;
+             CREATE TRIGGER lifecycle_project_revision AFTER UPDATE OF applied_revision ON lifecycle_sources
+             BEGIN
+                INSERT OR IGNORE INTO lifecycle_projection_dirty
+                SELECT kind,target_id FROM lifecycle_evidence
+                WHERE source_id=NEW.source_id AND revision=NEW.applied_revision;
+             END;"
+        )?;
+    }
+    Ok(())
+}
+
+fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
+    let installed: i64 = db.conn.prepare_cached(
+        "SELECT count(*) FROM sqlite_master WHERE name IN (
+            'lifecycle_projection_dirty','lifecycle_projection_blocked','lifecycle_projection_review',
+            'lifecycle_project_revision','lifecycle_project_move','lifecycle_project_change',
+            'lifecycle_project_legacy','lifecycle_project_node_add','lifecycle_project_node_remove',
+            'lifecycle_project_node_move','lifecycle_project_edge_add','lifecycle_project_edge_move')
+            AND (name!='lifecycle_project_revision' OR instr(sql,'OLD.applied_revision')>0
+                 OR EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='lifecycle_project_retire'))"
+    )?.query_row((), |row| row.get(0))?;
+    match installed {
+        0 => {
+            db.batch(include_str!("projection.sql"))?;
+            Ok(true)
+        }
+        12 => Ok(false),
+        _ => Err(invalid("incomplete projection schema")),
+    }
+}
+
+fn prepare_projection(db: &Db<'_>) -> WriteResult<bool> {
+    // Drive each lookup from the small work set, not from all active evidence.
+    db.exec(
+        "INSERT OR IGNORE INTO lifecycle_projection_dirty
+         SELECT e.kind,e.target_id FROM lifecycle_projection_dirty d
+         CROSS JOIN lifecycle_evidence e ON e.source_id=d.target_id
+         WHERE d.kind='source' AND e.active=1",
+        (),
+    )?;
+    // Bound both probes by the direct work set. A tiny change must not count
+    // the whole graph, including when most rows are hidden or unmanaged.
+    let full = db.one(
+        "WITH budget(n) AS (
+             SELECT count(*) * 100 / ? FROM lifecycle_projection_dirty WHERE kind IN ('entity','relation'))
+         SELECT 1 FROM budget WHERE n>0
+         AND NOT EXISTS (SELECT 1 FROM lifecycle_managed LIMIT 1 OFFSET (SELECT n FROM budget))
+         AND NOT EXISTS (SELECT 1 FROM (SELECT id FROM entities UNION ALL SELECT id FROM relations)
+                         LIMIT 1 OFFSET (SELECT n FROM budget))",
+        (FULL_PERCENT,),
+    )?.is_some();
+    if full {
+        db.exec("DELETE FROM lifecycle_projection_blocked", ())?;
+        db.exec("DELETE FROM lifecycle_projection_review", ())?;
+        db.exec(
+            "UPDATE lifecycle_sources SET state='applied' WHERE state='review'",
+            (),
+        )?;
+        return Ok(true);
+    }
+    db.exec(
+        "INSERT OR IGNORE INTO lifecycle_projection_dirty
+         SELECT 'relation',r.id FROM lifecycle_projection_dirty d
+         CROSS JOIN relations r ON r.source_id=d.target_id WHERE d.kind='entity'
+         UNION ALL SELECT 'relation',r.id FROM lifecycle_projection_dirty d
+         CROSS JOIN relations r ON r.target_id=d.target_id WHERE d.kind='entity'
+         UNION ALL SELECT 'relation',b.relation_id FROM lifecycle_projection_dirty d
+         CROSS JOIN lifecycle_projection_blocked b ON b.endpoint=d.target_id WHERE d.kind='entity'",
+        (),
+    )?;
+    db.exec(
+        "DELETE FROM lifecycle_projection_blocked WHERE relation_id IN (
+            SELECT target_id FROM lifecycle_projection_dirty WHERE kind='relation')",
+        (),
+    )?;
+    // Only clear a source if every outstanding conflict is being recomputed.
+    db.exec(
+        "UPDATE lifecycle_sources SET state='applied' WHERE state='review' AND source_id IN (
+            SELECT p.source_id FROM lifecycle_projection_dirty d
+            CROSS JOIN lifecycle_projection_review p USING(kind,target_id))
+         AND NOT EXISTS (
+            SELECT 1 FROM lifecycle_projection_review p WHERE p.source_id=lifecycle_sources.source_id
+            AND NOT EXISTS (SELECT 1 FROM lifecycle_projection_dirty d
+                            WHERE d.kind=p.kind AND d.target_id=p.target_id))",
+        (),
+    )?;
+    db.exec(
+        "DELETE FROM lifecycle_projection_review WHERE (kind,target_id) IN (
+            SELECT kind,target_id FROM lifecycle_projection_dirty)",
+        (),
+    )?;
+    Ok(false)
+}
+
+pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
+    let installed = install_projection(db)?;
+    // Check the schema and pending work even when the edit itself changed no claims.
+    if !installed
+        && !db.emit_delta
+        && !db
+            .conn
+            .prepare_cached("SELECT 1 FROM lifecycle_projection_dirty")?
+            .exists(())?
+    {
+        return Ok(db
+            .conn
+            .prepare_cached("SELECT 1 FROM lifecycle_projection_review")?
+            .exists(())?);
+    }
+    let full = installed || prepare_projection(db)?;
+    let changes = db.all(if full {
+        "SELECT target_kind,target_id,action,record_id,change_json FROM lifecycle_changes
+         WHERE active=1 AND action IN ('archive','exclude','correct') ORDER BY generation,record_id"
+    } else {
+        "SELECT c.target_kind,c.target_id,c.action,c.record_id,c.change_json
+         FROM lifecycle_projection_dirty d CROSS JOIN lifecycle_changes c
+         ON c.target_kind=d.kind AND c.target_id=d.target_id
+         WHERE c.active=1 AND c.action IN ('archive','exclude','correct') ORDER BY c.generation,c.record_id"
+    }, ())?;
+    let mut hidden = HashSet::new();
+    let mut corrections: HashMap<Key, Vec<&Value>> = HashMap::new();
+    for row in &changes {
+        let key = (column(row, "target_kind")?, column(row, "target_id")?);
+        if row["action"] == "correct" {
+            corrections.entry(key).or_default().push(row);
+        } else {
+            hidden.insert(key);
+        }
+    }
+
+    let mut evidence = db.all(if full {
+        "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
+         FROM lifecycle_evidence e JOIN lifecycle_sources s ON s.source_id=e.source_id
+         WHERE e.active=1 AND NOT EXISTS (
+             SELECT 1 FROM lifecycle_changes c WHERE c.target_kind='source' AND c.target_id=e.source_id
+             AND c.active=1 AND c.action IN ('archive','exclude'))
+         ORDER BY e.source_id,e.target_id"
+    } else {
+        "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
+         FROM lifecycle_projection_dirty d CROSS JOIN lifecycle_evidence e USING(kind,target_id)
+         JOIN lifecycle_sources s ON s.source_id=e.source_id
+         WHERE e.active=1 AND NOT EXISTS (
+             SELECT 1 FROM lifecycle_changes c WHERE c.target_kind='source' AND c.target_id=e.source_id
+             AND c.active=1 AND c.action IN ('archive','exclude'))
+         ORDER BY e.source_id,e.target_id"
+    }, ())?;
+    evidence.extend(db.all(if full {
+        "SELECT kind,target_id,payload,'legacy:unattributed' AS source_id,0 AS revision,'' AS location
+         FROM lifecycle_legacy ORDER BY rowid"
+    } else {
+        "SELECT kind,target_id,payload,'legacy:unattributed' AS source_id,0 AS revision,'' AS location
+         FROM lifecycle_projection_dirty d CROSS JOIN lifecycle_legacy l USING(kind,target_id)
+         ORDER BY l.rowid"
+    }, ())?);
+    // Preserve first encounter order for history, but give unattributed evidence
+    // precedence within its target even when other sources also support it.
+    let mut positions = HashMap::new();
+    let mut groups: Vec<(Key, Vec<&Value>)> = Vec::new();
+    for row in &mut evidence {
+        let legacy = revision(row)? == 0;
+        let mut payload = parse(column(row, "payload")?)?;
+        if legacy {
+            let fields = payload
+                .as_object_mut()
+                .ok_or_else(|| invalid("invalid legacy payload"))?;
+            for name in ["scope_id", "source_channel"] {
+                row[name] = fields
+                    .remove(name)
+                    .ok_or_else(|| invalid(format!("missing legacy {name}")))?;
+            }
+        }
+        row["payload"] = payload;
+        let key = (column(row, "kind")?, column(row, "target_id")?);
+        if hidden.contains(&key) {
+            continue;
+        }
+        let index = *positions.entry(key).or_insert_with(|| {
+            groups.push((key, Vec::new()));
+            groups.len() - 1
+        });
+        if legacy {
+            groups[index].1.insert(0, row);
+        } else {
+            groups[index].1.push(row);
+        }
+    }
+    let mut visible = HashSet::with_capacity(groups.len());
+    for &(kind, id) in positions.keys() {
+        if kind == "entity" {
+            visible.insert(id);
+        }
+    }
+
+    let mut reviews = Reviews::default();
+    let mut entities = Vec::new();
+    let mut relations = Vec::new();
+    for (key, items) in groups {
+        let edits = corrections.get(&key).map(Vec::as_slice).unwrap_or_default();
+        let payload = merge(key, &items, edits, &mut reviews)?;
+        if key.0 == "entity" {
+            entities.push((key.1, payload));
+        } else if endpoints_visible(db, &payload, &visible, full)? {
+            relations.push((key.1, payload));
+        } else {
+            block(db, key.1, &payload)?;
+        }
+    }
+    // Historical reviews are append-only. Current review membership is per
+    // target: resolving one claim cannot clear another claim's disagreement.
+    db.many(
+        "INSERT INTO lifecycle_projection_review VALUES (?,?,?)",
+        reviews.sources.into_iter().collect(),
+    )?;
+    db.exec(
+        if full {
+            "UPDATE lifecycle_sources SET state='review' WHERE state='applied' AND source_id IN (
+            SELECT source_id FROM lifecycle_projection_review)"
+        } else {
+            "UPDATE lifecycle_sources SET state='review' WHERE state='applied' AND source_id IN (
+            SELECT p.source_id FROM lifecycle_projection_dirty d
+            CROSS JOIN lifecycle_projection_review p USING(kind,target_id))"
+        },
+        (),
+    )?;
+    let review = db
+        .one("SELECT 1 FROM lifecycle_projection_review LIMIT 1", ())?
+        .is_some();
+    db.execute_many(
+        "INSERT INTO lifecycle_reviews (record_id,source_id,revision,detail) VALUES (?,?,?,?)
+         ON CONFLICT(record_id,source_id,revision) DO NOTHING",
+        reviews.details,
+    )?;
+    publish(db, &entities, &relations, &visible, full)?;
+    for row in db.all(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('search_cache','embeddings')",
+        (),
+    )? {
+        if row["name"] == "search_cache" {
+            db.exec("DELETE FROM search_cache", ())?;
+        } else {
+            db.exec(
+                "DELETE FROM embeddings WHERE entity_id IN (
+                    SELECT target_id FROM lifecycle_projection_dirty WHERE kind='entity')",
+                (),
+            )?;
+        }
+    }
+    db.exec("DELETE FROM lifecycle_projection_dirty", ())?;
+    Ok(review)
+}
+
+fn next_version(old: &Value) -> WriteResult<i64> {
+    old["version"]
+        .as_i64()
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| invalid("invalid graph version"))
+}
+
+fn changed<'a>(
+    old: Option<&'a Value>,
+    payload: &Value,
+    generation: i64,
+    timestamp: &'a str,
+) -> WriteResult<Option<(i64, &'a str)>> {
+    let Some(old) = old else {
+        return Ok(Some((generation, timestamp)));
+    };
+    let fields = payload
+        .as_object()
+        .ok_or_else(|| invalid("invalid projection"))?;
+    if fields.iter().all(|(key, value)| &old[key] == value) {
+        return Ok(None);
+    }
+    Ok(Some((next_version(old)?, column(old, "created_at")?)))
+}
+
+fn publish(
+    db: &Db<'_>,
+    entities: &[(&str, Value)],
+    relations: &[(&str, Value)],
+    visible: &HashSet<&str>,
+    full: bool,
+) -> WriteResult<()> {
+    let edges = db.all(
+        if full {
+            "SELECT r.*,m.kind AS managed,m.scope_id AS managed_scope
+         FROM relations r LEFT JOIN lifecycle_managed m ON m.kind='relation' AND m.target_id=r.id"
+        } else {
+            "SELECT r.*,m.kind AS managed,m.scope_id AS managed_scope
+         FROM lifecycle_projection_dirty d CROSS JOIN relations r ON r.id=d.target_id
+         LEFT JOIN lifecycle_managed m ON m.kind='relation' AND m.target_id=r.id
+         WHERE d.kind='relation'"
+        },
+        (),
+    )?;
+    let mut old_edges = BTreeMap::new();
+    for row in &edges {
+        let id = column(row, "id")?;
+        if !endpoints_visible(db, row, visible, full)? {
+            // Newly dependent legacy edges need independent evidence for a later restore.
+            if row["managed"].is_null() || row["managed_scope"] != row["scope_id"] {
+                db.enroll("relation", id, row["scope_id"].as_str())?;
+                block(db, id, row)?;
+            }
+        } else if row["managed"].is_null() {
+            continue;
+        }
+        old_edges.insert(id, row);
+    }
+    let nodes = db.all(if full {
+        "SELECT e.* FROM entities e JOIN lifecycle_managed m ON m.kind='entity' AND m.target_id=e.id"
+    } else {
+        "SELECT e.* FROM lifecycle_projection_dirty d CROSS JOIN lifecycle_managed m USING(kind,target_id)
+         CROSS JOIN entities e ON e.id=d.target_id WHERE d.kind='entity'"
+    }, ())?;
+    let mut old_nodes = BTreeMap::new();
+    for row in &nodes {
+        old_nodes.insert(column(row, "id")?, row);
+    }
+
+    let timestamp = now();
+    let at = timestamp.as_str();
+    let generation = db.generation()?;
+    let mut entity_rows = Vec::new();
+    let mut history = Vec::new();
+    for &(id, ref data) in entities {
+        let Some((version, created)) = changed(old_nodes.remove(id), data, generation, at)? else {
+            continue;
+        };
+        let kind = column(data, "type")?;
+        let name = column(data, "name")?;
+        let props = column(data, "properties")?;
+        entity_rows.push((
+            id,
+            kind,
+            name,
+            props,
+            created,
+            at,
+            version,
+            data["scope_id"].as_str(),
+            column(data, "source_channel")?,
+        ));
+        history.push((id, kind, name, props, at, "projected", version));
+    }
+    let mut relation_rows = Vec::new();
+    let mut pairs = Vec::new();
+    for &(id, ref data) in relations {
+        let old = old_edges.remove(id);
+        let Some((version, created)) = changed(old, data, generation, at)? else {
+            continue;
+        };
+        if let Some(edge) = old.filter(|_| db.emit_delta && !full) {
+            if edge["source_id"] != data["source_id"] || edge["target_id"] != data["target_id"] {
+                pairs.push((
+                    "edge",
+                    column(edge, "source_id")?,
+                    column(edge, "target_id")?,
+                ));
+            }
+        }
+        relation_rows.push((
+            id,
+            column(data, "source_id")?,
+            column(data, "target_id")?,
+            column(data, "relation_type")?,
+            column(data, "properties")?,
+            created,
+            version,
+            data["scope_id"].as_str(),
+            column(data, "source_channel")?,
+        ));
+    }
+
+    if db.emit_delta {
+        // Keep the committed delta connection-local, outside the replayable job
+        // payload. Both endpoints of a rewired or removed edge must be refreshed.
+        db.exec(
+            "CREATE TEMP TABLE IF NOT EXISTS lifecycle_projection_delta(
+            kind TEXT, first TEXT, second TEXT, PRIMARY KEY(kind,first,second)) WITHOUT ROWID",
+            (),
+        )?;
+        db.exec("DELETE FROM temp.lifecycle_projection_delta", ())?;
+        if full {
+            db.write_one(
+                "INSERT INTO temp.lifecycle_projection_delta VALUES ('full','','')",
+                (),
+            )?;
+        } else {
+            const DELTA: &str =
+                "INSERT OR IGNORE INTO temp.lifecycle_projection_delta VALUES (?,?,?)";
+            db.execute_many(
+                DELTA,
+                entity_rows
+                    .iter()
+                    .map(|r| ("node", r.0, ""))
+                    .chain(old_nodes.keys().map(|id| ("node", *id, "")))
+                    .collect(),
+            )?;
+            for edge in old_edges.values() {
+                pairs.push((
+                    "edge",
+                    column(edge, "source_id")?,
+                    column(edge, "target_id")?,
+                ));
+            }
+            pairs.extend(relation_rows.iter().map(|r| ("edge", r.1, r.2)));
+            db.execute_many(DELTA, pairs)?;
+        }
+    }
+
+    // Only previously managed rows absent from the new projection remain.
+    db.many(
+        "DELETE FROM relations WHERE id=?",
+        old_edges.into_keys().map(|id| (id,)).collect(),
+    )?;
+    const HISTORY: &str = "INSERT INTO entity_history
+        (entity_id,type,name,properties,changed_at,change_type,version) VALUES (?,?,?,?,?,?,?)";
+    let mut inactive = Vec::with_capacity(old_nodes.len());
+    for (&id, &row) in &old_nodes {
+        inactive.push((
+            id,
+            column(row, "type")?,
+            column(row, "name")?,
+            row["properties"].as_str(),
+            at,
+            "inactive",
+            next_version(row)?,
+        ));
+    }
+    db.many(HISTORY, inactive)?;
+    db.many(
+        "DELETE FROM entities WHERE id=?",
+        old_nodes.into_keys().map(|id| (id,)).collect(),
+    )?;
+    db.many(
+        "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
+         VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET type=excluded.type,name=excluded.name,
+         properties=excluded.properties,updated_at=excluded.updated_at,version=excluded.version,
+         scope_id=excluded.scope_id,source_channel=excluded.source_channel,content_hash=NULL",
+        entity_rows,
+    )?;
+    db.many(HISTORY, history)?;
+    db.many(
+        "INSERT INTO relations (id,source_id,target_id,relation_type,properties,created_at,version,scope_id,source_channel)
+         VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET properties=excluded.properties,version=excluded.version,
+         source_id=excluded.source_id,target_id=excluded.target_id,relation_type=excluded.relation_type,
+         scope_id=excluded.scope_id,source_channel=excluded.source_channel",
+        relation_rows,
+    )?;
+    Ok(())
+}

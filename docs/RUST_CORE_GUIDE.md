@@ -2,15 +2,187 @@
 
 ## Overview
 
-Mnemosyne v0.6.0+ includes a native Rust extension module (`mnemosyne-core`) that provides 2-5x performance improvements for core operations. The extension is automatically built when Rust toolchain is available, with seamless fallback to Python implementations.
+A core with `WIKI_INDEX_FORMAT = 1` renders the regular Wiki index. Python selects and sorts pages and preserves manual notes on write. Python renders the index if no compatible wheel is present; errors during rendering are not silently retried.
 
-## Performance Improvements
+Graph and database functions are low-level APIs for trusted local callers. A scope filter does not authorize a request. Never pass agent input directly to `execute_query`, which accepts arbitrary SQL. Use the Python lifecycle API for changes to a live knowledge store. [Migration criteria (Korean)](EXPERIENCE_GOVERNANCE_ROADMAP.ko.md)
 
-| Module | Operations | Speedup |
-|--------|-----------|---------|
-| **Wiki** | glob_markdown, rebuild_index, write_entity_page, write_source_page | 2.5-5x |
-| **Graph** | query_entities, query_relations, find_path, get_stats | 2.5-5x |
-| **Database** | execute_query, batch_insert_entities, batch_insert_relations, batch_update_entities | 3-5x |
+`LIFECYCLE_FORMAT = 1` selects Rust graph writes and lifecycle decisions. With `SQLITE_DRIVER_FORMAT = 1`, `rusqlite` also prepares statements and runs the transaction on the **same** SQLite handle. The wheel uses SQLite's extension API, not a second copy of SQLite. Temporary triggers, authorizers, WAL locks, backups and `:memory:` therefore refer to the same database. Python opens and closes the connection and still handles schema preparation and Wiki publication.
+
+With `GRAPH_READ_FORMAT = 1`, `KnowledgeGraph` uses that handle for entity, relation and history reads, FTS5 and LIKE search, scope trees, shortest paths and graph statistics. Python parses modifiers, resolves scope IDs, normalizes search terms, builds the public results and adds scope statistics. An older or absent wheel uses Python. Native errors are not retried through Python; the existing FTS-to-LIKE fallback still applies.
+
+Path queries expand the smaller directed frontier using SQLite indexes in one read snapshot. Visible parallel edges keep the first neighbor position and last visible label. Statistics count all visible relation rows but compute density from distinct directed pairs. These operations neither read nor rebuild the NetworkX cache. Compare public API latency and result digests with `python scripts/bench/graph_reads.py` in separate processes for each wheel.
+
+Projection formats 1–3 initialize tracking tables, indexes and triggers in the first projection transaction, including a full pass over existing data. Incremental projections merge **all sources** supporting the affected targets and reconsider incident and hidden edges. `replace` still takes a **complete source**, not a patch.
+
+Projection formats 2 and 3 switch to full projection when directly affected entity and relation keys (including removals) reach 90% of both the managed key count and the previous live graph row count. The probes stop at a limit proportional to the change size, before expanding incident edges. This is a conservative heuristic, not a universal crossover. Both paths share merge and history rules. Format 1 remains incremental.
+
+Neither the base package nor the standalone binaries require NetworkX. Without a Rust wheel, Python uses the same directed path tie-breaking and computes weak components from visible rows. Experience recall groups links only between records with identical audiences. To compare first path latency, process memory, warm reads and collaboration grouping, run `python scripts/bench/networkx_dependency.py` in a fresh process per build, keeping the Rust wheel identical or absent on both sides.
+
+Only `kg.nx_graph` needs the optional `networkx` extra (`pip install -e ".[networkx]"` from a checkout). This unfiltered view is built on first access. Use scoped query APIs for access control. Format 3 skips cache deltas until that first request; older callers that omit `emit_delta` still receive them. Once active, the cache consumes a delta or a full-refresh marker after commit. Re-read `kg.nx_graph` after writes: an unknown format, another connection's commit or untracked local writes can replace the view.
+
+With the extra installed, run `python scripts/bench/networkx_cache.py` once per build to compare fresh-process startup, resident memory, warm replacements without a requested view, and first access to the view. The projection and SQLite driver benchmarks also require the extra and explicitly load the view before timing writes.
+
+Run `python scripts/bench/projection.py` in separate processes for each native SQLite wheel. It measures warm `replace` calls through commit and graph refresh, excluding `observe` and initial setup. Case labels count entities, not edges. Compare `path`, result digests and timings.
+
+`KnowledgeGraph` loads the installed core into a fresh connection and immediately disables extension loading. Direct native calls on a fresh `sqlite3.Connection` require `cache = mnemosyne_core.install_sqlite_driver(conn)` first; release `cache` before closing. Use the documented Python API for application code. If Python lacks the extension-loading API, graph writes use Python. Older lifecycle wheels use their previous driver. If installation or a write fails, the error propagates without retry. The wheel's standalone native SQL functions also require extension loading.
+
+For a same-machine comparison, run `python scripts/bench/sqlite_driver.py` in separate processes with each wheel installed. It reports microseconds for a single update (averaged over ten writes), replacement of 100 entities and 99 relations, and duplicate job replay. Three warm-ups precede 20 samples per case, on disposable WAL and in-memory databases. Compare the `driver` and `sqlite` fields before interpreting results.
+
+## Standalone graph CLI
+
+`mnemosyne-native` uses bundled SQLite, not Python or the extension wheel. Build from the repository root with a stable Rust toolchain and a C compiler:
+
+```sh
+cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --no-default-features --features cli --bin mnemosyne-native
+mnemosyne-core/target/release/mnemosyne-native graph stats --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne-native graph query 'entity:task[*]@project:alpha' --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne-native graph search 'budget' --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne-native graph path start end --db-path ./knowledge.db
+```
+
+The separate release asset is named `mnemosyne-native-<platform>` (`.exe` on Windows). Its version is the **core** version. The normal installer still installs the full application.
+
+Use a local knowledge graph, not an evidence or experience DB. Graph queries open an existing file read-only, defaulting to `~/mnemosyne/graph/knowledge.db` with the legacy path fallback. Each query sees one snapshot including committed WAL changes. SQLite may need access to WAL sidecars. An absent FTS index uses LIKE.
+
+`graph query` supports `entity:`, `relation:`, `path:`, `scope:` and `search:`. It detects the current project in the **selected DB**; `--project NAME` overrides detection and `--global` disables it. The `search` and `path` shortcuts do not auto-select a project. Statistics are global. Filters are not authorization. Explicit `@channel:work-slack` returns `slack_isolated` and exit 2; invalid modifiers fail instead of broadening the query.
+
+### Local writes and lifecycle
+
+Always specify `--db-path` for writes and lifecycle commands. Only `graph init` creates a new graph; it refuses to overwrite one.
+
+- `mnemosyne-native graph backup --db-path ./knowledge.db` saves a complete SQLite snapshot including committed WAL data as `knowledge.db.backup-<id>.bak`. Protect it like the original: it includes private tables, not just visible entities.
+- `mnemosyne-native graph migrate --db-path ./knowledge.db` takes its own `knowledge.db.pre-lifecycle-<id>.bak` before upgrading a recognized pre-lifecycle graph. No separate backup command is required. It holds the writer lock through verification and schema changes. If the DDL fails, the verified backup remains and the schema rolls back. An intact current graph returns `current` with `backup_path: null`; a partial lifecycle installation is rejected.
+- To restore, copy the verified `backup_path` to a **new, unused path**. Never overwrite a live DB or reuse its WAL sidecars. Open the copy with the appropriate app version or migrate the copy. The full app uses the same Rust migration with `GRAPH_MIGRATION_FORMAT = 1` and initializes long-document, chat and Slack tables separately. Older wheels and Python-only installs retain the Python migration.
+
+```sh
+mnemosyne-native graph init --db-path ./new.db
+echo '{"action":"create","kind":"entity","id":"a","type":"task","name":"Plan"}' | mnemosyne-native graph write - --db-path ./new.db
+mnemosyne-native lifecycle apply observe.json --db-path ./new.db
+mnemosyne-native lifecycle apply extracted.json --db-path ./new.db --wiki-root ./wiki
+mnemosyne-native lifecycle rebuild --db-path ./new.db --wiki-root ./wiki
+mnemosyne-native lifecycle status --db-path ./new.db
+mnemosyne-native lifecycle inspect source meeting:123 --db-path ./new.db
+```
+
+`graph write` takes one UTF-8 JSON file or `-` for stdin. Use `create` or `update` with `kind`, `id` and a complete `properties` object (optional on create). Entities require `type` and `name`; updates can skip an identical `source_content` with `skip_if_unchanged: true`. New relations require `source_id`, `target_id` and `relation_type`; updates cannot rewire them. Set `scope_id` and `source_channel` only on creation. Endpoints must be live and in the same scope. Isolated, tombstoned and lifecycle-managed records cannot be edited directly.
+
+For managed evidence use the [same v1 requests](../README.md) (`observe`, `replace`, `delete`, `approve`, `execute`) with `lifecycle apply FILE` or `apply -`. Replaying the same `job_id` and request is safe. `inspect` is operator history, including withdrawn evidence, not an answer API. Run only with trusted local access; `actor` is not authentication.
+
+### Projects and scopes
+
+```sh
+mnemosyne-native project register . --name alpha --db-path ./knowledge.db
+mnemosyne-native project show alpha --db-path ./knowledge.db
+mnemosyne-native scope create topic Notes --parent-id "$PROJECT_SCOPE_ID" --db-path ./knowledge.db
+mnemosyne-native scope create session Today --parent-id "$TOPIC_ID" --db-path ./knowledge.db
+mnemosyne-native scope visible "$TOPIC_ID" --db-path ./knowledge.db
+```
+
+Use the returned `scope_id` from registration, then `id` from scope creation. Both accept `--metadata` as a JSON object. Registration hashes the canonical directory path, creates one root atomically and reuses its ID on retry. `project list` and `show [NAME_OR_HASH]` count direct visible entities only. Omit the identifier for the detected project. `project migrate` backfills unregistered scopes containing visible entities; it does not upgrade the DB schema. `project unregister NAME_OR_HASH` preserves the scope and its records.
+
+`scope create project NAME` creates an unregistered root. Topics require a project parent; sessions require a topic or session. Use `scope get ID`, `find NAME [--scope-type TYPE]`, `children`, `siblings`, `ancestors`, `descendants` or `visible` (IDs, including `null` for global). The CLI excludes `work-slack`. **`scope delete ID` moves entities and relations into global scope**, potentially making them visible across projects. Children require `--cascade`. The entire operation fails if the subtree includes a registration, lifecycle source, managed record or isolated data.
+
+`KnowledgeGraph` uses this Rust registry with `GRAPH_REGISTRY_FORMAT = 1`; older or absent wheels use Python. Compare process startup and warm operations separately with `python scripts/bench/native_registry.py PACKAGED NATIVE`.
+
+### Local document indexing
+
+```bash
+mnemosyne-native graph init --db-path ./documents.db
+mnemosyne-native ingest index ./notes --exclude ./notes/private --db-path ./documents.db --dry-run
+mnemosyne-native ingest index ./notes --exclude ./notes/private --db-path ./documents.db
+mnemosyne-native graph search "release" --db-path ./documents.db
+```
+
+Use a **dedicated current graph**. The first commit starts lifecycle tracking: unversioned `ingest add/update` will then refuse that DB. This local command stores resolved paths, headings and **body text** as searchable evidence, including previous versions in history and backups. Common credential patterns are masked before splitting, not a guarantee of secrecy. Protect the DB and any published Wiki. No provider, raw copy, automatic Wiki publication or semantic entity extraction is involved.
+
+- One file or a directory of UTF-8 `.md`, `.markdown` and `.txt` files. Hidden dot paths, links, generated Wiki pages and repeatable `--exclude PATH` subtrees are skipped. Markdown uses ATX headings; text uses a single section. Each document `contains` section parts of up to 1,200 characters (50 MiB and 5,000 parts per file).
+- Default scope is global, channel `cli`. Use `--scope-id ID` and `--source-channel CHANNEL` consistently; matching simple Markdown frontmatter values are required if present. Missing or isolated scopes and `work-slack` are rejected. These filters are not access controls.
+- `--dry-run` only reports counts. Reruns compare SHA-256 and processing versions, not timestamps. `entities` and `relations` count replacement inputs only. Each changed file commits independently; fix errors and rerun. Missing or renamed files do **not** delete existing sources. Use `lifecycle rebuild` explicitly to refresh a Wiki.
+- `mnemosyne ingest index` uses the same engine with `GRAPH_DOCUMENT_FORMAT = 1`, otherwise Python. The wheel also accelerates file discovery, snapshots and chunking in `ingest add/update` and Markdown splitting for long documents. `python scripts/bench/native_documents.py PACKAGED NATIVE` compares equal local indexing work, not provider calls. The old packaged app runs the current Python indexer via `-c` because it lacks this command.
+
+### Code indexing
+
+```bash
+mnemosyne-native ingest extract ./src
+mnemosyne-native graph init --db-path ./code.db
+mnemosyne-native ingest index ./src --code --exclude ./src/vendor --db-path ./code.db --dry-run
+mnemosyne-native ingest index ./src --code --exclude ./src/vendor --db-path ./code.db
+mnemosyne-native graph query 'relation:calls' --db-path ./code.db
+```
+
+`ingest extract` prints declaration JSON without a DB. Treat it as source: it may contain signatures, defaults and docstrings. `--code` selects only `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.go` and `.rs` instead of text. Recursive discovery skips dot paths, links, `node_modules`, `target`, `venv` and `__pycache__`. No code execution or model calls. Use UTF-8 files up to 2 MiB for standalone extraction and indexing. A syntax error or more than 5,000 declarations, imports and calls rejects that file's replacement, preserving the previous revision. The same per-file lifecycle, scope, history and backup rules as text indexing apply.
+
+The graph stores paths, identifiers, dependency names and line numbers, not source bodies, docstrings or argument values. `module` nodes own `defines` and `imports`. `calls` points to a unique bare function in that file when possible, otherwise a `call_target` reference. This is syntax, not runtime dispatch or cross-file linking. Same-named symbols in different files remain separate.
+
+With a `GRAPH_CODE_FORMAT = 1` wheel, `TreeSitterExtractor`, the coding pipeline and `mnemosyne ingest extract` use the Rust grammars. Their existing output stays compatible; `--code` additionally indexes methods and dependencies. Without this wheel the existing extraction API uses the optional Python bindings or its limited regex fallback; **code indexing requires the wheel or standalone CLI**. Compare uncached extraction and process startup separately with `python scripts/bench/native_code.py NATIVE`.
+
+### Project dependency graph
+
+```bash
+mnemosyne-native graph init --db-path ./project.db
+mnemosyne-native project register ./repo --name demo --db-path ./project.db
+mnemosyne-native ingest index ./repo --code --project-graph --db-path ./project.db --dry-run
+mnemosyne-native ingest index ./repo --code --project-graph --db-path ./project.db
+mnemosyne-native graph query 'relation:depends_on' --project demo --db-path ./project.db
+```
+
+Use the exact registered root. Its scope is automatic; a different scope or mixing per-file `--code` indexing in this scope is rejected. Registered subprojects are excluded. The app CLI and `index_documents(..., code=True, project_graph=True)` require a `GRAPH_PROJECT_CODE_FORMAT = 1` wheel.
+
+`depends_on` points from a consuming file to its provider, `imports_symbol` from a module to an imported declaration, and `calls` from a caller to its target. Module names are root-relative paths. Static links include Python package and relative imports, relative ES modules in JS/TS, Go packages and the root `go.mod` module, and Rust file modules and `use`. A spelling match alone is insufficient. External, ambiguous or dynamic calls can remain references. This is not compiler type inference or runtime tracing.
+
+**A successful complete scan removes deleted or excluded files from the current snapshot.** Parse or commit failures preserve the previous revision and cache together. On edits the index compares exported symbols and module paths, including previously missing or ambiguous import candidates. File additions or deletions, Rust module changes or Go package changes can load a whole language's structures.
+
+Each invocation reconciles the complete file list and metadata. Matching identity, size, modification time and change time allow hash reuse. Missing or coarse change times force a read. Metadata-only changes refresh the cache without advancing the graph revision. The first write converts an old inline cache to per-file rows. `--dry-run` writes neither cache nor graph.
+
+- Repeat `--changed src/main.py` to force hashes for root-relative file paths from a watcher. Absolute paths and `..` are rejected.
+- `--git-changes` adds staged, unstaged and untracked paths from Git. It requires the exact worktree root and fails on Git errors. Neither option narrows discovery: missed edits, reversions and deletions still count. `.gitignore` does not exclude a file from indexing.
+- `--full-scan` hashes every code file. Use it on filesystems that preserve or delay metadata updates. Unchanged content still skips parsing.
+- Python equivalents on a `GRAPH_PROJECT_CACHE_FORMAT = 1` wheel: `changed_paths=[...]`, `git_changes=True`, `full_scan=True`.
+- `hashed_files`: code files hashed during discovery, excluding the root `go.mod` and precommit validation. `cache_reads` counts structures decoded from SQLite. `cache_writes` counts file rows written for content changes or rebuilds, excluding stamp-only refreshes and removals. `fact_writes` counts the subset that also writes parsed structures.
+
+- `affected`: changed or removed files and direct and transitive reverse dependents in the old and new graphs.
+- `parsed_files` / `relinked_files`: fresh parses and files linked in the new snapshot. Indirect dependents need not be relinked.
+- `entities` / `relations` / `retired`: new entity and relation evidence rows and prior rows made inactive, or projected counts on `--dry-run`. `dependencies` and `cross_file_calls` are project totals.
+
+A content-only edit advances the source version but unchanged evidence keeps its last changed `revision`. When replaying `lifecycle inspect` versions, a token with `retired` removes those keys before adding that revision's evidence; a token without it replaces the entire set. Use `active=1`, not the latest revision number, for current evidence. Projection tracking upgrades automatically in the first incremental commit. External `replace` requests still require a complete evidence set.
+
+`python scripts/bench/native_project_graph.py PREVIOUS_EXE NEW_EXE` compares initial, unchanged and provider-edit runs against per-file indexing. The previous path has no linker; this is not a same-feature language speedup.
+
+`python scripts/bench/native_project_incremental.py PREVIOUS_EXE NEW_EXE` runs both executables in project mode. It measures initial, unchanged, body-edit and exported-function rename times and database growth at two sizes, checking clean rebuilds and alternating old/new writers.
+
+`python scripts/bench/native_project_cache.py PREVIOUS_EXE NEW_EXE` compares runtime, peak resident memory and database size against the previous incremental-projection build. It includes an unchanged `--full-scan` control and compares current graph rows and active evidence.
+
+### Watch mode
+
+```sh
+mnemosyne-native ingest watch ./repo --db-path ./project.db --exclude ./repo/vendor
+```
+
+Run in the foreground at the registered root; stop with Ctrl-C. `mnemosyne ingest watch` uses the same Rust watcher with a `GRAPH_PROJECT_WATCH_FORMAT = 1` wheel. Use the same `--exclude` paths and `--source-channel` as for `ingest index --code --project-graph`. Watch writes to the graph; preview the scope with the one-shot command and `--dry-run` first.
+
+The watcher subscribes before hashing the whole project. It groups repeated saves for `--debounce-ms` (default 25, range 1–5000) and rechecks the reported paths, including both sides of a file rename when known. Directory moves, ambiguous events, overflow, external database writes and restarts trigger full reconciliation. A full content check every `--reconcile-secs` (default 300, range 1–86400) also repairs silent event loss. Notifications are not a durable log: intermediate saves may merge, and missed changes can remain invisible until that check. Restart if you move or replace the watched root.
+
+Each stdout line is JSON. `ready` follows the initial commit; startup failure exits instead. `indexed` includes `mode` (`paths` or `full`), `reason`, `stats` and `index_ms` excluding the debounce wait. A failed update emits `error` with a message, keeps the last committed graph and retries the full project at the next batch or interval. `python scripts/bench/native_project_watch.py NATIVE` compares fresh CLI runs with a resident watcher, including save-to-reply latency and checking active evidence.
+
+Each watcher retains file hashes, dependency edges and their reverse index. It keeps up to 256 recently used file structures, skipping oversized batches. `stats.graph_cache_hit` reports reuse of the previous graph, `cache_hits` counts file structures served from memory and `cache_reads` counts structures decoded from SQLite. A same-content save can hit the graph without needing any file structures.
+
+External writes, failed batches, notification loss, periodic checks and restarts reload the checkpoint from SQLite. Project indexing stores each file's hash, structure and outgoing dependencies together. An edit writes changed files and updates dependency lists for other files only if their targets changed. The source row holds a small summary, not a second copy of the graph. Reload checks both the project hash and dependency digest; missing rows or a mismatch force a rebuild from disk.
+
+The first committed project edit upgrades a v2 or v3 checkpoint to v4 in the graph transaction. A preview or unchanged scan does not upgrade it. The v2 upgrade also fills in dependencies. Source IDs and evidence history survive the upgrade, but compare project `content_hash` and `source_version` only within one extractor version: the digest algorithm changed.
+
+V4 groups files in path order into 32-entry leaves of a SHA-256 tree. With a stable path set the watcher rehashes only edited leaves and their ancestors. The root includes the Go module. Adding, removing or renaming a file or reloading a checkpoint rebuilds the tree. `stats.manifest_hashed_files` counts manifest entries hashed to verify a loaded checkpoint and compute the new project digest, not file contents. An edge change still requires hashing all edges separately.
+
+Files whose parsed structures and bindings match need only hash and stamp updates. A body-only edit still reports impact and advances the source revision, but skips relinking and rewriting those structures. Pending graph work still runs.
+
+`python scripts/bench/native_project_resident.py PREVIOUS_EXE NEW_EXE` starts both watchers from the same v2 or v3 seed. It separates startup and the first edit from warm saves, compares indexing and save-to-reply times, memory, manifest entries hashed, fact writes, source checkpoint bytes and WAL growth, and independently verifies each version's digest, graph, active evidence and impact at every step. Legacy manifest and fact counts are inferred from the old algorithm. A reader prevents WAL reuse during measurement; WAL growth is not physical disk I/O.
+
+### Lifecycle Wiki
+
+Use a dedicated `--wiki-root` per database. `lifecycle rebuild` creates or replaces `index.md` from the current visible graph, without rereading original sources. It starts generation tracking on first use, archives a legacy index and generated source/entity pages in `.lifecycle-history`, and leaves unmarked pages alone. The snapshot records the resolved database path hash and generation. The command checks the generation again before replacing the index. This is not the legacy multi-page `wiki rebuild` workflow.
+
+`apply --wiki-root` publishes **after** the graph commit. If publication fails it exits 1 with `graph_committed: true`, `wiki_dirty: true` and `wiki_error` on stdout. Query the graph and retry **only** `lifecycle rebuild`. On success, `wiki` describes the published generation; the outer fields describe the original graph commit. A compatible wheel (`LIFECYCLE_WIKI_FORMAT = 1`) shares the Rust renderer; the full app still owns publication and uses Python rendering with older or absent wheels.
+
+Run `python scripts/smoke_native.py NATIVE` for parity. Use `python scripts/bench/native_cli.py PACKAGED NATIVE` for reads, `scripts/bench/native_write.py` for writes or `scripts/bench/native_wiki.py` for publication with the same arguments. The Wiki comparison checks snapshot bytes and separates fresh-process times from in-process rebuilds. `python scripts/bench/native_migration.py PACKAGED NATIVE` compares backup, migration and reopening on disposable copies, checking integrity, stored rows, graph schema and search.
 
 ## Installation Methods
 
@@ -113,7 +285,7 @@ Test that the Rust core is working:
 import mnemosyne_core
 
 # Test Wiki module
-markdown_files = mnemosyne_core.glob_markdown(".")
+markdown_files = mnemosyne_core.glob_markdown(".", False)
 print(f"Found {len(markdown_files)} markdown files")
 
 # Test Graph module
@@ -138,19 +310,19 @@ pytest tests/test_rust_core_*.py -v
 import mnemosyne_core
 
 # Find markdown files
-files = mnemosyne_core.glob_markdown("/path/to/wiki")
-
-# Rebuild index
-index_data = mnemosyne_core.rebuild_index("/path/to/wiki", entities)
-
-# Write entity page
-mnemosyne_core.write_entity_page("/path/to/wiki", entity_data)
-
-# Write source page
-mnemosyne_core.write_source_page("/path/to/wiki", source_data)
+root = "/path/to/wiki"
+entities = sorted(mnemosyne_core.glob_markdown(root + "/entities", True))
+sources = sorted(mnemosyne_core.glob_markdown(root + "/sources", True))
+options = mnemosyne_core.IndexOptions("2026-01-01T00:00:00Z", ["## Editing guidance"], False)
+index_text = mnemosyne_core.rebuild_index(root, entities, sources, options)
 ```
 
 ### Graph Module
+
+Evidence, experience and project views use the provider's current grants, not a caller-supplied
+`scope_id`. In the trusted local API below, a scope filter applies to both endpoints and every
+edge before traversal or counting. Omitting it selects the local graph across scopes. A missing
+endpoint raises `ValueError`; disconnected visible endpoints return `None`.
 
 ```python
 import mnemosyne_core
@@ -168,16 +340,18 @@ results = mnemosyne_core.query_entities("/path/to/graph.db", query)
 rel_query = mnemosyne_core.RelationQuery(
     source="e1",
     relation="calls",
+    scope_id="project-x",
     limit=100
 )
 relations = mnemosyne_core.query_relations("/path/to/graph.db", rel_query)
 
 # Find shortest path
-path = mnemosyne_core.find_path("/path/to/graph.db", "EntityA", "EntityB")
-print(f"Path length: {path.length}")
+path = mnemosyne_core.find_path("/path/to/graph.db", "EntityA", "EntityB", scope_id="project-x")
+if path is not None:
+    print(f"Path length: {path.length}")
 
 # Get statistics
-stats = mnemosyne_core.get_stats("/path/to/graph.db")
+stats = mnemosyne_core.get_stats("/path/to/graph.db", scope_id="project-x")
 print(f"Entities: {stats.entity_count}, Relations: {stats.relation_count}")
 ```
 

@@ -1,0 +1,884 @@
+//! The project owns both ends of every resolved edge. A failed scan cannot retire a provider.
+use super::*;
+use crate::{
+    code::{self, resolve::ReverseIndex},
+    documents::{self, discover, snapshot},
+    graph_common::resolved_name,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
+};
+
+mod checkpoint;
+mod manifest;
+use manifest::ManifestTree;
+
+const INLINE_EXTRACTOR: &str = "tree-sitter-project-v1";
+const FILE_EXTRACTOR: &str = "tree-sitter-project-v2";
+const FLAT_EXTRACTOR: &str = "tree-sitter-project-v3";
+const EXTRACTOR: &str = "tree-sitter-project-v4";
+const ONTOLOGY: &str = "code-project-v1";
+const KIND: &str = "local-code-project";
+
+type Edges = BTreeSet<(String, String)>;
+type Stamps = BTreeMap<String, Option<String>>;
+
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+pub(crate) struct ScanOptions {
+    /// Always hash this root-relative file. Repeat for a watcher change list.
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, requires = "project_graph", value_name = "REL_PATH")
+    )]
+    pub changed: Vec<PathBuf>,
+    /// Also hash staged, unstaged and untracked paths reported by Git.
+    #[cfg_attr(feature = "cli", arg(long, requires = "project_graph"))]
+    pub git_changes: bool,
+    /// Read and hash all project files, even when their change stamps match.
+    #[cfg_attr(feature = "cli", arg(long, requires = "project_graph"))]
+    pub full_scan: bool,
+}
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+struct Manifest {
+    hashes: BTreeMap<String, String>,
+    go_module: Option<String>,
+}
+
+// Only legacy checkpoints embed this entire structure.
+#[derive(Default, Deserialize)]
+struct Checkpoint {
+    manifest: Manifest,
+    #[serde(default)]
+    files: code_index::Files,
+    edges: Edges,
+    cross_file_calls: usize,
+    #[serde(skip)]
+    edge_hash: Option<Sha256>,
+    #[serde(skip)]
+    tree: Option<ManifestTree>,
+}
+
+struct FileEdit {
+    path: String,
+    write_facts: bool,
+}
+
+// Owned by one subscription and connection. Only the sparse working set enters the linker.
+#[derive(Default)]
+pub(super) struct Resident {
+    pub(super) version: i64,
+    source_id: String,
+    checkpoint: Checkpoint,
+    reverse: ReverseIndex,
+    hot: code_index::Files,
+}
+
+impl Resident {
+    fn remember_files(&mut self) {
+        // Bound retained parses even after a full build or a whole-language relink.
+        const MAX_FILES: usize = 256;
+        let files = std::mem::take(&mut self.checkpoint.files);
+        if self.hot.len() + files.len() > MAX_FILES {
+            self.hot.clear();
+        }
+        if files.len() <= MAX_FILES {
+            self.hot.extend(files);
+        }
+    }
+}
+
+struct Scan {
+    // A direct scan returns only notified names, not a copy of the full manifest.
+    manifest: Manifest,
+    stamps: Stamps,
+    hashed: usize,
+    direct: bool,
+}
+
+// Some(files) is a complete inventory of the notified names only. Never descend through
+// a link or use a missing directory as proof that all of its children were deleted.
+fn event_files(
+    root: &Path,
+    excluded: &[PathBuf],
+    names: &BTreeSet<String>,
+    previous: &Manifest,
+) -> WriteResult<Option<Vec<PathBuf>>> {
+    let skip = documents::filters(root, excluded)?
+        .ok_or_else(|| invalid("cannot index a filtered or linked project root"))?;
+    let canonical = root.canonicalize()?;
+    let mut files = Vec::with_capacity(names.len());
+    'file: for name in names {
+        let relative = Path::new(name);
+        let ext = relative
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if !code::EXTENSIONS
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(&e[1..]))
+        {
+            return Ok(None);
+        }
+        if !previous.hashes.contains_key(name) {
+            // A file can replace a directory of the same name. Also rediscover go.mod
+            // when the first Go file appears or the last one disappears.
+            let prefix = format!("{name}/");
+            if ext.eq_ignore_ascii_case("go")
+                || previous
+                    .hashes
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(p, _)| p.starts_with(&prefix))
+            {
+                return Ok(None);
+            }
+        }
+        let mut path = root.to_owned();
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            let std::path::Component::Normal(part) = part else {
+                return Ok(None);
+            };
+            path.push(part);
+            if documents::skip_name(part, true) || skip.contains(&path) {
+                continue 'file;
+            }
+            let meta = match path.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if parts.peek().is_some() || ext.eq_ignore_ascii_case("go") {
+                        return Ok(None);
+                    }
+                    continue 'file;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let expected_type = if parts.peek().is_some() {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            };
+            if documents::is_link(&meta) || !expected_type {
+                return Ok(None);
+            }
+        }
+        // A case-only rename can leave the old spelling readable.
+        if path.canonicalize()? != canonical.join(relative) {
+            return Ok(None);
+        }
+        files.push(path);
+    }
+    Ok(Some(files))
+}
+
+fn scan(
+    root: &Path,
+    excluded: &[PathBuf],
+    previous: &Manifest,
+    stamps: &Stamps,
+    forced: &BTreeSet<String>,
+    full: bool,
+    events: bool,
+    mut visit: impl FnMut(&str, &str, &[u8]) -> WriteResult<()>,
+) -> WriteResult<Scan> {
+    let subset = if events && !full {
+        event_files(root, excluded, forced, previous)?
+    } else {
+        None
+    };
+    let direct = subset.is_some();
+    let files = if let Some(files) = subset {
+        files
+    } else {
+        let mut extensions = Vec::from(code::EXTENSIONS.map(String::from));
+        extensions.push(".mod".into());
+        discover(root, &extensions, excluded, true)?
+            .ok_or_else(|| invalid("cannot index a filtered or linked project root"))?
+    };
+    let mut manifest = Manifest::default();
+    let mut current = Stamps::new();
+    let mut hashed = 0;
+    let mut go_mod = None;
+    let mut has_go = false;
+    for file in files {
+        let relative = file
+            .strip_prefix(root)
+            .map_err(|_| invalid("file outside project"))?;
+        let ext = file.extension().unwrap().to_str().unwrap();
+        if ext.eq_ignore_ascii_case("mod") {
+            if relative == Path::new("go.mod") {
+                go_mod = Some(file);
+            }
+            continue;
+        }
+        has_go |= ext.eq_ignore_ascii_case("go");
+        let name = relative
+            .to_str()
+            .ok_or_else(|| invalid("project path is not UTF-8"))?;
+        #[cfg(windows)]
+        let name = name.replace('\\', "/");
+        #[cfg(windows)]
+        let name = name.as_str();
+        let stamp = file_changes::stamp(&file)?;
+        let cached = previous.hashes.get(name).filter(|_| {
+            !events
+                && !full
+                && stamp.is_some()
+                && stamps.get(name) == Some(&stamp)
+                && !forced.contains(name)
+        });
+        let hash = if let Some(hash) = cached {
+            hash.clone()
+        } else {
+            let (hash, bytes) = snapshot(&file, Some(code::MAX_BYTES))?;
+            if stamp.is_some() && stamp != file_changes::stamp(&file)? {
+                return Err(invalid(format!("file changed while reading: {name}")));
+            }
+            hashed += 1;
+            visit(name, &hash, &bytes)?;
+            hash
+        };
+        current.insert(name.to_owned(), stamp);
+        manifest.hashes.insert(name.to_owned(), hash);
+    }
+    if let Some(file) = go_mod.filter(|_| has_go) {
+        let bytes = crate::documents::read_bytes(&file, Some(code::MAX_BYTES))?;
+        let text = document::source_text(&bytes, "go.mod")?;
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            if words.next() == Some("module") {
+                manifest.go_module = words
+                    .next()
+                    .filter(|name| {
+                        name.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-_/~".contains(&b))
+                    })
+                    .map(str::to_owned);
+                break;
+            }
+        }
+    }
+    Ok(Scan {
+        manifest,
+        stamps: current,
+        hashed,
+        direct,
+    })
+}
+
+fn parse_file(path: &str, bytes: &[u8]) -> WriteResult<(code::Parsed, code::Bindings)> {
+    let src = document::source_text(bytes, path)?;
+    let language = code_index::language(Path::new(path))?;
+    let (mut parsed, mut bindings) = code::parse_project(language, src.as_bytes())
+        .map_err(|e| invalid(format!("{path}: {e}")))?;
+    code_index::check_size(&parsed)?;
+    // The checkpoint, not just the published graph, is persistent.
+    for name in parsed
+        .imports
+        .iter_mut()
+        .map(|i| &mut i.module_path)
+        .chain(bindings.imports.iter_mut().map(|b| &mut b.module))
+    {
+        if let std::borrow::Cow::Owned(redacted) = document::redact(name.as_str().into()) {
+            *name = redacted;
+        }
+    }
+    Ok((parsed, bindings))
+}
+
+fn impact<'a>(
+    reverse: &'a ReverseIndex,
+    old: &'a Edges,
+    new: &'a Edges,
+    mut affected: BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
+    // Every added edge's user is already a seed, so walking prior edges covers both graphs.
+    affected.extend(old.symmetric_difference(new).map(|(from, _)| from.as_str()));
+    let mut pending: Vec<_> = affected.iter().copied().collect();
+    while let Some(path) = pending.pop() {
+        for user in reverse.users(path) {
+            if affected.insert(user) {
+                pending.push(user);
+            }
+        }
+    }
+    affected
+}
+
+#[derive(Default)]
+struct Slice {
+    entities: Vec<Value>,
+    relations: Vec<Value>,
+    edges: Edges,
+    calls: usize,
+    linked: usize,
+}
+
+impl Slice {
+    fn build(
+        sid: &str,
+        cache: &Checkpoint,
+        selected: Option<&BTreeSet<String>>,
+    ) -> WriteResult<Self> {
+        if selected.is_some_and(BTreeSet::is_empty) {
+            return Ok(Self::default());
+        }
+        let links =
+            code::resolve::link(&cache.files, cache.manifest.go_module.as_deref(), selected);
+        let paths: Vec<_> = cache.files.keys().collect();
+        let (entities, relations) = code_index::project_evidence(sid, &cache.files, &links)?;
+        let mut slice = Self {
+            entities,
+            relations,
+            ..Self::default()
+        };
+        for (index, link) in links.iter().enumerate() {
+            let Some(link) = link else { continue };
+            slice.linked += 1;
+            for &target in &link.dependencies {
+                slice
+                    .edges
+                    .insert((paths[index].clone(), paths[target].clone()));
+            }
+            slice.calls += link
+                .calls
+                .iter()
+                .flatten()
+                .filter(|(target, _)| *target != index)
+                .count();
+        }
+        Ok(slice)
+    }
+
+    // Stable IDs survive declaration moves. Compare payloads too, including line locations.
+    fn diff(&mut self, old: Self) -> Vec<Value> {
+        let mut retired = Vec::new();
+        for (kind, before, after) in [
+            ("entity", old.entities, &mut self.entities),
+            ("relation", old.relations, &mut self.relations),
+        ] {
+            let mut prior: HashMap<_, _> = before
+                .iter()
+                .map(|item| (item["id"].as_str().unwrap(), item))
+                .collect();
+            after.retain(|item| {
+                let id = item["id"].as_str().unwrap();
+                match prior.remove(id) {
+                    Some(previous) if previous == item => false,
+                    Some(_) => {
+                        retired.push(json!([kind, id]));
+                        true
+                    }
+                    None => true,
+                }
+            });
+            for item in &before {
+                let id = item["id"].as_str().unwrap();
+                if prior.contains_key(id) {
+                    retired.push(json!([kind, id]));
+                }
+            }
+        }
+        retired
+    }
+}
+
+impl Db<'_> {
+    fn project_facts(
+        &self,
+        sid: &str,
+        previous: &Manifest,
+        files: &mut code_index::Files,
+        paths: BTreeSet<String>,
+    ) -> WriteResult<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT facts,digest FROM lifecycle_project_files WHERE source_id=? AND path=? AND content_hash=?"
+        )?;
+        for path in paths {
+            let mut rows = stmt.query((sid, &path, &previous.hashes[&path]))?;
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            let facts: String = row.get(0)?;
+            if sha256(&facts) != row.get::<_, String>(1)? {
+                return Ok(false);
+            }
+            let Ok(data) = serde_json::from_str(&facts) else {
+                return Ok(false);
+            };
+            files.insert(path, data);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn check_index_mode(&self, scope: Option<&str>, other: &str) -> WriteResult<()> {
+        if let Some(scope) = scope {
+            if self
+                .conn
+                .prepare_cached("SELECT 1 FROM lifecycle_sources WHERE scope_id=? AND kind=?")?
+                .exists((scope, other))?
+            {
+                return Err(invalid(
+                    "cannot mix file and project code indexing in the same scope",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn project_boundary(
+        &self,
+        location: &str,
+        scope: Option<&str>,
+        excluded: &[PathBuf],
+    ) -> WriteResult<(String, Vec<PathBuf>)> {
+        let row = self
+            .one(
+                "SELECT scope_id FROM projects WHERE project_hash=? AND project_path=?",
+                (sha256(location), location),
+            )?
+            .ok_or_else(|| invalid("expected the exact registered project root"))?;
+        let id = text(&row, "scope_id")?;
+        if scope.is_some_and(|s| s != id) {
+            return Err(invalid("scope differs from registered project"));
+        }
+        self.document_scope(Some(id))?;
+        self.check_index_mode(Some(id), "local-code")?;
+        let mut skip = excluded.to_vec();
+        for nested in self.all(
+            "SELECT project_path FROM projects WHERE project_path IS NOT NULL AND project_path<>?",
+            [location],
+        )? {
+            let path = Path::new(text(&nested, "project_path")?);
+            if path.starts_with(location) {
+                skip.push(path.to_owned());
+            }
+        }
+        Ok((id.to_owned(), skip))
+    }
+
+    pub(super) fn index_project(
+        &self,
+        root: &Path,
+        requested: Option<&str>,
+        channel: &str,
+        excluded: &[PathBuf],
+        dry_run: bool,
+        options: &ScanOptions,
+        resident: Option<&mut Resident>,
+    ) -> WriteResult<Value> {
+        if !root.is_dir() {
+            return Err(invalid("expected a registered project directory"));
+        }
+        let canonical = root.canonicalize()?;
+        let location = resolved_name(&canonical).map_err(invalid)?;
+        let (scope, skip) = self.project_boundary(&location, requested, excluded)?;
+        let sid = format!(
+            "local-code-project:{}",
+            sha256(&format!("{scope}\0{location}"))
+        );
+        let watching = resident.is_some();
+        let events = watching && !options.full_scan;
+        let mut local = Resident::default();
+        let state = resident.unwrap_or(&mut local);
+        if events && !state.source_id.is_empty() && state.source_id != sid {
+            return Err(invalid("project registration changed while watching"));
+        }
+        let hit = events && state.source_id == sid;
+        let prior = self.one(
+            "SELECT kind,scope_id,source_channel,state,revision,applied_revision,content_hash,
+            extractor_version,ontology_version,CASE WHEN ? THEN NULL ELSE checkpoint END AS checkpoint
+            FROM lifecycle_sources WHERE source_id=?",
+            (hit, &sid),
+        )?;
+        if hit && (prior.is_none() || self.data_version()? != state.version) {
+            return Err(invalid("database changed while loading project"));
+        }
+        let cache = &mut state.checkpoint;
+        let mut revision = 1;
+        let mut incremental = false;
+        let extractor = prior
+            .as_ref()
+            .and_then(|row| row["extractor_version"].as_str());
+        let inline = extractor == Some(INLINE_EXTRACTOR);
+        let mut verified_files = 0;
+        let mut stamps = Stamps::new();
+        if let Some(row) = &prior {
+            if row["kind"] != KIND || row["scope_id"] != scope || row["source_channel"] != channel {
+                return Err(invalid("source identity scope/kind/channel cannot change"));
+            }
+            if row["state"] != "applied" || row["revision"] != row["applied_revision"] {
+                return Err(invalid("project source is not applied"));
+            }
+            revision = row["revision"]
+                .as_i64()
+                .and_then(|r| r.checked_add(1))
+                .ok_or_else(|| invalid("invalid project revision"))?;
+            if hit {
+                incremental = true;
+            } else if let Some(saved) =
+                self.load_checkpoint(&sid, row, cache, &mut verified_files)?
+            {
+                incremental = true;
+                stamps = saved;
+            }
+        }
+        let forced = file_changes::hints(root, &options.changed, options.git_changes)?;
+        let mut updates = code_index::Files::new();
+        let read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
+            scan(
+                root,
+                &skip,
+                previous,
+                &stamps,
+                &forced,
+                options.full_scan || !reuse,
+                events,
+                |name, hash, bytes| {
+                    if !reuse || previous.hashes.get(name).is_none_or(|old| old != hash) {
+                        updates.insert(name.to_owned(), parse_file(name, bytes)?);
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let mut cache_reads = cache.files.len();
+        let mut cache_hits = 0;
+        let mut scanned = read(&cache.manifest, &mut updates, incremental)?;
+        let deleted = |scan: &Scan| {
+            let absent = |p: &&String| !scan.manifest.hashes.contains_key(*p);
+            if scan.direct {
+                forced
+                    .iter()
+                    .filter(absent)
+                    .filter(|p| cache.manifest.hashes.contains_key(*p))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            } else {
+                cache
+                    .manifest
+                    .hashes
+                    .keys()
+                    .filter(absent)
+                    .cloned()
+                    .collect()
+            }
+        };
+        let mut removed = deleted(&scanned);
+        let changed = !updates.is_empty()
+            || !removed.is_empty()
+            || (!scanned.direct && cache.manifest.go_module != scanned.manifest.go_module);
+        if incremental && !hit && (watching || changed) {
+            state.reverse = ReverseIndex::from_edges(&cache.edges);
+        }
+        if incremental && !inline && changed {
+            let mut paths = code::resolve::cache_paths(
+                &cache.manifest.hashes,
+                &updates,
+                &removed,
+                &cache.edges,
+                &state.reverse,
+                !scanned.direct && cache.manifest.go_module != scanned.manifest.go_module,
+            );
+            if !state.hot.is_empty() {
+                paths.retain(|path| {
+                    if let Some((key, data)) = state.hot.remove_entry(path) {
+                        cache.files.insert(key, data);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                cache_hits = cache.files.len();
+            }
+            let intact = paths.is_empty()
+                || self.project_facts(&sid, &cache.manifest, &mut cache.files, paths)?;
+            cache_reads = cache.files.len() - cache_hits;
+            if !intact {
+                // A missing or damaged derived cache cannot authorize a partial replacement.
+                incremental = false;
+                updates.clear();
+                scanned = read(&cache.manifest, &mut updates, false)?;
+                removed = deleted(&scanned);
+            }
+        }
+        if !incremental {
+            cache.files.clear();
+            cache.edges.clear();
+            cache.cross_file_calls = 0;
+            state.reverse = ReverseIndex::default();
+            state.hot.clear();
+            cache_hits = 0;
+        }
+        let Scan {
+            manifest,
+            stamps: current_stamps,
+            hashed,
+            direct,
+        } = scanned;
+        let module_changed = !direct && cache.manifest.go_module != manifest.go_module;
+        let previous_count = cache.manifest.hashes.len();
+        let new_files = if direct {
+            updates
+                .keys()
+                .filter(|p| !cache.manifest.hashes.contains_key(*p))
+                .count()
+        } else {
+            manifest.hashes.len() + removed.len() - previous_count
+        };
+        let total = previous_count + new_files - removed.len();
+        let unchanged = if incremental {
+            total - updates.len()
+        } else {
+            manifest
+                .hashes
+                .iter()
+                .filter(|(path, hash)| cache.manifest.hashes.get(*path) == Some(*hash))
+                .count()
+        };
+        let reset = !incremental || inline;
+        if events && !reset {
+            let mut saved = self.conn.prepare_cached(
+                "SELECT stamp FROM lifecycle_project_files WHERE source_id=? AND path=?",
+            )?;
+            for path in current_stamps.keys().filter(|p| !updates.contains_key(*p)) {
+                stamps.insert(
+                    path.clone(),
+                    saved.query_row((&sid, path), |row| row.get(0))?,
+                );
+            }
+        }
+        let mut stats = json!({"total":total,"new_files":new_files,"changed":total-new_files-unchanged,"unchanged":unchanged,
+            "removed":removed.len(),"parsed_files":updates.len(),"skipped":0,"entities":0,"relations":0,
+            "dependencies":cache.edges.len(),"cross_file_calls":cache.cross_file_calls,"affected":[],
+            "relinked_files":0,"retired":0,"hashed_files":hashed,"cache_reads":cache_reads,
+            "cache_writes":if reset {total} else {updates.len()},"fact_writes":0});
+        if watching {
+            stats["manifest_hashed_files"] = verified_files.into();
+            stats["graph_cache_hit"] = (hit && incremental).into();
+            stats["cache_hits"] = cache_hits.into();
+        }
+        if events {
+            stats["direct"] = direct.into();
+        }
+        let validate = |expected: &Manifest| -> WriteResult<()> {
+            let (_, current) = self.project_boundary(&location, Some(&scope), excluded)?;
+            if watching && (self.data_version()? != state.version || current != skip) {
+                return Err(invalid(
+                    "project registration or database changed while indexing",
+                ));
+            }
+            if root.canonicalize()? != canonical || !root.is_dir() {
+                return Err(invalid("project changed while indexing"));
+            }
+            let verified = scan(
+                root,
+                &current,
+                expected,
+                &current_stamps,
+                &forced,
+                (watching && !direct) || options.full_scan,
+                direct,
+                |_, _, _| Ok(()),
+            )?;
+            let matches = if verified.direct {
+                forced
+                    .iter()
+                    .all(|path| verified.manifest.hashes.get(path) == expected.hashes.get(path))
+            } else {
+                verified.manifest == *expected
+            };
+            if !matches {
+                return Err(invalid("project changed while indexing"));
+            }
+            Ok(())
+        };
+        let touched: Vec<_> = current_stamps
+            .iter()
+            .filter(|(path, stamp)| {
+                stamps.get(*path) != Some(*stamp) && !updates.contains_key(*path)
+            })
+            .collect();
+        let refresh = || -> WriteResult<()> {
+            for (path, stamp) in &touched {
+                self.write_one(
+                    "UPDATE lifecycle_project_files SET stamp=? WHERE source_id=? AND path=?",
+                    (*stamp, &sid, *path),
+                )?;
+            }
+            Ok(())
+        };
+        if !changed && (!reset || revision == 1) {
+            if !dry_run && !touched.is_empty() {
+                self.transaction(false,|| {
+                    validate(&cache.manifest)?;
+                    if self.one("SELECT 1 FROM lifecycle_sources WHERE source_id=? AND revision=? AND state='applied'", (&sid,revision-1))?.is_none() {
+                        return Err(invalid("concurrent project cache update"));
+                    }
+                    refresh()
+                })?;
+            }
+            if watching && !hit && incremental {
+                state.source_id = sid;
+            }
+            return Ok(stats);
+        }
+        // File bytes can change without changing any parse or binding used by the linker.
+        let mut edits = Vec::with_capacity(updates.len());
+        updates.retain(|path, facts| {
+            let write_facts = reset || cache.files.get(path) != Some(facts);
+            edits.push(FileEdit {
+                path: path.clone(),
+                write_facts,
+            });
+            write_facts
+        });
+        stats["fact_writes"] = if reset { total } else { updates.len() }.into();
+        let selected = incremental.then(|| {
+            code::resolve::relink_set(
+                &cache.files,
+                &updates,
+                &removed,
+                &state.reverse,
+                module_changed,
+            )
+        });
+        // File positions are snapshot-local. Never reuse numeric indices after adding or removing paths.
+        let before = if incremental {
+            Slice::build(&sid, cache, selected.as_ref())?
+        } else {
+            Slice::default()
+        };
+        for path in &removed {
+            cache.files.remove(path);
+            state.hot.remove(path);
+        }
+        cache.files.extend(updates);
+        if direct {
+            for path in &removed {
+                cache.manifest.hashes.remove(path);
+            }
+            cache.manifest.hashes.extend(manifest.hashes);
+        } else {
+            cache.manifest = manifest;
+        }
+        let mut after = Slice::build(&sid, cache, selected.as_ref())?;
+        let mut affected: BTreeSet<_> = edits
+            .iter()
+            .map(|edit| edit.path.as_str())
+            .chain(removed.iter().map(String::as_str))
+            .collect();
+        if module_changed {
+            affected.extend(
+                cache
+                    .files
+                    .keys()
+                    .filter(|p| p.to_ascii_lowercase().ends_with(".go"))
+                    .map(String::as_str),
+            );
+        }
+        stats["affected"] = if incremental {
+            json!(impact(
+                &state.reverse,
+                &before.edges,
+                &after.edges,
+                affected
+            ))
+        } else {
+            json!(affected)
+        };
+        let upgrade = !reset && extractor == Some(FILE_EXTRACTOR);
+        let mut rewired = BTreeSet::new();
+        for edge in &before.edges {
+            if !cache.edges.contains(edge) {
+                return Err(invalid("inconsistent project dependencies"));
+            }
+            if !after.edges.contains(edge) {
+                cache.edges.remove(edge);
+                if !upgrade && !removed.contains(&edge.0) {
+                    rewired.insert(edge.0.clone());
+                }
+                if watching {
+                    state.reverse.remove(&edge.0, &edge.1);
+                }
+            }
+        }
+        for edge in std::mem::take(&mut after.edges) {
+            if !before.edges.contains(&edge) {
+                if !reset && !upgrade {
+                    rewired.insert(edge.0.clone());
+                }
+                if watching {
+                    state.reverse.insert(&edge.0, &edge.1);
+                }
+                cache.edges.insert(edge);
+            }
+        }
+        if reset || !rewired.is_empty() || !removed.is_empty() {
+            cache.edge_hash = None;
+        }
+        cache.cross_file_calls = cache
+            .cross_file_calls
+            .checked_sub(before.calls)
+            .ok_or_else(|| invalid("inconsistent project call count"))?
+            + after.calls;
+        let retired = if incremental {
+            after.diff(before)
+        } else {
+            Vec::new()
+        };
+        stats["dependencies"] = cache.edges.len().into();
+        stats["cross_file_calls"] = cache.cross_file_calls.into();
+        stats["entities"] = after.entities.len().into();
+        stats["relations"] = after.relations.len().into();
+        stats["relinked_files"] = after.linked.into();
+        stats["retired"] = retired.len().into();
+        if dry_run {
+            return Ok(stats);
+        }
+        let stable_paths = !reset && new_files == 0 && removed.is_empty();
+        let (hash, manifest_hashed) = cache.project_hash(stable_paths.then_some(&edits))?;
+        if watching {
+            stats["manifest_hashed_files"] = (verified_files + manifest_hashed).into();
+        }
+        let mut req = json!({"action":"replace","job_id":format!("{sid}:{revision}"),"source_id":sid,"revision":revision,
+            "source_version":hash,"content_hash":hash,"extractor_version":EXTRACTOR,"ontology_version":ONTOLOGY,
+            "location":location,"kind":KIND,"scope_id":scope,"source_channel":channel,"complete":true});
+        if incremental {
+            req["complete"] = false.into();
+            req["retired"] = Value::Array(retired);
+        }
+        req["entities"] = Value::Array(after.entities);
+        req["relations"] = Value::Array(after.relations);
+        req["checkpoint"] = json!({
+            "go_module":cache.manifest.go_module,
+            "cross_file_calls":cache.cross_file_calls,
+            "graph_digest":cache.digest_graph()?,
+        });
+        self.commit_index(&req, || {
+            validate(&cache.manifest)?;
+            self.save_project_files(
+                &sid,
+                cache,
+                &current_stamps,
+                &edits,
+                &removed,
+                reset,
+                upgrade,
+                rewired,
+            )?;
+            if !reset {
+                refresh()?;
+            }
+            Ok(())
+        })?;
+        if watching {
+            state.source_id = sid;
+            state.remember_files();
+        }
+        Ok(stats)
+    }
+}

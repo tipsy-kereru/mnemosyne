@@ -2,12 +2,14 @@
 //!
 //! Provides high-performance graph query operations using SQLite and petgraph.
 
+use crate::graph_common::{bfs_path, fts_search_ready, search_values, table_exists, VISIBLE_ENTITY, VISIBLE_RELATIONS};
 use crate::types::{EntityQuery, GraphStats, MnemosyneError, RelationQuery};
-use petgraph::graph::{DiGraph, NodeIndex};
-use petgraph::algo::dijkstra;
+use petgraph::graphmap::DiGraphMap;
 use pyo3::prelude::*;
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+#[cfg(test)]
 use std::collections::HashMap;
 
 // ============================================================================
@@ -154,24 +156,22 @@ impl PathResult {
 }
 
 // ============================================================================
-// Internal Helper Types
+// Graph read boundary
 // ============================================================================
 
-#[derive(Debug)]
-struct EntityNode {
-    id: String,
-    entity_type: String,
-    name: String,
-    scope_id: Option<String>,
-    source_channel: String,
+const ENTITY_SCOPE: &str = " AND e.scope_id = ?";
+const RELATION_SCOPE: &str = " AND r.scope_id = ?1 AND s.scope_id = ?1 AND t.scope_id = ?1";
+
+fn open_graph(path: String) -> Result<Connection, MnemosyneError> {
+    #[cfg(feature = "host-sqlite")]
+    crate::lifecycle::ensure_sqlite()?;
+    Ok(Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?)
 }
 
-#[derive(Debug)]
-struct RelationEdge {
-    id: String,
-    relation_type: String,
-    scope_id: Option<String>,
-    source_channel: String,
+fn properties(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    Ok(row.get::<_, Option<String>>("properties")?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "{}".into()))
 }
 
 // ============================================================================
@@ -188,86 +188,85 @@ struct RelationEdge {
 ///     List of EntityResult objects matching the query
 #[pyfunction]
 pub fn query_entities(db_path: String, query: &EntityQuery) -> PyResult<Vec<EntityResult>> {
-    let conn = Connection::open(db_path)
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let mut results = Vec::new();
-    let mut sql = "SELECT e.* FROM entities e".to_string();
-    let mut conditions: Vec<String> = Vec::new();
-    let mut params: Vec<String> = Vec::new();
-
-    // FTS5 search or LIKE search
-    if let Some(ref term) = query.search_term {
-        if fts_search_ready(&conn) {
-            // Use FTS5 ranked search
-            sql = "SELECT e.id, e.type, e.name, e.properties, e.created_at, e.updated_at, e.version, e.scope_id, e.source_channel
-                   FROM entity_fts
-                   JOIN entities e ON e.rowid = entity_fts.rowid".to_string();
-
-            let match_expr = build_match_term(term);
-            conditions.push("entity_fts MATCH ?".to_string());
-            params.push(match_expr);
-        } else {
-            // Fallback to LIKE search
-            let pattern = format!("%{}%", term);
-            conditions.push("(e.name LIKE ? OR e.properties LIKE ?)".to_string());
-            params.push(pattern.clone());
-            params.push(pattern);
+    let conn = open_graph(db_path)?;
+    let Some(raw) = query.search_term.as_deref().map(str::trim) else {
+        return Ok(entity_rows(&conn, query, &[], false).map_err(MnemosyneError::Db)?);
+    };
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if fts_search_ready(&conn).map_err(MnemosyneError::Db)? {
+        let search = search_values(raw, true);
+        match entity_rows(&conn, query, &search, true) {
+            // KnowledgeGraph retries malformed MATCH expressions with LIKE.
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.extended_code == rusqlite::ffi::SQLITE_ERROR => {}
+            result => return Ok(result.map_err(MnemosyneError::Db)?),
         }
     }
+    let search = search_values(raw, false);
+    Ok(entity_rows(&conn, query, &search, false).map_err(MnemosyneError::Db)?)
+}
 
-    // Type filter
-    if let Some(ref entity_type) = query.entity_type {
-        conditions.push("e.type = ?".to_string());
-        params.push(entity_type.clone());
+fn entity_rows(
+    conn: &Connection,
+    query: &EntityQuery,
+    search: &[String],
+    ranked: bool,
+) -> rusqlite::Result<Vec<EntityResult>> {
+    if query.search_term.is_some() && search.is_empty() {
+        return Ok(Vec::new());
     }
-
-    // Scope filter
-    if let Some(ref scope_id) = query.scope_id {
-        conditions.push("e.scope_id = ?".to_string());
-        params.push(scope_id.clone());
+    let mut sql = if ranked {
+        format!("SELECT e.* FROM entity_fts JOIN entities e ON e.rowid = entity_fts.rowid
+                 WHERE {VISIBLE_ENTITY} AND entity_fts MATCH ?")
+    } else {
+        format!("SELECT e.* FROM entities e WHERE {VISIBLE_ENTITY}")
+    };
+    let mut params = Vec::new();
+    if ranked {
+        params.push(search[0].as_str());
+    } else if !search.is_empty() {
+        sql.push_str(" AND (");
+        for value in search {
+            if !params.is_empty() {
+                sql.push_str(" OR ");
+            }
+            sql.push_str("e.name LIKE ? OR e.properties LIKE ?");
+            params.extend([value.as_str(), value.as_str()]);
+        }
+        sql.push(')');
     }
-
-    // Combine conditions
-    if !conditions.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&conditions.join(" AND "));
+    if let Some(entity_type) = &query.entity_type {
+        sql.push_str(" AND e.type = ?");
+        params.push(entity_type);
     }
-
-    // Add ORDER BY for FTS5 ranking
-    if query.search_term.is_some() && fts_search_ready(&conn) {
-        sql.push_str(" ORDER BY bm25(entity_fts)");
+    if let Some(scope_id) = &query.scope_id {
+        sql.push_str(ENTITY_SCOPE);
+        params.push(scope_id);
     }
-
-    // Add limit
+    sql.push_str(if ranked {
+        " ORDER BY bm25(entity_fts), e.rowid"
+    } else {
+        " ORDER BY e.rowid"
+    });
     sql.push_str(&format!(" LIMIT {}", query.limit));
 
-    // Execute query
-    let mut stmt = conn.prepare(&sql)
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-
-    let rows = stmt.query_map(params_from_iter(param_refs.iter()), |row| {
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |row| {
         Ok(EntityResult {
             id: row.get("id")?,
             entity_type: row.get("type")?,
             name: row.get("name")?,
-            properties: row.get::<_, Option<String>>("properties")?.unwrap_or_default(),
+            properties: properties(row)?,
             created_at: row.get("created_at")?,
             updated_at: row.get("updated_at")?,
             version: row.get("version")?,
             scope_id: row.get("scope_id")?,
-            source_channel: row.get::<_, Option<String>>("source_channel")?.unwrap_or_else(|| "legacy".to_string()),
+            source_channel: row.get::<_, Option<String>>("source_channel")?.unwrap_or_else(|| "legacy".into()),
         })
-    })
-    .map_err(|e| MnemosyneError::Db(e))?;
-
-    for row in rows {
-        results.push(row.map_err(|e| MnemosyneError::Db(e))?);
-    }
-
-    Ok(results)
+    })?;
+    rows.collect()
 }
 
 /// Query relations with filtering.
@@ -280,73 +279,40 @@ pub fn query_entities(db_path: String, query: &EntityQuery) -> PyResult<Vec<Enti
 ///     List of RelationResult objects matching the query
 #[pyfunction]
 pub fn query_relations(db_path: String, query: &RelationQuery) -> PyResult<Vec<RelationResult>> {
-    let conn = Connection::open(db_path)
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let mut results = Vec::new();
-    let mut sql = "SELECT r.* FROM relations r".to_string();
-    let mut conditions: Vec<String> = Vec::new();
-    let mut params: Vec<String> = Vec::new();
-
-    // Source filter
-    if let Some(ref source) = query.source {
-        conditions.push("r.source_id = ?".to_string());
-        params.push(source.clone());
+    let conn = open_graph(db_path)?;
+    let mut sql = format!("SELECT r.* {VISIBLE_RELATIONS}");
+    let mut params = Vec::new();
+    if let Some(scope_id) = &query.scope_id {
+        sql.push_str(RELATION_SCOPE);
+        params.push(scope_id);
     }
-
-    // Relation type filter
-    if let Some(ref relation) = query.relation {
-        conditions.push("r.relation_type = ?".to_string());
-        params.push(relation.clone());
+    for (column, value) in [
+        ("source_id", &query.source),
+        ("relation_type", &query.relation),
+        ("target_id", &query.target),
+    ] {
+        if let Some(value) = value {
+            sql.push_str(&format!(" AND r.{column} = ?"));
+            params.push(value);
+        }
     }
+    sql.push_str(&format!(" ORDER BY r.rowid LIMIT {}", query.limit));
 
-    // Target filter
-    if let Some(ref target) = query.target {
-        conditions.push("r.target_id = ?".to_string());
-        params.push(target.clone());
-    }
-
-    // Scope filter
-    if let Some(ref scope_id) = query.scope_id {
-        conditions.push("r.scope_id = ?".to_string());
-        params.push(scope_id.clone());
-    }
-
-    // Combine conditions
-    if !conditions.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&conditions.join(" AND "));
-    }
-
-    // Add limit
-    sql.push_str(&format!(" LIMIT {}", query.limit));
-
-    // Execute query
-    let mut stmt = conn.prepare(&sql)
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
-
-    let rows = stmt.query_map(params_from_iter(param_refs.iter()), |row| {
+    let mut stmt = conn.prepare(&sql).map_err(MnemosyneError::Db)?;
+    let rows = stmt.query_map(params_from_iter(params), |row| {
         Ok(RelationResult {
             id: row.get("id")?,
             source_id: row.get("source_id")?,
             target_id: row.get("target_id")?,
             relation_type: row.get("relation_type")?,
-            properties: row.get::<_, Option<String>>("properties")?.unwrap_or_default(),
+            properties: properties(row)?,
             created_at: row.get("created_at")?,
             version: row.get("version")?,
             scope_id: row.get("scope_id")?,
-            source_channel: row.get::<_, Option<String>>("source_channel")?.unwrap_or_else(|| "legacy".to_string()),
+            source_channel: row.get::<_, Option<String>>("source_channel")?.unwrap_or_else(|| "legacy".into()),
         })
-    })
-    .map_err(|e| MnemosyneError::Db(e))?;
-
-    for row in rows {
-        results.push(row.map_err(|e| MnemosyneError::Db(e))?);
-    }
-
-    Ok(results)
+    }).map_err(MnemosyneError::Db)?;
+    Ok(rows.collect::<rusqlite::Result<_>>().map_err(MnemosyneError::Db)?)
 }
 
 /// Find shortest path between two entities.
@@ -355,306 +321,119 @@ pub fn query_relations(db_path: String, query: &RelationQuery) -> PyResult<Vec<R
 ///     db_path: Path to SQLite database
 ///     source_name: Name of the source entity
 ///     target_name: Name of the target entity
+///     scope_id: Optional exact filter on every entity and relation in the path
 ///
 /// Returns:
 ///     PathResult with the shortest path and relations, or None if no path exists
 #[pyfunction]
-pub fn find_path(db_path: String, source_name: String, target_name: String) -> PyResult<Option<PathResult>> {
-    let conn = Connection::open(db_path)
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    // Find entity IDs by name
-    let source_id: Option<String> = conn.query_row(
-        "SELECT id FROM entities WHERE name = ?",
-        [&source_name],
-        |row| row.get(0),
-    ).ok();
-
-    let target_id: Option<String> = conn.query_row(
-        "SELECT id FROM entities WHERE name = ?",
-        [&target_name],
-        |row| row.get(0),
-    ).ok();
-
-    let source_id = source_id.ok_or_else(|| {
-        MnemosyneError::InvalidInput(format!("Source entity not found: {}", source_name))
-    })?;
-
-    let target_id = target_id.ok_or_else(|| {
-        MnemosyneError::InvalidInput(format!("Target entity not found: {}", target_name))
-    })?;
-
-    // Build graph from database
-    let graph = build_graph(&conn)?;
-
-    // Find path using petgraph
-    let source_idx = find_node_index(&graph, &source_id)
-        .ok_or_else(|| MnemosyneError::InvalidInput("Source node not in graph".to_string()))?;
-
-    let target_idx = find_node_index(&graph, &target_id)
-        .ok_or_else(|| MnemosyneError::InvalidInput("Target node not in graph".to_string()))?;
-
-    // Use BFS to find shortest path
-    let path_indices = bfs_path(&graph, source_idx, target_idx);
-
-    if let Some(indices) = path_indices {
-        let mut entity_ids = Vec::new();
-        let mut relation_types = Vec::new();
-
-        for i in 0..indices.len() {
-            let node = &graph[indices[i]];
-            entity_ids.push(node.id.clone());
-
-            if i < indices.len() - 1 {
-                if let Some(edge) = graph.find_edge(indices[i], indices[i + 1]) {
-                    let edge_data = &graph[edge];
-                    relation_types.push(edge_data.relation_type.clone());
-                } else {
-                    relation_types.push("connected_to".to_string());
-                }
-            }
-        }
-
-        Ok(Some(PathResult::new(entity_ids, relation_types)))
-    } else {
-        Ok(None)
-    }
+#[pyo3(signature = (db_path, source_name, target_name, scope_id=None))]
+pub fn find_path(
+    db_path: String,
+    source_name: String,
+    target_name: String,
+    scope_id: Option<&str>,
+) -> PyResult<Option<PathResult>> {
+    let mut conn = open_graph(db_path)?;
+    // Resolve names, traverse edges and read IDs from the same projection.
+    let tx = conn.transaction().map_err(MnemosyneError::Db)?;
+    let scope = scope_id.map_or("", |_| ENTITY_SCOPE);
+    let lookup_sql = format!(
+        "SELECT e.rowid FROM entities e WHERE e.name = ? AND {VISIBLE_ENTITY}{scope}
+         ORDER BY e.rowid LIMIT 1"
+    );
+    let lookup = |name: &str, role: &str| -> Result<i64, MnemosyneError> {
+        tx.query_row(
+            &lookup_sql,
+            params_from_iter(std::iter::once(name).chain(scope_id)),
+            |row| row.get(0),
+        ).optional()?.ok_or_else(|| {
+            MnemosyneError::InvalidInput(format!("{role} entity not found: {name}"))
+        })
+    };
+    let source = lookup(&source_name, "Source")?;
+    let target = lookup(&target_name, "Target")?;
+    Ok(shortest_path(&tx, source, target, scope_id).map_err(MnemosyneError::Db)?)
 }
 
 /// Get graph statistics.
 ///
 /// Args:
 ///     db_path: Path to SQLite database
+///     scope_id: Optional exact filter on entities, relations and scopes
 ///
 /// Returns:
 ///     GraphStats with entity count, relation count, scope count, and type distribution
 #[pyfunction]
-pub fn get_stats(db_path: String) -> PyResult<GraphStats> {
-    let conn = Connection::open(db_path)
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    // Get entity count
-    let entity_count: usize = conn.query_row(
-        "SELECT COUNT(*) FROM entities",
-        [],
-        |row| row.get(0),
-    ).unwrap_or(0);
-
-    // Get relation count
-    let relation_count: usize = conn.query_row(
-        "SELECT COUNT(*) FROM relations",
-        [],
-        |row| row.get(0),
-    ).unwrap_or(0);
-
-    // Get scope count (if scopes table exists)
-    let scope_count: usize = if table_exists(&conn, "scopes") {
-        conn.query_row(
-            "SELECT COUNT(*) FROM scopes",
-            [],
-            |row| row.get(0),
-        ).unwrap_or(0)
+#[pyo3(signature = (db_path, scope_id=None))]
+pub fn get_stats(db_path: String, scope_id: Option<&str>) -> PyResult<GraphStats> {
+    let mut conn = open_graph(db_path)?;
+    let tx = conn.transaction().map_err(MnemosyneError::Db)?;
+    let entity_scope = scope_id.map_or("", |_| ENTITY_SCOPE);
+    let relation_scope = scope_id.map_or("", |_| RELATION_SCOPE);
+    let mut stmt = tx.prepare(&format!(
+        "SELECT e.type, COUNT(*) FROM entities e WHERE {VISIBLE_ENTITY}{entity_scope} GROUP BY e.type"
+    )).map_err(MnemosyneError::Db)?;
+    let type_counts = stmt.query_map(params_from_iter(scope_id), |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(MnemosyneError::Db)?
+        .collect::<rusqlite::Result<BTreeMap<String, usize>>>()
+        .map_err(MnemosyneError::Db)?;
+    let relation_count = tx.query_row(
+        &format!("SELECT COUNT(*) {VISIBLE_RELATIONS}{relation_scope}"),
+        params_from_iter(scope_id), |row| row.get(0),
+    ).map_err(MnemosyneError::Db)?;
+    let scope_count = if table_exists(&tx, "scopes").map_err(MnemosyneError::Db)? {
+        let has_channel: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('scopes') WHERE name = 'source_channel')",
+            [], |row| row.get(0),
+        ).map_err(MnemosyneError::Db)?;
+        let visible = if has_channel { "source_channel IS NOT 'work-slack'" } else { "1" };
+        let scope = scope_id.map_or("", |_| " AND id = ?");
+        tx.query_row(
+            &format!("SELECT COUNT(*) FROM scopes WHERE {visible}{scope}"),
+            params_from_iter(scope_id), |row| row.get(0),
+        ).map_err(MnemosyneError::Db)?
     } else {
         0
     };
-
-    // Get type counts
-    let mut type_counts: HashMap<String, usize> = HashMap::new();
-    let mut stmt = conn.prepare("SELECT type, COUNT(*) as count FROM entities GROUP BY type")
-        .map_err(|e| MnemosyneError::Db(e))?;
-
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>("type")?, row.get::<_, usize>("count")?))
-    })
-    .map_err(|e| MnemosyneError::Db(e))?;
-
-    for row in rows {
-        if let Ok((entity_type, count)) = row {
-            type_counts.insert(entity_type, count);
-        }
-    }
-
-    // Convert to JSON string
-    let type_counts_json = serde_json::to_string(&type_counts)
-        .map_err(|e| MnemosyneError::Json(e))?;
-
     Ok(GraphStats {
-        entity_count,
+        entity_count: type_counts.values().sum(),
         relation_count,
         scope_count,
-        type_counts: type_counts_json,
+        type_counts: serde_json::to_string(&type_counts).map_err(MnemosyneError::Json)?,
     })
 }
 
-// ============================================================================
-// Internal Helper Functions
-// ============================================================================
-
-/// Check if FTS5 search is available and ready.
-fn fts_search_ready(conn: &Connection) -> bool {
-    // Check if FTS5 is compiled in
-    let fts5_enabled: bool = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_compile_options WHERE compile_options = 'ENABLE_FTS5'",
-        [],
-        |row| row.get(0),
-    ).unwrap_or(false);
-
-    if !fts5_enabled {
-        return false;
-    }
-
-    // Check if entity_fts table exists
-    table_exists(conn, "entity_fts")
-}
-
-/// Check if a table exists in the database.
-fn table_exists(conn: &Connection, table_name: &str) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
-        [table_name],
-        |row| row.get(0),
-    ).unwrap_or(false)
-}
-
-/// Build FTS5 match term with prefix matching.
-fn build_match_term(term: &str) -> String {
-    if term.is_empty() {
-        return term.to_string();
-    }
-
-    // If term already contains FTS5 syntax, pass through
-    if term.contains(' ') || term.contains('"') || term.contains('*') ||
-       term.contains('(') || term.contains(')') || term.contains(':') ||
-       term.contains('+') || term.contains('-') ||
-       term.contains("OR") || term.contains("AND") {
-        return term.to_string();
-    }
-
-    // Add * for prefix matching
-    format!("{}*", term)
-}
-
-/// Build a directed graph from the database entities and relations.
-fn build_graph(conn: &Connection) -> Result<DiGraph<EntityNode, RelationEdge>, MnemosyneError> {
-    let mut graph = DiGraph::new();
-    let mut node_indices: HashMap<String, NodeIndex> = HashMap::new();
-
-    // Add entities as nodes
-    let mut stmt = conn.prepare(
-        "SELECT id, type, name, scope_id, source_channel FROM entities"
-    ).map_err(|e| MnemosyneError::Db(e))?;
-
-    let entity_rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>("id")?,
-            row.get::<_, String>("type")?,
-            row.get::<_, String>("name")?,
-            row.get::<_, Option<String>>("scope_id")?,
-            row.get::<_, String>("source_channel")?,
-        ))
-    })
-    .map_err(|e| MnemosyneError::Db(e))?;
-
-    for entity_result in entity_rows {
-        let (id, entity_type, name, scope_id, source_channel) = entity_result
-            .map_err(|e| MnemosyneError::Db(e))?;
-
-        let node = EntityNode {
-            id: id.clone(),
-            entity_type,
-            name,
-            scope_id,
-            source_channel,
-        };
-
-        let idx = graph.add_node(node);
-        node_indices.insert(id, idx);
-    }
-
-    // Add relations as edges
-    let mut stmt = conn.prepare(
-        "SELECT id, source_id, target_id, relation_type, scope_id, source_channel FROM relations"
-    ).map_err(|e| MnemosyneError::Db(e))?;
-
-    let relation_rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>("id")?,
-            row.get::<_, String>("source_id")?,
-            row.get::<_, String>("target_id")?,
-            row.get::<_, String>("relation_type")?,
-            row.get::<_, Option<String>>("scope_id")?,
-            row.get::<_, String>("source_channel")?,
-        ))
-    })
-    .map_err(|e| MnemosyneError::Db(e))?;
-
-    for relation_result in relation_rows {
-        let (id, source_id, target_id, relation_type, scope_id, source_channel) = relation_result
-            .map_err(|e| MnemosyneError::Db(e))?;
-
-        let source_idx = node_indices.get(&source_id);
-        let target_idx = node_indices.get(&target_id);
-
-        if let (Some(&src), Some(&tgt)) = (source_idx, target_idx) {
-            let edge = RelationEdge {
-                id,
-                relation_type,
-                scope_id,
-                source_channel,
-            };
-
-            graph.add_edge(src, tgt, edge);
+fn shortest_path(
+    conn: &Connection,
+    source: i64,
+    target: i64,
+    scope_id: Option<&str>,
+) -> rusqlite::Result<Option<PathResult>> {
+    // Like NetworkX DiGraph, retain first neighbor order and the last edge label.
+    let mut graph = DiGraphMap::new();
+    if source != target {
+        let scope = scope_id.map_or("", |_| RELATION_SCOPE);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.rowid, t.rowid, r.relation_type {VISIBLE_RELATIONS}{scope} ORDER BY r.rowid"
+        ))?;
+        let mut rows = stmt.query(params_from_iter(scope_id))?;
+        while let Some(row) = rows.next()? {
+            graph.add_edge(row.get(0)?, row.get(1)?, row.get::<_, String>(2)?);
         }
     }
-
-    Ok(graph)
-}
-
-/// Find node index by entity ID in the graph.
-fn find_node_index(graph: &DiGraph<EntityNode, RelationEdge>, id: &str) -> Option<NodeIndex> {
-    graph.node_indices().find(|&idx| &graph[idx].id == id)
-}
-
-/// Find shortest path using BFS.
-fn bfs_path(
-    graph: &DiGraph<EntityNode, RelationEdge>,
-    start: NodeIndex,
-    goal: NodeIndex,
-) -> Option<Vec<NodeIndex>> {
-    use std::collections::{VecDeque, HashMap};
-
-    if start == goal {
-        return Some(vec![start]);
-    }
-
-    let mut queue = VecDeque::new();
-    let mut visited = HashMap::new();
-
-    queue.push_back(start);
-    visited.insert(start, None);
-
-    while let Some(current) = queue.pop_front() {
-        if current == goal {
-            // Reconstruct path
-            let mut path = Vec::new();
-            let mut node = Some(goal);
-            while let Some(n) = node {
-                path.push(n);
-                node = visited.get(&n).copied().flatten();
-            }
-            path.reverse();
-            return Some(path);
-        }
-
-        for neighbor in graph.neighbors(current) {
-            if !visited.contains_key(&neighbor) {
-                visited.insert(neighbor, Some(current));
-                queue.push_back(neighbor);
-            }
-        }
-    }
-
-    None
+    let Some(nodes) = bfs_path(source, target, |node, direction, neighbors| {
+        neighbors.extend(graph.neighbors_directed(node, direction));
+        Ok(())
+    })? else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare("SELECT id FROM entities WHERE rowid = ?")?;
+    let ids = nodes.iter().map(|node| stmt.query_row([node], |row| row.get(0)))
+        .collect::<rusqlite::Result<_>>()?;
+    let labels = nodes.windows(2)
+        .map(|pair| graph[(pair[0], pair[1])].clone())
+        .collect();
+    Ok(Some(PathResult::new(ids, labels)))
 }
 
 // ============================================================================
@@ -665,7 +444,6 @@ fn bfs_path(
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
-    use std::io::Write;
 
     fn create_test_db() -> NamedTempFile {
         let file = NamedTempFile::new().unwrap();
@@ -765,7 +543,7 @@ mod tests {
     #[test]
     fn test_get_stats() {
         let db = create_test_db();
-        let stats = get_stats(db.path().to_str().unwrap().to_string()).unwrap();
+        let stats = get_stats(db.path().to_str().unwrap().to_string(), None).unwrap();
         assert_eq!(stats.entity_count, 4);
         assert_eq!(stats.relation_count, 2);
 
@@ -781,6 +559,7 @@ mod tests {
             db.path().to_str().unwrap().to_string(),
             "AuthService".to_string(),
             "validateToken".to_string(),
+            None,
         ).unwrap();
 
         assert!(result.is_some());

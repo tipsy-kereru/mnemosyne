@@ -13,7 +13,7 @@ from mnemosyne.evidence.provider import (
 from mnemosyne.evidence.search import InvalidRequest, _bounded_int, _scoped_read, parse_request
 from mnemosyne.evidence.store import (
     Deadline, SearchTimeout, StoreUnavailable, check_schema, close_snapshot, open_snapshot,
-    verify_unchanged,
+    require_scope, verify_unchanged,
 )
 from mnemosyne.experience.store import OUTCOMES, RELATIONS, Records, audience, sidecar, text
 
@@ -55,8 +55,6 @@ SCHEMAS = {
 @contextmanager
 def _session(provider_config, operation, app, peers, expected_store):
     """Bind one fresh graph snapshot and its optional sidecar to the same authority."""
-    from mnemosyne.graph.knowledge_graph import ISOLATED_SOURCE_CHANNELS
-
     config = load_provider_config(provider_config)
     binding = resolve_binding(config, app)
     if expected_store is not None and Path(expected_store).resolve() != binding.store_path.resolve():
@@ -68,9 +66,7 @@ def _session(provider_config, operation, app, peers, expected_store):
         graph = snapshot.conn
         if operation != "recall":
             check_schema(graph)
-        scope = graph.execute("SELECT * FROM scopes WHERE id=?", (binding.scope_id,)).fetchone()
-        if scope is None or dict(scope).get("source_channel") in ISOLATED_SOURCE_CHANNELS:
-            raise StoreUnavailable("scope_unavailable", "scope not available")
+        scope = require_scope(graph, binding.scope_id)
         namespace = json.dumps([app, binding.scope_id, dict(scope).get("created_at")])
         store = nullcontext(None) if operation == "knowledge" else sidecar(
             snapshot.path, operation, deadline

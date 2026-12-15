@@ -17,7 +17,6 @@
 #     tree (grep-verified 2026-06-23). It is therefore OMITTED from the
 #     base binary. If a future commit starts `import json_repair`, this
 #     file must add it.
-networkx>=3.2.1
 sqlalchemy>=2.0.25
 python-dateutil>=2.8.2
 pyyaml>=6.0.1

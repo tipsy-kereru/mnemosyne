@@ -590,6 +590,17 @@ def test_scope_collision_and_isolated_channel_rejected(graph):
     assert graph.get_entity("project").properties["status"] == "A"
 
 
+def test_isolated_scope_rejected_even_with_unrestricted_channel(graph):
+    graph.conn.execute(
+        "INSERT INTO scopes (id,scope_type,name,source_channel,created_at) "
+        "VALUES ('private','project','Private','work-slack','now')"
+    )
+    graph.conn.commit()
+    with pytest.raises(LifecycleError, match="isolated scope"):
+        observe(graph, token(), scope_id="private")
+    assert graph.conn.execute("SELECT 1 FROM lifecycle_sources").fetchone() is None
+
+
 @pytest.mark.parametrize("crash_point", ["before-commit", "after-commit", "wiki-render"])
 def test_hard_process_exit_recovers_without_manual_lock_cleanup(graph, tmp_path, crash_point):
     import os
@@ -619,11 +630,9 @@ store = LifecycleStore(kg)
 req = json.loads(sys.argv[2])
 phase = sys.argv[3]
 if phase == 'before-commit':
-    original = store._finish_source
-    def fail(*args):
-        original(*args)
-        os._exit(73)
-    store._finish_source = fail
+    kg.conn.create_function("crash_before_commit", 0, lambda: os._exit(73))
+    kg.conn.execute("CREATE TEMP TRIGGER injected_exit BEFORE INSERT ON lifecycle_jobs "
+                    "BEGIN SELECT crash_before_commit(); END")
 store.apply(req)
 if phase == 'wiki-render':
     original = LLMWikiMaintainer._atomic_write

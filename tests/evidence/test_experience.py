@@ -134,6 +134,37 @@ def test_owner_only_link_validation_retry_and_retirement(world):
     assert recall(world)["segments"] == []
 
 
+def test_v1_backup_restores_wal_records_ownership_and_withdrawals(world, tmp_path):
+    side = world.db.with_name(world.db.name + ".experience.db")
+    key = record(world, raw="private evidence")
+    backup = tmp_path / "experience.backup"
+    with closing(sqlite3.connect(side)) as live, closing(sqlite3.connect(backup)) as saved:
+        live.execute("PRAGMA journal_mode=WAL")
+        assert call(world, "feedback", id=key, outcome="failure")["status"] == "ok"
+        retired = record(world, segment_id="retired")
+        assert call(world, "withdraw", id=retired)["status"] == "ok"
+        live.backup(saved)
+        assert saved.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert saved.execute("PRAGMA user_version").fetchone() == (1,)
+
+        # Simulate an incompatible upgrade before any new entries are accepted.
+        live.execute("PRAGMA user_version=2")
+        for op, fields in (("record", STEP), ("withdraw", {"id": key}), ("recall", {"query": "budget"})):
+            denied = call(world, op, **fields)
+            assert (denied["status"], denied["reason"]) == ("unavailable", "unknown_sidecar")
+        assert live.execute("PRAGMA user_version").fetchone() == (2,)
+        saved.backup(live)
+
+    restored = recall(world)["segments"]
+    assert [(r["id"], r["outcome"], r["raw"]) for r in restored] == [
+        (key, "failure", "private evidence")
+    ]
+    assert not recall(world, "reviewer", collaborators=["coder"])["segments"]
+    assert call(world, "withdraw", "reviewer", id=key)["status"] == "invalid_request"
+    assert call(world, "record", **STEP, raw="private evidence")["duplicate"] is True
+    assert call(world, "record", **{**STEP, "segment_id": "retired"})["status"] == "invalid_request"
+
+
 def test_bounded_graph_expansion_never_crosses_a_hidden_intermediate(world):
     a = record(world, share_with=["reviewer", "tester"])
     b = record(world, "reviewer", role="review", event_type="inspect", brief="range error",
@@ -193,7 +224,8 @@ def test_distinct_successful_tasks_required_and_failures_decay(world, monkeypatc
 
 
 @pytest.mark.parametrize("people,scope", [(AGENTS[:2], "pairwise"), (AGENTS, "subteam")])
-def test_derive_scoped_rules_from_repeated_observed_transitions(world, people, scope):
+def test_derive_scoped_rules_from_repeated_observed_transitions(world, people, scope, monkeypatch):
+    monkeypatch.setitem(sys.modules, "networkx", None)
     for task in ("one", "two"):
         first = record(world, task_id=task, share_with=list(people[1:]))
         second = record(world, "reviewer", task_id=task, share_with=[p for p in people if p != "reviewer"],

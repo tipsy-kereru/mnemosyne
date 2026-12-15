@@ -193,6 +193,28 @@ class TestEntityCRUD:
         assert body["error"] == "VALIDATION_ERROR"
 
 
+def test_lists_and_direct_reads_exclude_hidden_graph_data(api_server):
+    base, _ = api_server
+    for key, channel, scope in (("a", "code", "s"), ("b", "code", "s"),
+                                ("other", "code", "t"), ("hidden", "work-slack", "s")):
+        status, _ = _post(f"{base}/api/v1/entities", {
+            "id": key, "name": key, "type": "task", "source_channel": channel, "scope_id": scope,
+        })
+        assert status == 201
+    for key, target, channel in (("ok", "b", "code"), ("foreign", "other", "code"),
+                                 ("hidden-edge", "b", "work-slack"), ("through", "hidden", "code")):
+        status, _ = _post(f"{base}/api/v1/relations", {
+            "id": key, "source_id": "a", "target_id": target, "relation_type": "calls",
+            "scope_id": "s", "source_channel": channel,
+        })
+        assert status == 201
+    assert {e["id"] for e in _get(f"{base}/api/v1/entities?scope_id=s")[1]["entities"]} == {"a", "b"}
+    assert {r["id"] for r in _get(f"{base}/api/v1/relations")[1]["relations"]} == {"ok", "foreign"}
+    assert [r["id"] for r in _get(f"{base}/api/v1/relations?scope_id=s")[1]["relations"]] == ["ok"]
+    for key in ("hidden-edge", "through"):
+        assert _get(f"{base}/api/v1/relations/{key}")[0] == 404
+
+
 class TestRelationCRUD:
     def test_create_and_read_relation(self, api_server):
         base_url, _ = api_server

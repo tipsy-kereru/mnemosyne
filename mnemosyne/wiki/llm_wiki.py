@@ -24,10 +24,11 @@ from typing import Any, Iterable, Iterator, Optional
 from mnemosyne.ingest.llm_extractor import IngestEntity, IngestRelation, ParsedIngestResult
 
 try:
-    from mnemosyne import mnemosyne_core  # type: ignore[attr-defined]
-    _HAS_RUST_CORE = True
-except ImportError:
-    _HAS_RUST_CORE = False
+    import mnemosyne_core
+except ModuleNotFoundError as exc:
+    if exc.name != "mnemosyne_core":
+        raise
+    mnemosyne_core = None
 
 _GENERATED_START = "<!-- MNEMOSYNE:GENERATED:START -->"
 _GENERATED_END = "<!-- MNEMOSYNE:GENERATED:END -->"
@@ -357,6 +358,7 @@ class LLMWikiMaintainer:
         original_source: Optional[str] = None,
         content_hash: Optional[str] = None,
         log_event: bool = True,
+        source_text: Optional[str] = None,
     ) -> WikiUpdate:
         """Update source/entity pages plus ``index.md`` and optionally ``log.md``."""
         with self.write_lock("update_from_ingest"):
@@ -370,6 +372,7 @@ class LLMWikiMaintainer:
                 original_source=original_source,
                 content_hash=content_hash,
                 log_event=log_event,
+                source_text=source_text,
             )
 
     def _update_from_ingest_unlocked(
@@ -384,6 +387,7 @@ class LLMWikiMaintainer:
         original_source: Optional[str] = None,
         content_hash: Optional[str] = None,
         log_event: bool = True,
+        source_text: Optional[str] = None,
     ) -> WikiUpdate:
         self._ensure_dirs()
 
@@ -397,6 +401,7 @@ class LLMWikiMaintainer:
             raw_path=raw_path,
             original_source=original_source or source,
             content_hash=content_hash,
+            source_text=source_text,
         )
         touched.append(source_page)
 
@@ -757,6 +762,7 @@ class LLMWikiMaintainer:
         raw_path: Optional[Path],
         original_source: str,
         content_hash: Optional[str],
+        source_text: Optional[str],
     ) -> Path:
         path = self._source_page_path(source or parsed.source_file or "inline-text", domain)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -815,7 +821,7 @@ class LLMWikiMaintainer:
         else:
             lines.append("- _No relations extracted._")
 
-        excerpt = self._read_excerpt(raw_path) if self.include_excerpts else ""
+        excerpt = self._read_excerpt(raw_path, source_text) if self.include_excerpts else ""
         if excerpt:
             lines.extend(["", "## Source excerpt", "", "```text", excerpt, "```"])
         else:
@@ -889,25 +895,21 @@ class LLMWikiMaintainer:
     def _write_index(self) -> Path:
         path = self.wiki_root / "index.md"
 
-        if _HAS_RUST_CORE:
-            entity_files = mnemosyne_core.fast_glob_markdown(str(self.wiki_root / "entities"))
-            source_files = mnemosyne_core.fast_glob_markdown(str(self.wiki_root / "sources"))
-            entity_pages = [Path(p) for p in sorted(entity_files)]
-            source_pages = [Path(p) for p in sorted(source_files)]
-            
-            content = mnemosyne_core.fast_rebuild_index(
+        entity_pages = sorted((self.wiki_root / "entities").glob("*/*.md"))
+        source_pages = sorted((self.wiki_root / "sources").glob("*/*.md"))
+        updated_at = self._now()
+        include_log = (self.wiki_root / "log.md").exists()
+        if getattr(mnemosyne_core, "WIKI_INDEX_FORMAT", None) == 1:
+            content = mnemosyne_core.rebuild_index(
                 str(self.wiki_root),
-                [str(p) for p in entity_pages],
-                [str(p) for p in source_pages],
-                self._now(),
-                _EDITOR_GUIDANCE_LINES
+                [str(page) for page in entity_pages],
+                [str(page) for page in source_pages],
+                mnemosyne_core.IndexOptions(updated_at, _EDITOR_GUIDANCE_LINES, include_log),
             )
             self._write_replace_generated(path, content)
             return path
 
-        entity_pages = sorted((self.wiki_root / "entities").glob("*/*.md"))
-        source_pages = sorted((self.wiki_root / "sources").glob("*/*.md"))
-        frontmatter = self._frontmatter({"page_type": "index", "updated_at": self._now()})
+        frontmatter = self._frontmatter({"page_type": "index", "updated_at": updated_at})
         lines = [
             frontmatter,
             "# Mnemosyne LLM Wiki Index",
@@ -916,7 +918,7 @@ class LLMWikiMaintainer:
             "",
             *_EDITOR_GUIDANCE_LINES,
             "",
-            f"Last updated: {self._now()}",
+            f"Last updated: {updated_at}",
             "",
             "## Entity pages",
             "",
@@ -928,7 +930,7 @@ class LLMWikiMaintainer:
             "",
             "## Maintenance",
             "",
-            "- [[log]] records ingest chronology." if (self.wiki_root / "log.md").exists() else "- Log page is created on first ingest event.",
+            "- [[log]] records ingest chronology." if include_log else "- Log page is created on first ingest event.",
             "- Knowledge graph queries remain available through `mnemosyne query`.",
             "- Raw sources remain outside this wiki and should be treated as source of truth.",
             "",
@@ -1058,13 +1060,14 @@ class LLMWikiMaintainer:
         return h.hexdigest()
 
     @staticmethod
-    def _read_excerpt(raw_path: Optional[Path]) -> str:
-        if raw_path is None or not raw_path.exists() or not raw_path.is_file():
-            return ""
-        try:
-            text = raw_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
+    def _read_excerpt(raw_path: Optional[Path], text: Optional[str] = None) -> str:
+        if text is None:
+            if raw_path is None or not raw_path.exists() or not raw_path.is_file():
+                return ""
+            try:
+                text = raw_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
         text = LLMWikiMaintainer._redact_sensitive_text(text)
         text = text.strip()
         return text[:_MAX_SOURCE_EXCERPT].rstrip() + ("\n..." if len(text) > _MAX_SOURCE_EXCERPT else "")

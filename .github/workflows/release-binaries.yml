@@ -105,6 +105,14 @@ jobs:
           TARGET_TRIPLE: ${{ matrix.target_triple }}
         run: scripts/build_binary.sh
 
+      - name: build and verify standalone graph CLI
+        shell: bash
+        run: |
+          cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --no-default-features --features cli --bin mnemosyne-native
+          mkdir -p artifacts
+          cp mnemosyne-core/target/release/mnemosyne-native artifacts/mnemosyne-native-${{ matrix.platform }}
+          mnemosyne-core/build_venv/bin/python scripts/smoke_native.py artifacts/mnemosyne-native-${{ matrix.platform }}
+
       - name: rename artifact
         shell: bash
         run: |
@@ -129,12 +137,13 @@ jobs:
         shell: bash
         run: |
           cd artifacts
-          # sha256sum on Linux; shasum fallback on macOS.
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum ${{ matrix.asset_name }} > ${{ matrix.asset_name }}.sha256
-          else
-            shasum -a 256 ${{ matrix.asset_name }} > ${{ matrix.asset_name }}.sha256
-          fi
+          for asset in ${{ matrix.asset_name }} mnemosyne-native-${{ matrix.platform }}; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$asset" > "$asset.sha256"
+            else
+              shasum -a 256 "$asset" > "$asset.sha256"
+            fi
+          done
 
       - name: upload build artifact
         # actions/upload-artifact@v4 — SHA-pinned.
@@ -164,11 +173,23 @@ jobs:
         run: python -m pip install pyinstaller==6.22.2 maturin
       - name: build Windows binary
         run: python scripts/build_windows.py
+      - name: verify the installed native wheel against Python contracts
+        run: |
+          # The native contract suite also exercises the optional compatibility view.
+          python -m pip install pytest ".[networkx]"
+          python -m pytest -q tests/test_rust_core_db.py tests/test_rust_core_graph.py tests/test_rust_core_integration.py tests/test_rust_core_lifecycle.py tests/test_rust_core_code.py tests/test_lifecycle.py
+      - name: build and verify standalone graph CLI
+        shell: bash
+        run: |
+          cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --no-default-features --features cli --bin mnemosyne-native
+          cp mnemosyne-core/target/release/mnemosyne-native.exe artifacts/mnemosyne-native-windows-x86_64.exe
+          python scripts/smoke_native.py artifacts/mnemosyne-native-windows-x86_64.exe
       - name: package Windows artifact
         shell: bash
         run: |
           cd artifacts
           sha256sum mnemosyne-windows-x86_64.exe > mnemosyne-windows-x86_64.exe.sha256
+          sha256sum mnemosyne-native-windows-x86_64.exe > mnemosyne-native-windows-x86_64.exe.sha256
       - name: smoke test relocated Windows distribution
         shell: pwsh
         run: |
@@ -300,7 +321,7 @@ jobs:
       - name: flatten
         run: |
           mkdir -p sign-assets
-          find all-artifacts -type f \( -name 'mnemosyne-linux-*' -o -name 'mnemosyne-darwin-*' -o -name 'mnemosyne-windows-*.exe' \) \
+          find all-artifacts -type f \( -name 'mnemosyne-linux-*' -o -name 'mnemosyne-darwin-*' -o -name 'mnemosyne-windows-*.exe' -o -name 'mnemosyne-native-*' \) \
             ! -name '*.sha256' ! -name '*.tar.gz' -exec cp {} sign-assets/ \;
 
       - name: install cosign

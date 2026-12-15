@@ -3,7 +3,9 @@
 ## Version
 - **Document Version**: 1.0.0
 - **Created**: 2025-06-28
-- **Status**: Design Phase
+- **Status**: Historical design proposal. See the [Rust-first development roadmap](docs/EXPERIENCE_GOVERNANCE_ROADMAP.ko.md) for current sequencing and release gates.
+
+The current plan extends `mnemosyne-core` through PyO3, starting with the experience and verification contract in 0.16 after compatibility checks. The CLI-first milestones, language ratios, IPC split and performance estimates below are not current commitments or measurements.
 
 ## Overview
 

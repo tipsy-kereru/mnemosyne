@@ -4,6 +4,10 @@ language, backward compatibility, and database migration.
 """
 
 import sqlite3
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Barrier
 
 import pytest
 
@@ -303,6 +307,78 @@ class TestQueryModifiers:
         assert result['count'] == 1
 
 
+def test_path_and_relations_filter_before_name_lookup_and_traversal(kg, hierarchy):
+    project, topic, _ = hierarchy
+    other = kg.create_scope("project", "Other")
+    for key, name, scope in (
+        ("duplicate", "Start", other), ("bridge", "Bridge", other),
+        ("a", "Start", project), ("b", "Finish", project), ("child", "Child", topic),
+    ):
+        kg.add_entity(Entity(key, "task", name, {}, "", ""), scope.id)
+    for key, src, dst, scope, channel in (
+        ("in", "a", "bridge", project, "code"),
+        ("out", "bridge", "b", project, "code"),
+        ("outside", "a", "b", other, "code"),
+        ("hidden", "a", "b", project, "work-slack"),
+        ("child", "a", "child", topic, "code"),
+    ):
+        kg.add_relation(Relation(key, src, dst, "links", {}, ""), scope.id, channel)
+    assert kg.query("path:Start,Finish@project:Snake Game")["error"] == "No path found"
+    assert kg.query("path:Start,Bridge@project:Snake Game")["error"] == "Entity not found"
+    assert kg.query("path:Start,Finish@project:Missing")["error"] == "Entity not found"
+    links = kg.query("relation:links@project:Snake Game")["results"]
+    assert [row["id"] for row in links] == ["child"]
+    assert kg.query("path:Start,Child@session:Bug Fix")["path"] == ["a", "child"]
+    kg.add_relation(Relation("public", "a", "b", "calls", {}, ""), project.id, "code")
+    kg.add_relation(Relation("private", "a", "b", "secret", {}, ""), project.id, "work-slack")
+    path = kg.query("path:Start,Finish@project:Snake Game")
+    assert path["edges"] == [{"from": "a", "to": "b", "relation": "calls"}]
+    assert kg.get_relation("private") is None
+
+
+def test_python_topology_without_networkx(kg, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'networkx', None)
+    monkeypatch.setattr(kg, '_read_graph', None)
+    for key in ('start', 'left', 'right', 'end', 'alone'):
+        kg.add_entity(Entity(key, 'task', key, {}, '', ''))
+    for label, src, dst in (
+        ('first', 'start', 'left'), ('second', 'start', 'right'),
+        ('earlier', 'right', 'end'), ('later', 'left', 'end'),
+        ('updated', 'right', 'end'), ('loop', 'end', 'end'), ('cycle', 'end', 'start'),
+    ):
+        kg.add_relation(Relation(label, src, dst, label, {}, ''))
+
+    # The smaller reverse frontier reaches right first, despite left being added first.
+    result = kg.query('path:start,end')
+    assert result['path'] == ['start', 'right', 'end']
+    assert [edge['relation'] for edge in result['edges']] == ['second', 'updated']
+    assert kg.query('path:end,end')['path'] == ['end']
+    assert kg.query('path:start,alone')['error'] == 'No path found'
+    assert kg.query('path:start,missing')['error'] == 'Entity not found'
+    stats = kg.get_stats()
+    assert stats['relations'] == 7 and stats['density'] == 6 / 20
+    assert stats['connected_components'] == 2
+
+    with pytest.raises(ModuleNotFoundError, match=r'mnemosyne-kg\[networkx\]'):
+        _ = kg.nx_graph
+    assert not kg.conn.in_transaction
+    assert kg.get_stats() == stats
+
+
+def test_hidden_edges_and_endpoints_do_not_affect_graph_stats(kg):
+    for key in ("a", "b"):
+        kg.add_entity(Entity(key, "task", key, {}, "", ""))
+    visible = kg.get_stats()
+    kg.create_scope("project", "Private", source_channel="work-slack")
+    kg.add_entity(Entity("private", "task", "private", {}, "", ""), source_channel="work-slack")
+    kg.add_relation(Relation("r", "a", "private", "secret", {}, ""))
+    kg.add_relation(Relation("hidden", "a", "b", "secret", {}, ""), source_channel="work-slack")
+    assert kg.get_stats() == visible
+    assert kg.query("relation:secret")["count"] == 0
+    assert kg.get_relation("r") is None
+    assert kg.query("scope:Private")["error"] == 'Scope "Private" not found'
+
+
 # -- Scope Hierarchy Query --
 
 
@@ -484,6 +560,41 @@ class TestDatabaseMigration:
 
 
 class TestNetworkXSync:
+    def test_concurrent_first_access_and_direct_writes(self, kg):
+        kg.add_entity(Entity('a', 'task', 'A', {}, '', ''))
+        start = Barrier(4)
+
+        def first_read():
+            start.wait(timeout=5)
+            return kg.nx_graph
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            views = [pool.submit(first_read) for _ in range(4)]
+            graph = views[0].result()
+            assert all(view.result() is graph for view in views)
+
+        assert set(graph) == {'a'}
+        kg.add_entity(Entity('b', 'task', 'B', {}, '', ''))
+        kg.add_relation(Relation('edge', 'a', 'b', 'depends_on', {}, ''))
+        assert graph.nodes['b']['name'] == 'B'
+        assert graph.has_edge('a', 'b')
+        assert kg.nx_graph is graph
+
+    def test_pending_snapshot_is_not_published_and_commits_are_visible(self, kg, db_path):
+        kg.add_entity(Entity('a', 'task', 'A', {}, '', ''))
+        kg.conn.execute("UPDATE entities SET name='pending' WHERE id='a'")
+        assert kg.nx_graph.nodes['a']['name'] == 'pending'
+        assert kg.conn.in_transaction
+        kg.conn.rollback()
+        assert kg.nx_graph.nodes['a']['name'] == 'A'
+
+        with kg.conn:
+            kg.conn.execute("UPDATE entities SET name='local' WHERE id='a'")
+        assert kg.nx_graph.nodes['a']['name'] == 'local'
+        with closing(sqlite3.connect(db_path)) as other, other:
+            other.execute("UPDATE entities SET name='external' WHERE id='a'")
+        assert kg.nx_graph.nodes['a']['name'] == 'external'
+
     def test_scope_id_in_node_attributes(self, kg, hierarchy):
         _, _, session = hierarchy
         e = Entity(id='nx1', type='task', name='NX Task', properties={},

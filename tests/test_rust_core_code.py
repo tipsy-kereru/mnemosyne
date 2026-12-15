@@ -1,0 +1,984 @@
+"""Tree-sitter wheel contracts, including scoped replay and failed replacements."""
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from mnemosyne.extraction.deterministic.code_parser import TreeSitterExtractor
+from mnemosyne.graph import KnowledgeGraph, lifecycle
+from mnemosyne.ingest.documents import index_documents, index_path
+
+
+@pytest.fixture
+def graph(tmp_path):
+    assert lifecycle._native.GRAPH_CODE_FORMAT == 1
+    with closing(KnowledgeGraph(str(tmp_path / "source.db"))) as kg:
+        yield kg
+
+
+def test_parse_cache_keeps_scope_and_channel_separate(tmp_path):
+    parser = TreeSitterExtractor()
+    path = tmp_path / "example.py"
+    path.write_text("import os\ndef read(): return os.getcwd()\n", encoding="utf-8")
+    a, b, c = [
+        parser.extract_file_full(path, scope, channel)
+        for scope, channel in [("alpha", "cli"), ("beta", "cli"), ("beta", "other")]
+    ]
+    assert a.content_hash == b.content_hash == c.content_hash
+    for result, scope, channel in ((a, "alpha", "cli"), (b, "beta", "cli"), (c, "beta", "other")):
+        assert result.entities and result.imports and result.calls
+        assert all(
+            (item.scope_id, item.source_channel) == (scope, channel)
+            for item in result.entities + result.imports + result.calls
+        )
+
+
+def test_python_ast_matches_reference(tmp_path, monkeypatch):
+    pytest.importorskip("tree_sitter")
+    pytest.importorskip("tree_sitter_python")
+    source = tmp_path / "예제.py"
+    source.write_text(
+        '''import os, sys
+import json as data
+from .local import read
+from typing import List, Tuple
+@pkg.decorate
+class Example(Base, types.Other):
+    """클래스 설명"""
+    @wrap(x)
+    async def run(self, x: int = 0) -> str:
+        def nested(y):
+            return str(y) if y else ""
+        if x and ok():
+            return nested(os.fspath(x))
+        return self.done()
+print(Example())
+''',
+        encoding="utf-8",
+    )
+    native = TreeSitterExtractor().extract_file_full(source, "alpha", "test")
+    monkeypatch.setattr(lifecycle, "_native", None)
+    ref = TreeSitterExtractor().extract_file_full(source, "alpha", "test")
+    assert ref.extraction_method == "tree-sitter"
+    assert native == ref
+
+
+@pytest.mark.parametrize(
+    "suffix,body,dependency,caller,callee",
+    [
+        ("py", "from .lib import helper as h\n@wrap\ndef use(): return h()\n", ".lib", "use", "h"),
+        (
+            "js",
+            'import {h} from "lib"; export class A { use() { return h(); } }',
+            "lib",
+            "use",
+            "h",
+        ),
+        ("jsx", 'import h from "./h"; const View = () => <p>{h()}</p>;', "./h", "View", "h"),
+        (
+            "ts",
+            'import {h} from "lib"; class A { use(): number { return h(); } }',
+            "lib",
+            "use",
+            "h",
+        ),
+        (
+            "tsx",
+            'import h from "lib"; export const View = () => <div>{h()}</div>;',
+            "lib",
+            "View",
+            "h",
+        ),
+        (
+            "go",
+            'package x\nimport "fmt"\ntype A struct{}\nfunc (a A) Show() { fmt.Println(1) }\n',
+            "fmt",
+            "Show",
+            "fmt.Println",
+        ),
+        (
+            "rs",
+            'use std::{path::Path, io}; struct A; impl A { fn show(&self) { Path::new("x"); } }',
+            "std::path::Path",
+            "show",
+            "Path::new",
+        ),
+    ],
+)
+def test_structure_includes_named_dependencies_and_call_sites(
+    graph, tmp_path, suffix, body, dependency, caller, callee
+):
+    path = tmp_path / ("sample." + suffix)
+    path.write_text(body, encoding="utf-8")
+    index_documents(graph, path, code=True)
+    edges = {
+        tuple(row)
+        for row in graph.conn.execute("""
+        SELECT s.name,r.relation_type,t.name FROM relations r
+        JOIN entities s ON r.source_id=s.id JOIN entities t ON r.target_id=t.id
+    """)
+    }
+    assert (path.name, "defines", caller) in edges
+    assert (path.name, "imports", dependency) in edges
+    assert (caller, "calls", callee) in edges
+
+
+def test_structural_index_does_not_capture_literals_or_merge_files(graph, tmp_path):
+    for name in ("first", "second"):
+        (tmp_path / f"{name}.py").write_text(
+            '''def run(arg="hidden_default"):
+    """hidden_docs"""
+    return helper("hidden_arg")
+
+def helper(value): return value
+''',
+            encoding="utf-8",
+        )
+    scope = graph.create_scope("project", "code").id
+    stats = index_documents(graph, tmp_path, code=True, scope_id=scope)
+    assert stats["new_files"] == 2
+    assert (
+        graph.conn.execute(
+            "SELECT count(*) FROM entities WHERE name='run' AND scope_id=?", (scope,)
+        ).fetchone()[0]
+        == 2
+    )
+    rows = graph.conn.execute("""SELECT s.properties,t.properties FROM relations r
+        JOIN entities s ON r.source_id=s.id JOIN entities t ON r.target_id=t.id
+        WHERE r.relation_type='calls' AND s.name='run' AND t.name='helper' AND t.type='function' """).fetchall()
+    assert len(rows) == 2
+    assert all(
+        json.loads(s)["evidence"][0]["source_id"] == json.loads(t)["evidence"][0]["source_id"]
+        for s, t in rows
+    )
+    assert not graph.conn.execute(
+        "SELECT 1 FROM lifecycle_evidence WHERE instr(payload,'hidden_')"
+    ).fetchone()
+    with pytest.raises(ValueError, match="scope"):
+        index_documents(graph, tmp_path, code=True)
+
+
+def test_code_replacement_and_failure_retry(graph, tmp_path):
+    path = tmp_path / "job.py"
+    path.write_bytes(b"def oldname(): return 1\n")
+    stamp = path.stat()
+    index_documents(graph, path, code=True)
+    assert index_documents(graph, path, code=True)["unchanged"] == 1
+    path.write_bytes(b"def broken(:\n")
+    with pytest.raises(ValueError, match="syntax error"):
+        index_documents(graph, path, code=True)
+    path.write_bytes(b"def newname(): return 2\n")
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    graph.conn.executescript("""CREATE TRIGGER fail_job BEFORE INSERT ON lifecycle_jobs
+                                BEGIN SELECT RAISE(ABORT,'failed commit'); END;""")
+    with pytest.raises(sqlite3.Error, match="failed commit"):
+        index_documents(graph, path, code=True)
+    assert graph.query("search:oldname")["count"] and not graph.query("search:newname")["count"]
+    graph.conn.execute("DROP TRIGGER fail_job")
+    assert index_documents(graph, path, code=True)["changed"] == 1
+    assert graph.query("search:newname")["count"] and not graph.query("search:oldname")["count"]
+    assert graph.conn.execute("SELECT count(*) FROM lifecycle_versions").fetchone()[0] == 2
+
+
+def register(graph, root):
+    location = str(root.resolve())
+    return graph.register_project(
+        hashlib.sha256(location.encode()).hexdigest(), root.name, location
+    )
+
+
+def project(graph, root, **kwargs):
+    return index_documents(graph, root, code=True, project_graph=True, **kwargs)
+
+
+def calls(graph):
+    return {
+        tuple(row)
+        for row in graph.conn.execute("""
+        SELECT s.name,t.type,t.name,m.name FROM relations r
+        JOIN entities s ON s.id=r.source_id JOIN entities t ON t.id=r.target_id
+        LEFT JOIN relations d ON d.target_id=t.id AND d.relation_type='defines'
+        LEFT JOIN entities m ON m.id=d.source_id
+        WHERE r.relation_type='calls'
+        """)
+    }
+
+
+def test_project_aliases_cycles_provider_deletion_and_retry(graph, tmp_path):
+    scope = register(graph, tmp_path)
+    package = tmp_path / "pkg"
+    package.mkdir()
+    provider = package / "lib.py"
+    provider.write_bytes(
+        b'from .view import render\ndef run(arg="hidden_default"):\n    """hidden_doc"""\n    return 1\n'
+    )
+    (package / "worker.py").write_bytes(
+        b"from .lib import run as invoke\ndef use(): return invoke()\n"
+    )
+    (package / "view.py").write_bytes(b"import pkg.worker as api\ndef render(): return api.use()\n")
+    (tmp_path / "other.py").write_bytes(b"def run(): return 42\n")
+    (tmp_path / "external.py").write_bytes(
+        b"from outside import run\ndef foreign(): return run()\n"
+    )
+    preview = index_path(graph.db_path, tmp_path, code=True, project_graph=True, dry_run=True)
+    assert not graph.conn.execute("SELECT 1 FROM lifecycle_sources").fetchone()
+    assert project(graph, tmp_path, scope_id=scope) == preview
+    assert preview["dependencies"] == 3 and preview["cross_file_calls"] == 2
+    assert graph.query("relation:imports_symbol")["count"] == 2
+    original = {
+        ("use", "function", "run", "pkg/lib.py"),
+        ("render", "function", "use", "pkg/worker.py"),
+        ("foreign", "call_target", "run", None),
+    }
+    assert calls(graph) == original
+    replay = project(graph, tmp_path)
+    assert replay["unchanged"] == 5 and replay["parsed_files"] == 0 and replay["affected"] == []
+    row = graph.conn.execute("SELECT revision,checkpoint FROM lifecycle_sources").fetchone()
+    assert row[0] == 1 and "hidden_" not in row[1]
+    assert "files" not in json.loads(row[1])
+    cache_sql = "SELECT path,stamp,content_hash,facts FROM lifecycle_project_files ORDER BY path"
+    cached = graph.conn.execute(cache_sql).fetchall()
+    assert len(cached) == 5 and all("hidden_" not in r[3] for r in cached)
+    assert not graph.conn.execute(
+        "SELECT 1 FROM lifecycle_evidence WHERE instr(payload,'hidden_')"
+    ).fetchone()
+    stamp = provider.stat()
+    provider.write_bytes(b"def broken(:\n")
+    with pytest.raises(ValueError, match="syntax error"):
+        project(graph, tmp_path)
+    provider.write_bytes(b"def renamed(): return 2\n")
+    os.utime(provider, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    graph.conn.executescript("""CREATE TRIGGER fail_project BEFORE INSERT ON lifecycle_jobs
+                              BEGIN SELECT RAISE(ABORT,'project commit failed'); END""")
+    with pytest.raises(sqlite3.Error, match="project commit failed"):
+        project(graph, tmp_path)
+    assert calls(graph) == original
+    assert graph.conn.execute("SELECT revision,checkpoint FROM lifecycle_sources").fetchone() == row
+    assert graph.conn.execute(cache_sql).fetchall() == cached
+    graph.conn.execute("DROP TRIGGER fail_project")
+    diff = project(graph, tmp_path)
+    assert diff["affected"] == ["pkg/lib.py", "pkg/view.py", "pkg/worker.py"]
+    assert diff["parsed_files"] == 1 and diff["changed"] == 1
+    assert ("use", "call_target", "invoke", None) in calls(graph)
+    assert diff["dependencies"] == 2 and diff["cross_file_calls"] == 1
+    provider.unlink()
+    deleted = project(graph, tmp_path)
+    assert deleted["affected"] == diff["affected"]
+    assert deleted["removed"] == 1 and deleted["parsed_files"] == 0
+    assert graph.query("relation:depends_on")["count"] == 1
+    assert not graph.query("search:renamed")["count"]
+    assert graph.conn.execute("SELECT count(*) FROM lifecycle_versions").fetchone()[0] == 3
+
+
+def test_project_stamps_forced_reads_and_same_size_rewrite(graph, tmp_path):
+    register(graph, tmp_path)
+    source = tmp_path / "a.py"
+    source.write_bytes(b"def old(): pass\n")
+    spare = tmp_path / "spare.py"
+    spare.write_bytes(b"def spare(): pass\n")
+    initial = project(graph, tmp_path)
+    assert initial["hashed_files"] == initial["cache_writes"] == initial["fact_writes"] == 2
+    assert initial["cache_reads"] == 0
+    conn = graph.conn
+    baseline = conn.total_changes
+    replay = project(graph, tmp_path)
+    assert replay["hashed_files"] == replay["cache_reads"] == replay["cache_writes"] == 0
+    assert replay["fact_writes"] == 0
+    assert project(graph, tmp_path, full_scan=True)["hashed_files"] == 2
+    hints = [".//a.py", "a.py", "missing.py"]
+    assert project(graph, tmp_path, changed_paths=hints)["hashed_files"] == 1
+    assert conn.total_changes == baseline
+
+    # A metadata-only change refreshes the stamp, never history, and only on a real run.
+    stamp = spare.stat()
+    os.utime(spare, ns=(stamp.st_atime_ns, stamp.st_mtime_ns - 10_000_000_000))
+    preview = project(graph, tmp_path, dry_run=True)
+    assert preview["hashed_files"] == 1 and preview["parsed_files"] == preview["cache_writes"] == 0
+    assert conn.total_changes == baseline
+    assert project(graph, tmp_path) == preview
+    assert not project(graph, tmp_path)["hashed_files"]
+    assert conn.execute("SELECT revision FROM lifecycle_sources").fetchone()[0] == 1
+
+    # A partial change list must never mask an unlisted edit or deletion.
+    stamp = source.stat()
+    source.write_bytes(b"def new(): pass\n")
+    os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    diff = project(graph, tmp_path, changed_paths=["spare.py"])
+    assert diff["hashed_files"] == 2 and diff["changed"] == diff["cache_writes"] == 1
+    assert diff["cache_reads"] == 1 and diff["affected"] == ["a.py"]
+    assert graph.query("search:new")["count"] and not graph.query("search:old")["count"]
+    spare.unlink()
+    assert project(graph, tmp_path, changed_paths=["a.py"])["removed"] == 1
+    assert not conn.execute(
+        "SELECT 1 FROM lifecycle_project_files WHERE path='spare.py'"
+    ).fetchone()
+    for bad in ["../a.py", source]:
+        with pytest.raises(ValueError, match="project-relative"):
+            project(graph, tmp_path, changed_paths=[bad])
+    with pytest.raises(ValueError, match="require --project-graph"):
+        index_documents(graph, tmp_path, full_scan=True)
+    with pytest.raises(ValueError, match="Git|git"):
+        project(graph, tmp_path, git_changes=True)
+
+
+def _project_checkpoint(conn):
+    version, digest, checkpoint = conn.execute(
+        "SELECT extractor_version,content_hash,checkpoint FROM lifecycle_sources"
+    ).fetchone()
+    dependencies = {
+        path: json.loads(edges) if edges is not None else None
+        for path, edges in conn.execute("SELECT path,dependencies FROM lifecycle_project_files")
+    }
+    return version, digest, json.loads(checkpoint), dependencies
+
+
+@pytest.mark.parametrize("legacy_version", ["tree-sitter-project-v2", "tree-sitter-project-v3"])
+def test_project_checkpoint_upgrades_only_on_committed_edit(graph, tmp_path, legacy_version):
+    register(graph, tmp_path)
+    provider = tmp_path / "z.py"
+    provider.write_bytes(b"def right(): return 100\n")
+    (tmp_path / "a.py").write_bytes(b"def left(): pass\n")
+    (tmp_path / "use.py").write_bytes(
+        b"from z import right\nfrom a import left\ndef use(): right(); left()\n"
+    )
+    stats = project(graph, tmp_path)
+    assert stats["cross_file_calls"] == 2
+    conn = graph.conn
+    hashes = dict(
+        conn.execute("SELECT path,content_hash FROM lifecycle_project_files ORDER BY path")
+    )
+    manifest = {"hashes": hashes, "go_module": None}
+    digest = hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
+    header = _project_checkpoint(conn)[2]
+    legacy = header
+    if legacy_version == "tree-sitter-project-v2":
+        legacy = {
+            "manifest": manifest,
+            "edges": [["use.py", "a.py"], ["use.py", "z.py"]],
+            "cross_file_calls": stats["cross_file_calls"],
+        }
+        if sqlite3.sqlite_version_info >= (3, 35, 0):
+            conn.execute("ALTER TABLE lifecycle_project_files DROP COLUMN dependencies")
+        else:
+            conn.execute("UPDATE lifecycle_project_files SET dependencies=NULL")
+    conn.execute(
+        """UPDATE lifecycle_sources SET extractor_version=?,checkpoint=?,
+           content_hash=?,source_version=?""",
+        (legacy_version, json.dumps(legacy), digest, digest),
+    )
+    conn.commit()
+
+    def snapshot():
+        return (
+            conn.execute("SELECT * FROM lifecycle_sources").fetchone(),
+            conn.execute("SELECT * FROM lifecycle_project_files ORDER BY path").fetchall(),
+        )
+
+    original = snapshot()
+    replay = project(graph, tmp_path)
+    assert replay["parsed_files"] == replay["cache_writes"] == replay["fact_writes"] == 0
+    assert snapshot() == original
+    provider.write_bytes(b"def right(): return 123\n")
+    preview = project(graph, tmp_path, dry_run=True)
+    assert preview["parsed_files"] == preview["cache_writes"] == 1
+    if legacy_version == "tree-sitter-project-v3":
+        assert preview["fact_writes"] == 0
+    assert snapshot() == original
+    conn.executescript("""
+        CREATE TRIGGER deny_upgrade BEFORE INSERT ON lifecycle_jobs
+        BEGIN SELECT RAISE(ABORT,'upgrade denied'); END;
+    """)
+    with pytest.raises(sqlite3.Error, match="upgrade denied"):
+        project(graph, tmp_path)
+    assert snapshot() == original
+    conn.execute("DROP TRIGGER deny_upgrade")
+    assert project(graph, tmp_path) == preview
+    version, upgraded, checkpoint, edges = _project_checkpoint(conn)
+    assert version == "tree-sitter-project-v4"
+    # All three sorted paths fit in a single v4 leaf.
+    hashes["z.py"] = hashlib.sha256(provider.read_bytes()).hexdigest()
+    leaf = hashlib.sha256(b"\x00")
+    for pair in hashes.items():
+        leaf.update(json.dumps(pair, separators=(",", ":")).encode())
+    expected = hashlib.sha256(b"\x02" + len(hashes).to_bytes(8, "big") + leaf.digest() + b"null")
+    assert upgraded == expected.hexdigest()
+    assert conn.execute("SELECT source_version FROM lifecycle_sources").fetchone()[0] == upgraded
+    assert checkpoint == header
+    assert set(checkpoint) == {"go_module", "cross_file_calls", "graph_digest"}
+    assert checkpoint["cross_file_calls"] == 2
+    assert edges == {"a.py": None, "use.py": ["a.py", "z.py"], "z.py": None}
+    assert project(graph, tmp_path)["parsed_files"] == 0
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        """UPDATE lifecycle_project_files SET dependencies='["spare.py"]' WHERE path='use.py'""",
+        "UPDATE lifecycle_project_files SET dependencies='[' WHERE path='use.py'",
+        "DELETE FROM lifecycle_project_files WHERE path='spare.py'",
+    ],
+)
+def test_project_checkpoint_damage_recovered_without_edits(graph, tmp_path, damage):
+    register(graph, tmp_path)
+    (tmp_path / "provider.py").write_bytes(b"def run(): pass\n")
+    (tmp_path / "use.py").write_bytes(b"from provider import run\ndef use(): run()\n")
+    (tmp_path / "spare.py").write_bytes(b"def spare(): pass\n")
+    project(graph, tmp_path)
+    clean = _project_checkpoint(graph.conn)
+    graph.conn.execute(damage)
+    graph.conn.commit()
+    assert project(graph, tmp_path)["parsed_files"] == 3
+    assert _project_checkpoint(graph.conn) == clean
+    assert calls(graph) == {("use", "function", "run", "provider.py")}
+    assert project(graph, tmp_path)["parsed_files"] == 0
+
+
+def test_project_cache_damage_rebuilds_from_disk_and_rolls_back(graph, tmp_path):
+    register(graph, tmp_path)
+    provider = tmp_path / "provider.py"
+    provider.write_bytes(b"def run(): pass\n")
+    (tmp_path / "use.py").write_bytes(b"from provider import run\ndef use(): run()\n")
+    assert project(graph, tmp_path)["cross_file_calls"] == 1
+    conn = graph.conn
+    conn.executescript("""
+        UPDATE lifecycle_project_files SET facts='{}' WHERE path='use.py';
+        CREATE TRIGGER fail_cache BEFORE INSERT ON lifecycle_project_files
+        BEGIN SELECT RAISE(ABORT,'cache unavailable'); END;
+    """)
+    provider.write_bytes(b"def new(): pass\n")
+    preview = project(graph, tmp_path, dry_run=True)
+    assert preview["parsed_files"] == preview["cache_writes"] == 2
+    with pytest.raises(sqlite3.Error, match="cache unavailable"):
+        project(graph, tmp_path)
+    assert ("use", "function", "run", "provider.py") in calls(graph)
+    assert conn.execute("SELECT revision FROM lifecycle_sources").fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM lifecycle_project_files").fetchone()[0] == 2
+    conn.execute("DROP TRIGGER fail_cache")
+    assert project(graph, tmp_path) == preview
+    assert ("use", "call_target", "run", None) in calls(graph)
+    conn.execute("DROP TABLE lifecycle_project_files")
+    provider.write_bytes(b"def run(): pass\n")
+    rebuilt = project(graph, tmp_path)
+    assert rebuilt["parsed_files"] == 2 and rebuilt["cross_file_calls"] == 1
+    assert ("use", "function", "run", "provider.py") in calls(graph)
+    assert project(graph, tmp_path)["hashed_files"] == 0
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="Git executable not installed")
+def test_project_git_changes_are_supplemental_hints(graph, tmp_path, monkeypatch, capsys):
+    from mnemosyne.cli import main
+
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    root = tmp_path / "repo"
+    root.mkdir()
+    register(graph, root)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, timeout=10)
+
+    git("init", "-q")
+    staged = root / "한 글.py"
+    unstaged = root / "b.py"
+    original = b"def first(): pass\n"
+    staged.write_bytes(original)
+    unstaged.write_bytes(b"def second(): pass\n")
+    (root / "stable.py").write_bytes(b"def stable(): pass\n")
+    (root / ".gitignore").write_bytes(b"ignored.py\n")
+    git("add", ".")
+    assert project(graph, root, git_changes=True)["new_files"] == 3
+    assert project(graph, root, git_changes=True)["hashed_files"] == 3
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed")
+    staged.write_bytes(b"def third(): pass\n")
+    git("add", "--", staged.name)
+    unstaged.write_bytes(b"def fourth(): pass\n")
+    (root / "untracked.py").write_bytes(b"def fifth(): pass\n")
+    (root / "ignored.py").write_bytes(b"def sixth(): pass\n")
+    args = [
+        "ingest",
+        "index",
+        str(root),
+        "--db-path",
+        str(graph.db_path),
+        "--code",
+        "--project-graph",
+    ]
+    main([*args, "--git-changes"])
+    diff = json.loads(capsys.readouterr().out)
+    assert diff["hashed_files"] == 4 and diff["changed"] == diff["new_files"] == 2
+    assert project(graph, root, git_changes=True)["hashed_files"] == 3
+    main([*args, "--changed", "stable.py", "--changed", "b.py", "--dry-run"])
+    assert json.loads(capsys.readouterr().out)["hashed_files"] == 2
+    main([*args, "--full-scan", "--dry-run"])
+    assert json.loads(capsys.readouterr().out)["hashed_files"] == 5
+    git("restore", "--staged", "--worktree", "--", staged.name)
+    git("mv", "--", "stable.py", "moved.py")
+    unstaged.unlink()
+    diff = project(graph, root, git_changes=True)
+    assert diff["changed"] == diff["new_files"] == 1 and diff["removed"] == 2
+    assert graph.query("search:first")["count"] and not graph.query("search:third")["count"]
+    assert not graph.query("search:fourth")["count"]
+    assert project(graph, root, full_scan=True)["affected"] == []
+
+
+def test_project_delta_preserves_untouched_history_and_provenance(graph, tmp_path):
+    register(graph, tmp_path)
+    provider = tmp_path / "provider.py"
+    provider.write_bytes(b"def run(): return 1\n")
+    (tmp_path / "worker.py").write_bytes(b"from provider import run\ndef work(): return run()\n")
+    (tmp_path / "app.py").write_bytes(b"from worker import work\ndef start(): return work()\n")
+    (tmp_path / "spare.py").write_bytes(b"def spare(): pass\n")
+    project(graph, tmp_path)
+    conn = graph.conn
+    conn.executescript("""
+        CREATE TABLE embeddings(entity_id TEXT PRIMARY KEY, vector BLOB);
+        INSERT INTO embeddings SELECT id,x'01' FROM entities WHERE type='function';
+        CREATE TRIGGER deny_fact_update BEFORE UPDATE OF facts,digest ON lifecycle_project_files
+        BEGIN SELECT RAISE(ABORT,'unexpected fact write'); END;
+    """)
+
+    def history():
+        return [tuple(r) for r in conn.execute("SELECT * FROM entity_history ORDER BY id")]
+
+    initial = history()
+    old_hash = _project_checkpoint(conn)[1]
+    file_sql = "SELECT content_hash,facts FROM lifecycle_project_files WHERE path='provider.py'"
+    _, facts = conn.execute(file_sql).fetchone()
+    provider.write_bytes(b"def run(): return 2\n")
+    body = project(graph, tmp_path)
+    assert body["affected"] == ["app.py", "provider.py", "worker.py"]
+    assert body["parsed_files"] == 1 and body["relinked_files"] == 0
+    assert body["entities"] == body["relations"] == body["retired"] == 0
+    assert body["cache_writes"] == 1 and body["fact_writes"] == 0
+    assert history() == initial
+    assert conn.execute("SELECT count(*) FROM embeddings").fetchone()[0] == 4
+    revision, digest, version = conn.execute(
+        "SELECT revision,content_hash,source_version FROM lifecycle_sources"
+    ).fetchone()
+    assert revision == 2 and digest == version != old_hash
+    assert tuple(conn.execute(file_sql).fetchone()) == (
+        hashlib.sha256(provider.read_bytes()).hexdigest(),
+        facts,
+    )
+    conn.execute("DROP TRIGGER deny_fact_update")
+
+    # Same ID, different location: one payload changes; references still have valid endpoints.
+    provider.write_bytes(b"\ndef run(): return 2\n")
+    moved = project(graph, tmp_path)
+    assert moved["entities"] == moved["retired"] == moved["relinked_files"] == 1
+    assert moved["fact_writes"] == 1
+    assert conn.execute(file_sql).fetchone()[1] != facts
+    assert moved["relations"] == 0 and len(history()) == len(initial) + 1
+    assert {
+        r[0] for r in conn.execute("SELECT name FROM embeddings JOIN entities ON id=entity_id")
+    } == {"work", "start", "spare"}
+    assert ("work", "function", "run", "provider.py") in calls(graph)
+    provider.write_bytes(b"\ndef new(): return 2\n")
+    preview = project(graph, tmp_path, dry_run=True)
+    assert preview["relinked_files"] == 2 and preview["affected"] == body["affected"]
+    assert project(graph, tmp_path) == preview
+    assert ("work", "call_target", "run", None) in calls(graph)
+    assert ("start", "function", "work", "worker.py") in calls(graph)
+    assert not conn.execute(
+        "SELECT 1 FROM entities WHERE name='run' AND type='function'"
+    ).fetchone()
+
+    # Version tokens and per-revision additions must reconstruct the current complete snapshot.
+    active = {}
+    for rev, token in conn.execute(
+        "SELECT revision,token FROM lifecycle_versions ORDER BY revision"
+    ):
+        retired = json.loads(token).get("retired")
+        if retired is None:
+            active.clear()
+        else:
+            for key in retired:
+                del active[tuple(key)]
+        for kind, target, payload in conn.execute(
+            "SELECT kind,target_id,payload FROM lifecycle_evidence WHERE revision=?", (rev,)
+        ):
+            assert (kind, target) not in active
+            active[kind, target] = (rev, payload)
+    assert active == {
+        (kind, target): (rev, payload)
+        for kind, target, rev, payload in conn.execute(
+            "SELECT kind,target_id,revision,payload FROM lifecycle_evidence WHERE active=1"
+        )
+    }
+    assert {rev for rev, _ in active.values()} == {1, 4}
+
+
+def test_incremental_unresolved_ambiguity_and_reversion_match_clean_rebuild(graph, tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    register(graph, root)
+    (root / "entry.ts").write_bytes(
+        b'import {run} from "./task"; export function call() { run(); }'
+    )
+    (root / "client.py").write_bytes(b"from worker import fn\ndef use(): return fn()\n")
+    (root / "other.py").write_bytes(b"def fn(): pass\n")
+    with closing(sqlite3.connect(tmp_path / "seed.db")) as seed:
+        graph.conn.backup(seed)
+
+    def state(conn):
+        payloads = {
+            (kind, target): json.loads(payload)
+            for kind, target, payload in conn.execute(
+                "SELECT kind,target_id,payload FROM lifecycle_evidence WHERE active=1"
+            )
+        }
+        projected = {}
+        for table, fields in (
+            ("entities", "type,name"),
+            ("relations", "source_id,target_id,relation_type"),
+        ):
+            for key, props, *values in conn.execute(
+                f"SELECT id,properties,scope_id,source_channel,{fields} FROM {table}"
+            ):
+                props = json.loads(props)
+                for evidence in props["evidence"]:
+                    evidence.pop("revision")
+                projected[table, key] = values, props
+        return payloads, projected, _project_checkpoint(conn)
+
+    def compare(expected):
+        stats = project(graph, root)
+        fresh = tmp_path / "clean.db"
+        with (
+            closing(sqlite3.connect(tmp_path / "seed.db")) as seed,
+            closing(sqlite3.connect(fresh)) as clone,
+        ):
+            seed.backup(clone)
+            clean = index_path(fresh, root, code=True, project_graph=True)
+            assert clean["cross_file_calls"] == stats["cross_file_calls"] == expected
+            assert clean["dependencies"] == stats["dependencies"]
+            assert state(graph.conn) == state(clone)
+
+    compare(0)
+    for action, row in (("INSERT", "NEW"), ("UPDATE", "OLD"), ("DELETE", "OLD")):
+        graph.conn.execute(f"""
+            CREATE TRIGGER keep_other_{action} BEFORE {action} ON lifecycle_project_files
+            WHEN {row}.path='other.py' BEGIN SELECT RAISE(ABORT,'unrelated write'); END
+        """)
+    (root / "task.ts").write_bytes(b"export function run() {}")
+    (root / "worker.py").write_bytes(b"def fn(): pass\n")
+    compare(2)
+    (root / "task.js").write_bytes(b"export function run() {}")
+    (root / "worker.py").write_bytes(b"def fn(): pass\ndef fn(): pass\n")
+    compare(0)
+    (root / "task.js").unlink()
+    (root / "worker.py").write_bytes(b"def fn(): pass\n")
+    compare(2)
+    (root / "worker.py").unlink()
+    (root / "task.ts").unlink()
+    compare(0)
+    assert _project_checkpoint(graph.conn)[3]["client.py"] is None
+    (root / "worker.py").write_bytes(b"def fn(): pass\n")
+    compare(1)
+    assert _project_checkpoint(graph.conn)[3]["client.py"] == ["worker.py"]
+
+
+def test_body_only_delta_publishes_pending_legacy_relation(graph, tmp_path):
+    register(graph, tmp_path)
+    path = tmp_path / "job.py"
+    path.write_bytes(b"def run(): return 1\n")
+    project(graph, tmp_path)
+    conn = graph.conn
+    edge = dict(conn.execute("SELECT * FROM relations WHERE relation_type='defines'").fetchone())
+    edge["properties"] = {"legacy": True}
+    conn.execute(
+        "INSERT INTO lifecycle_legacy VALUES ('relation',?,?)", (edge["id"], json.dumps(edge))
+    )
+    conn.commit()
+
+    path.write_bytes(b"def run(): return 2\n")
+    stats = project(graph, tmp_path, changed_paths=[path.name])
+    assert stats["changed"] == 1 and stats["fact_writes"] == 0
+    assert stats["entities"] == stats["relations"] == stats["retired"] == 0
+    props = conn.execute("SELECT properties FROM relations WHERE id=?", (edge["id"],)).fetchone()
+    assert json.loads(props[0])["legacy"] is True
+    assert not conn.execute("SELECT 1 FROM lifecycle_projection_dirty").fetchone()
+
+
+def test_delta_cannot_bypass_source_contract_or_revive_hidden_targets(graph, tmp_path):
+    from tests.test_lifecycle import change
+
+    scope = register(graph, tmp_path)
+    provider = tmp_path / "provider.py"
+    provider.write_bytes(b"def run(): return 1\n")
+    consumer = tmp_path / "client.py"
+    consumer.write_bytes(b"from provider import run\ndef call(): run()\n")
+    project(graph, tmp_path)
+    conn = graph.conn
+    sid, token = conn.execute("SELECT source_id,token FROM lifecycle_versions").fetchone()
+    with pytest.raises(lifecycle.LifecycleError, match="only complete"):
+        lifecycle.LifecycleStore(graph).apply(
+            dict(
+                json.loads(token),
+                action="replace",
+                job_id="external",
+                source_id=sid,
+                complete=False,
+                entities=[],
+                relations=[],
+                retired=[],
+                checkpoint={},
+            )
+        )
+    target = conn.execute(
+        "SELECT id FROM entities WHERE type='function' AND name='run'"
+    ).fetchone()[0]
+    hidden = change(graph, "exclude", target, scope=scope)
+    consumer.write_bytes(b"from provider import run\ndef call():\n    run()\n")
+    assert project(graph, tmp_path)["relinked_files"] == 1
+    assert not calls(graph)
+    change(graph, "restore", target, scope=scope, record_id=hidden["record_id"])
+    assert ("call", "function", "run", "provider.py") in calls(graph)
+    conn.execute("DROP TRIGGER lifecycle_project_retire")
+    provider.write_bytes(b"def run(): return 2\n")
+    with pytest.raises(ValueError, match="incomplete projection schema"):
+        project(graph, tmp_path, changed_paths=[provider.name])
+    provider.unlink()
+    with pytest.raises(ValueError, match="incomplete projection schema"):
+        project(graph, tmp_path)
+    assert ("call", "function", "run", "provider.py") in calls(graph)
+
+
+def test_registered_project_boundaries_and_exclusions(graph, tmp_path):
+    outer = tmp_path / "outer"
+    inner = outer / "inner"
+    inner.mkdir(parents=True)
+    (outer / "a.py").write_bytes(b"from inner.lib import private\ndef use(): return private()\n")
+    (inner / "lib.py").write_bytes(b"def private(): pass\n")
+    with pytest.raises(ValueError, match="registered"):
+        project(graph, outer)
+    scope = register(graph, outer)
+    other = register(graph, inner)
+    with pytest.raises(ValueError, match="scope"):
+        project(graph, outer, scope_id=other)
+    with pytest.raises(ValueError, match="isolated"):
+        project(graph, outer, source_channel="work-slack")
+    assert project(graph, inner)["total"] == 1
+    stats = project(graph, outer)
+    assert stats["total"] == 1 and stats["cross_file_calls"] == stats["dependencies"] == 0
+    assert calls(graph) == {("use", "call_target", "private", None)}
+    with pytest.raises(ValueError, match="mix"):
+        index_documents(graph, outer, code=True, scope_id=scope)
+    with pytest.raises(ValueError, match="filtered"):
+        project(graph, outer, exclude_paths=[outer])
+    with pytest.raises(ValueError, match="channel"):
+        project(graph, outer, source_channel="other")
+    assert project(graph, outer, exclude_paths=[outer / "a.py"])["removed"] == 1
+    assert not graph.query("entity:module@project:outer")["count"]
+    assert graph.query("entity:module@project:inner")["count"] == 1
+    assert project(graph, outer)["new_files"] == 1
+
+
+def test_project_cli_and_no_silent_mode_switch(graph, tmp_path, capsys, monkeypatch):
+    from mnemosyne.cli import main
+
+    scope = register(graph, tmp_path)
+    (tmp_path / "a.py").write_bytes(b"def run(): pass\n")
+    args = ["ingest", "index", str(tmp_path), "--db-path", str(graph.db_path), "--project-graph"]
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code and "requires --code" in capsys.readouterr().err
+    main([*args, "--code", "--dry-run"])
+    assert json.loads(capsys.readouterr().out)["new_files"] == 1
+    index_documents(graph, tmp_path, code=True, scope_id=scope)
+    with pytest.raises(ValueError, match="mix"):
+        project(graph, tmp_path)
+    monkeypatch.setattr(lifecycle, "_native", None)
+    with pytest.raises(ValueError, match="GRAPH_PROJECT_CODE_FORMAT"):
+        project(graph, tmp_path)
+
+
+def test_watch_cli_reconciles_registration_and_idle_period(graph, tmp_path, monkeypatch, capsys):
+    from mnemosyne.cli import main
+    from scripts.smoke_native import watch
+
+    root = tmp_path / "workspace"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    register(graph, root)
+    (nested / "lib.py").write_bytes(b"def private(): pass\n")
+    client = root / "app.py"
+    client.write_bytes(b"from nested.lib import private\ndef run(): private()\n")
+    args = ["ingest", "watch", str(root), "--db-path", str(graph.db_path)]
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path), PYTHONUTF8="1")
+    command = [sys.executable, "-m", "mnemosyne", *args, "--reconcile-secs", "1"]
+    with watch(command, Path(__file__).resolve().parents[1], env) as (messages, _):
+
+        def receive():
+            _, line = messages.get(timeout=10)
+            assert line, "wheel watcher exited"
+            return json.loads(line)
+
+        ready = receive()
+        assert ready["event"] == "ready" and ready["stats"]["cross_file_calls"] == 1
+        assert not ready["stats"]["graph_cache_hit"]
+        client.write_bytes(b"from nested.lib import private\ndef update(): private()\n")
+        edit = receive()
+        assert edit["mode"] == "paths" and edit["stats"]["hashed_files"] == 1
+        assert edit["stats"]["graph_cache_hit"] and edit["stats"]["cache_hits"] == 2
+        assert edit["stats"]["cache_reads"] == 0
+        assert calls(graph) == {("update", "function", "private", "nested/lib.py")}
+        register(graph, nested)
+        client.write_bytes(b"from nested.lib import private\ndef after(): private()\n")
+        external = receive()
+        assert external["reason"] == "external" and external["stats"]["removed"] == 1
+        assert not external["stats"]["graph_cache_hit"] and not external["stats"]["cache_hits"]
+        assert calls(graph) == {("after", "call_target", "private", None)}
+        periodic = receive()
+        assert periodic["reason"] == "periodic" and periodic["stats"]["hashed_files"] == 1
+        assert not periodic["stats"]["graph_cache_hit"]
+        assert periodic["stats"]["parsed_files"] == 0
+        assert graph.conn.execute("SELECT revision FROM lifecycle_sources").fetchone()[0] == 3
+
+    monkeypatch.setattr(lifecycle, "_native", None)
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code and "GRAPH_PROJECT_WATCH_FORMAT" in capsys.readouterr().err
+
+
+def test_watch_rewire_rollback_and_rebuild(graph, tmp_path):
+    from scripts.smoke_native import watch
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    register(graph, root)
+    left, right, worker, view = (root / f"{name}.py" for name in ("a", "b", "worker", "view"))
+    left.write_bytes(b"def run(): return 1\n")
+    right.write_bytes(b"def run(): return 2\n")
+    use_a = b"from a import run\ndef work(): run()\n"
+    use_b = use_a.replace(b"from a", b"from b")
+    worker.write_bytes(use_a)
+    view.write_bytes(b"from worker import work\ndef show(): work()\n")
+    conn = graph.conn
+    with closing(sqlite3.connect(tmp_path / "clean.db")) as clean:
+        conn.backup(clean)
+    project(graph, root)
+    # Install before startup so the failed write runs against a warm resident graph.
+    conn.executescript("""
+        CREATE TRIGGER deny_rewire BEFORE INSERT ON lifecycle_jobs
+        WHEN (SELECT revision FROM lifecycle_sources) = 5
+        BEGIN SELECT RAISE(ABORT,'denied'); END;
+    """)
+    command = [
+        sys.executable,
+        "-m",
+        "mnemosyne",
+        "ingest",
+        "watch",
+        root,
+        "--db-path",
+        graph.db_path,
+    ]
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path), PYTHONUTF8="1")
+    with watch(command, Path(__file__).resolve().parents[1], env) as (messages, _):
+
+        def receive(event="indexed"):
+            _, line = messages.get(timeout=10)
+            assert line, "wheel watcher exited"
+            reply = json.loads(line)
+            assert reply["event"] == event, reply
+            return reply
+
+        assert receive("ready")["stats"]["unchanged"] == 4
+        worker.write_bytes(use_b)
+        rewire = receive()["stats"]
+        assert rewire["graph_cache_hit"] and rewire["cache_reads"] == 4
+        assert rewire["affected"] == ["view.py", "worker.py"]
+        assert ("work", "function", "run", "b.py") in calls(graph)
+        left.write_bytes(b"def run(): return 3\n")
+        assert receive()["stats"]["affected"] == ["a.py"]
+        right.write_bytes(b"def run(): return 4\n")
+        warm = receive()["stats"]
+        assert warm["affected"] == ["b.py", "view.py", "worker.py"]
+        assert warm["cache_reads"] == 0 and warm["cache_hits"] == 2
+        worker.write_bytes(use_a)
+        assert "denied" in receive("error")["message"]
+        assert ("work", "function", "run", "b.py") in calls(graph)
+        conn.execute("DROP TRIGGER deny_rewire")
+        left.write_bytes(b"def run(): return 5\n")
+        recovery = receive()
+        assert recovery["reason"] == "recovery" and not recovery["stats"]["graph_cache_hit"]
+        assert recovery["stats"]["changed"] == 2 and recovery["stats"]["hashed_files"] == 4
+        assert ("work", "function", "run", "a.py") in calls(graph)
+        right.write_bytes(b"def run(): return 6\n")
+        assert receive()["stats"]["affected"] == ["b.py"]
+
+    index_path(tmp_path / "clean.db", root, code=True, project_graph=True)
+    with closing(sqlite3.connect(tmp_path / "clean.db")) as clean:
+        for query in (
+            "SELECT content_hash,checkpoint FROM lifecycle_sources",
+            "SELECT kind,target_id,payload FROM lifecycle_evidence WHERE active=1",
+        ):
+            assert {tuple(row) for row in conn.execute(query)} == set(clean.execute(query))
+
+
+def test_linked_languages_and_go_module_change(graph, tmp_path):
+    register(graph, tmp_path)
+    files = {
+        "client.tsx": 'import {handle as h} from "./web"; export function View() { return <p>{h()}</p> }',
+        "web/index.ts": "export function handle() { return 1; }",
+        "viewer.jsx": 'import job from "./work"; export function runJs() { return job() }',
+        "work.js": "export default function work() { return 1; }",
+        "go.mod": "module example.org/demo\n",
+        "cmd/main.go": 'package main\nimport task "example.org/demo/util"\nfunc main() { task.Work() }\n',
+        "util/task.go": "package util\nfunc Work() {}\n",
+        "src/lib.rs": "mod tools; use crate::tools::run as invoke; pub fn entry() { invoke(); }",
+        "src/tools.rs": "pub fn run() {}",
+    }
+    for rel, body in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    stats = project(graph, tmp_path)
+    assert stats["total"] == 8 and stats["cross_file_calls"] == 4
+    assert calls(graph) == {
+        ("View", "function", "handle", "web/index.ts"),
+        ("runJs", "function", "work", "work.js"),
+        ("main", "function", "Work", "util/task.go"),
+        ("entry", "function", "run", "src/tools.rs"),
+    }
+    (tmp_path / "go.mod").write_bytes(b"module example.org/renamed\n")
+    diff = project(graph, tmp_path)
+    assert diff["parsed_files"] == 0 and diff["affected"] == ["cmd/main.go", "util/task.go"]
+    assert diff["cross_file_calls"] == 3
+    assert ("main", "call_target", "task.Work", None) in calls(graph)
+
+
+def test_project_ambiguous_shadowed_and_dynamic_references(graph, tmp_path):
+    register(graph, tmp_path)
+    (tmp_path / "lib.py").write_bytes(b"def safe(): pass\n")
+    (tmp_path / "shadow.py").write_bytes(b"from lib import safe\ndef caller(safe): return safe()\n")
+    (tmp_path / "dynamic.py").write_bytes(
+        b"import lib\ndef lookup(factory): return factory().lib.safe()\n"
+    )
+    (tmp_path / "dup.py").write_bytes(b"def f(): pass\ndef f(): pass\n")
+    (tmp_path / "dupcall.py").write_bytes(b"from dup import f\ndef uncertain(): return f()\n")
+    (tmp_path / "remote.js").write_bytes(
+        b'import x from "https://example.org/?token=hidden_url"; x("hidden_arg");'
+    )
+    assert project(graph, tmp_path)["cross_file_calls"] == 0
+    assert ("caller", "call_target", "safe", None) in calls(graph)
+    assert ("uncertain", "call_target", "f", None) in calls(graph)
+    assert (
+        "hidden_"
+        not in graph.conn.execute("SELECT checkpoint FROM lifecycle_sources").fetchone()[0]
+    )
+    assert not graph.conn.execute(
+        "SELECT 1 FROM lifecycle_project_files WHERE instr(facts,'hidden_')"
+    ).fetchone()

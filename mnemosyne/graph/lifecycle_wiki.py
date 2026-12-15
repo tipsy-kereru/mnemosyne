@@ -13,6 +13,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from mnemosyne.graph import lifecycle
 from mnemosyne.graph.lifecycle import LifecycleError, LifecycleStore
 from mnemosyne.wiki.llm_wiki import LLMWikiMaintainer
 
@@ -42,42 +43,27 @@ def _publish_snapshot(source: Path, destination: Path) -> None:
             os.close(directory_fd)
 
 
-def rebuild_wiki(kg, wiki_root) -> dict:
-    root = Path(wiki_root).expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    store = LifecycleStore(kg)
-    # Publication shares SQLite's writer transaction with graph mutations.
-    # Unlike an O_EXCL lock file, it is released by the OS after a hard crash.
-    with store.lock:
-        # Failure at any subsequent filesystem step must remain recoverable.
-        with store._transaction():
-            if store.status()["generation"] == 0:
-                store._bump()
-            kg.conn.execute("UPDATE lifecycle_state SET wiki_dirty=1 WHERE id=1")
-        with store.lock:
-            kg.conn.execute("BEGIN")
-            try:
-                generation = store.status()["generation"]
-                from mnemosyne.graph.knowledge_graph import _isolation_clause, _ISOLATION_PARAMS
+def _render(kg, store):
+    if getattr(lifecycle._native, "LIFECYCLE_WIKI_FORMAT", None) == 1:
+        try:
+            return lifecycle._native.render_lifecycle_wiki(kg.conn, _database_key(kg))
+        except ValueError as exc:
+            raise LifecycleError(str(exc)) from exc
 
-                entities = [
-                    dict(r)
-                    for r in kg.conn.execute(
-                        f"SELECT * FROM entities WHERE {_isolation_clause()} ORDER BY type,name,id",
-                        _ISOLATION_PARAMS,
-                    )
-                ]
-                relations = [
-                    dict(r)
-                    for r in kg.conn.execute(
-                        f"SELECT * FROM relations WHERE {_isolation_clause()} ORDER BY id",
-                        _ISOLATION_PARAMS,
-                    )
-                ]
-            finally:
-                kg.conn.rollback()
-        # A single snapshot document avoids old source pages accumulating facts
-        # and lets the manifest and all its claims change atomically together.
+    from mnemosyne.graph.knowledge_graph import _isolation_clause, _ISOLATION_PARAMS
+
+    kg.conn.execute("BEGIN")
+    try:
+        generation = store.status()["generation"]
+
+        entities = kg.conn.execute(
+            f"SELECT * FROM entities WHERE {_isolation_clause()} ORDER BY type,name,id",
+            _ISOLATION_PARAMS,
+        )
+        relations = kg.conn.execute(
+            f"SELECT * FROM relations WHERE {_isolation_clause()} ORDER BY id",
+            _ISOLATION_PARAMS,
+        )
         lines = [
             "---",
             "page_type: lifecycle-index",
@@ -95,8 +81,9 @@ def rebuild_wiki(kg, wiki_root) -> dict:
             "User notes, corrections and visibility records are canonical in SQLite.",
             "",
         ]
-        visible = {r["id"] for r in entities}
+        visible = set()
         for row in entities:
+            visible.add(row["id"])
             lines.extend(
                 [
                     f"## {row['name']}",
@@ -111,29 +98,43 @@ def rebuild_wiki(kg, wiki_root) -> dict:
                     "",
                 ]
             )
+        edges = [
+            {**row, "properties": json.loads(row["properties"] or "{}")}
+            for row in relations
+            if row["source_id"] in visible and row["target_id"] in visible
+        ]
         lines.extend(
             [
                 "## Relations",
                 "",
                 "```json",
-                json.dumps(
-                    [
-                        {**row, "properties": json.loads(row["properties"] or "{}")}
-                        for row in relations
-                        if row["source_id"] in visible and row["target_id"] in visible
-                    ],
-                    ensure_ascii=False,
-                    indent=2,
-                ),
+                json.dumps(edges, ensure_ascii=False, indent=2),
                 "```",
                 "",
                 "<!-- MNEMOSYNE:GENERATED:END -->",
                 "",
             ]
         )
+        return "\n".join(lines), generation, len(visible), len(edges)
+    finally:
+        kg.conn.rollback()
+
+
+def rebuild_wiki(kg, wiki_root) -> dict:
+    root = Path(wiki_root).expanduser().resolve()
+    store = LifecycleStore(kg)
+    # Commit the recovery flag before any filesystem changes. Publication and
+    # graph mutations serialize through the same SQLite writer transaction.
+    with store.lock:
+        with store._transaction():
+            if store.status()["generation"] == 0:
+                store._bump()
+            kg.conn.execute("UPDATE lifecycle_state SET wiki_dirty=1 WHERE id=1")
+        root.mkdir(parents=True, exist_ok=True)
+        content, generation, entities, relations = _render(kg, store)
         stage = Path(tempfile.mkdtemp(prefix=".lifecycle-build-", dir=root))
         try:
-            LLMWikiMaintainer._atomic_write(stage / "index.md", "\n".join(lines))
+            LLMWikiMaintainer._atomic_write(stage / "index.md", content)
             with (stage / "index.md").open("rb+") as snapshot:
                 os.fsync(snapshot.fileno())
             with store._transaction():
@@ -165,10 +166,8 @@ def rebuild_wiki(kg, wiki_root) -> dict:
                 "generation": generation,
                 "wiki_dirty": False,
                 "paths": [str(root / "index.md")],
-                "entities": len(entities),
-                "relations": sum(
-                    r["source_id"] in visible and r["target_id"] in visible for r in relations
-                ),
+                "entities": entities,
+                "relations": relations,
             }
         finally:
             shutil.rmtree(stage)

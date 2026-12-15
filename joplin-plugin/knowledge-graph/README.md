@@ -92,7 +92,7 @@ Scope modifiers in wiki-links are preserved as `data-scope-*` attributes in the 
 
 ## Data Storage
 
-The knowledge graph is stored in Joplin's plugin settings as JSON. Use the Mnemosyne CLI to sync with the SQLite + NetworkX backend:
+The knowledge graph is stored in Joplin's plugin settings as JSON. Use the Mnemosyne CLI to sync with the SQLite backend:
 
 ```bash
 # Export from Mnemosyne graph DB

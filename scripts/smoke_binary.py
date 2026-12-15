@@ -155,6 +155,22 @@ def smoke(binary: Path, version: str) -> None:
         actual_version = run("--version")
         assert actual_version == f"mnemosyne {version}", actual_version
         run("--help")
+        # A successful import alone does not prove that the extension can run.
+        (root / "probe.md").write_text("# Packaged wiki", encoding="utf-8")
+        native = run(
+            "-c",
+            "import json, mnemosyne_core as core; from pathlib import Path; "
+            "assert core.LIFECYCLE_FORMAT == core.SQLITE_DRIVER_FORMAT == 1 and core.PROJECTION_FORMAT == 3; "
+            "assert core.GRAPH_READ_FORMAT == 1; "
+            "from mnemosyne.graph.knowledge_graph import KnowledgeGraph; "
+            "kg=KnowledgeGraph(':memory:'); "
+            "assert kg._read_graph is core.read_graph and kg.get_stats()['entities']==0; "
+            "from importlib.util import find_spec; assert find_spec('networkx') is None; "
+            "kg._read_graph=None; assert kg.get_stats()['connected_components']==0; "
+            "assert kg.query('path:a,b')['error']=='Entity not found'; kg.close(); "
+            "print(json.dumps([Path(p).name for p in core.glob_markdown('.', False)]))",
+        )
+        assert json.loads(native) == ["probe.md"], native
         run(
             "-c",
             "import socket, ssl, sqlite3, hashlib, ctypes, mnemosyne_core; "
@@ -225,6 +241,8 @@ def smoke(binary: Path, version: str) -> None:
         observe(3, "A")
         apply(replacement(2, "B", "stale", "late-job-2"), expected=1)
         apply(replacement(3, "A", "planned", "job-3"))
+        path = json.loads(run("graph", "query", "path:Binary Smoke,Binary Smoke", "--db-path", db))
+        assert path["path"] == ["project:binary-smoke"] and path["length"] == 0, path
         run("lifecycle", "rebuild", "--db-path", db, "--wiki-root", wiki)
         # A second publication also exercises replacement of an existing index.
         run("lifecycle", "rebuild", "--db-path", db, "--wiki-root", wiki)

@@ -6,8 +6,10 @@ Uses Tree-sitter for code AST parsing, SpaCy for natural language
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
+from functools import cached_property
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Set, TYPE_CHECKING
 from dataclasses import dataclass
@@ -52,14 +54,18 @@ class TreeSitterExtractor:
     def __init__(self):
         self.entities: List[CodeEntity] = []
         self._unavailable_languages: Set[str] = set()
-        self._grammars: Dict[str, Any] = self._load_grammars()
-        self._cache: Dict[str, ParseResult] = {}
+        from mnemosyne.ingest.documents import document_core
+
+        core = document_core()
+        self._native = core if getattr(core, "GRAPH_CODE_FORMAT", None) == 1 else None
+        self._cache: Dict[tuple[str, Optional[str], Optional[str]], ParseResult] = {}
 
     def clear_cache(self) -> None:
         """Remove all cached ParseResult entries."""
         self._cache.clear()
 
-    def _load_grammars(self) -> Dict[str, Any]:
+    @cached_property
+    def _grammars(self) -> Dict[str, Any]:
         """Attempt to load tree-sitter grammars for all supported languages.
 
         Returns a dict mapping language name to tree_sitter.Language for
@@ -107,6 +113,8 @@ class TreeSitterExtractor:
         file_path: Path,
         scope_id: Optional[str] = None,
         source_channel: Optional[str] = None,
+        *,
+        content_bytes: bytes | None = None,
     ) -> "ParseResult":
         """Extract entities, imports, and calls from a single source file.
 
@@ -126,47 +134,50 @@ class TreeSitterExtractor:
             logger.warning("Unsupported language for file %s (suffix: %s)", file_path, suffix)
             return ParseResult()
 
-        content_bytes = file_path.read_bytes()
-        content_hash = hashlib.sha256(
-            f"{file_path}|".encode() + content_bytes,
-        ).hexdigest()
+        if content_bytes is None and self._native is not None:
+            content_hash, content_bytes = self._native.code_snapshot(file_path)
+        else:
+            if content_bytes is None:
+                content_bytes = file_path.read_bytes()
+            digest = hashlib.sha256(f"{file_path}|".encode())
+            digest.update(content_bytes)
+            content_hash = digest.hexdigest()
 
-        # Return cached result if content has not changed
-        if content_hash in self._cache:
-            logger.debug("Cache hit for %s (hash=%s)", file_path, content_hash[:12])
-            return self._cache[content_hash]
+        # Provenance belongs to the returned objects, not just the file.
+        key = (content_hash, scope_id, source_channel)
+        if key in self._cache:
+            return self._cache[key]
 
         logger.debug("Cache miss for %s, extracting with language=%s", file_path, language)
 
-        # Try tree-sitter extraction when grammar is available
-        if language in self._grammars:
+        if self._native is not None and suffix in {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs"}:
+            from mnemosyne.extraction.deterministic.types import CallRelation, ImportEntity
+
+            rows = json.loads(self._native.parse_code(suffix[1:], content_bytes))
+            path = str(file_path)
+            context = {"scope_id": scope_id, "source_channel": source_channel}
+            result = ParseResult(
+                entities=[CodeEntity(file_path=path, **row, **context) for row in rows["entities"]],
+                imports=[ImportEntity(source_file=path, **row, **context) for row in rows["imports"]],
+                calls=[CallRelation(caller_file=path, **row, **context) for row in rows["calls"]],
+            )
+        elif language in self._grammars:
             result = self._extract_with_tree_sitter(
                 language, content_bytes, str(file_path),
                 scope_id, source_channel,
             )
-            result.file_path = str(file_path)
-            result.language = language
-            result.content_hash = content_hash
-            result.extraction_method = "tree-sitter"
-            self._cache[content_hash] = result
-            return result
+        else:
+            content = content_bytes.decode("utf-8", errors="ignore")
+            entities = self._fallback_extract(language, content, file_path, scope_id, source_channel)
+            for entity in entities:
+                entity.properties["extraction_method"] = "regex"
+            result = ParseResult(entities=entities, extraction_method="regex")
 
-        # Regex fallback for languages without loaded grammars
-        content = content_bytes.decode("utf-8", errors="ignore")
-        entities = self._fallback_extract(
-            language, content, file_path, scope_id, source_channel,
-        )
-        for entity in entities:
-            entity.properties["extraction_method"] = "regex"
-
-        result = ParseResult(
-            entities=entities,
-            file_path=str(file_path),
-            language=language,
-            content_hash=content_hash,
-            extraction_method="regex",
-        )
-        self._cache[content_hash] = result
+        result.file_path = str(file_path)
+        result.language = language
+        result.content_hash = content_hash
+        result.extraction_method = result.extraction_method or "tree-sitter"
+        self._cache[key] = result
         return result
 
     def _extract_with_tree_sitter(
@@ -481,18 +492,14 @@ class TreeSitterExtractor:
         logger.info("Starting directory extraction from %s", dir_path)
         all_entities = []
 
-        for file_path in dir_path.rglob('*'):
-            if file_path.is_file():
-                if extensions is None or file_path.suffix in extensions:
-                    try:
-                        entities = self.extract_file(
-                            file_path,
-                            scope_id=scope_id,
-                            source_channel=source_channel,
-                        )
-                        all_entities.extend(entities)
-                    except Exception as e:
-                        logger.error("Error extracting %s: %s", file_path, e)
+        from mnemosyne.ingest.documents import collect_files
+
+        selected = self.SUPPORTED_LANGUAGES if extensions is None else {ext.lower() for ext in extensions}
+        for file_path in collect_files(dir_path, selected, code=True):
+            try:
+                all_entities.extend(self.extract_file(file_path, scope_id, source_channel))
+            except (OSError, ValueError) as exc:
+                logger.error("Error extracting %s: %s", file_path, exc)
 
         logger.info("Directory extraction complete: %d entities from %s", len(all_entities), dir_path)
         return all_entities

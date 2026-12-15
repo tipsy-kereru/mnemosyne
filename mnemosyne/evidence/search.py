@@ -74,6 +74,7 @@ from mnemosyne.evidence.store import (
     check_schema,
     close_snapshot,
     open_snapshot,
+    require_scope,
     translate_error,
     verify_unchanged,
 )
@@ -164,6 +165,7 @@ def parse_request(raw: Any, *, with_query: bool) -> EvidenceRequest:
         or not app_project
         or len(app_project) > MAX_APP_PROJECT_CHARS
         or app_project != app_project.strip()
+        or re.search(r"[\ud800-\udfff]", app_project)
     ):
         raise InvalidRequest("app_project must be a trimmed, nonempty string")
     query: str = ""
@@ -249,7 +251,7 @@ class _Verifier:
         if entity_id not in self._legacy:
             row = self._conn.execute(
                 "SELECT 1 FROM lifecycle_legacy l JOIN entities e ON e.id = l.target_id "
-                "WHERE l.kind = 'entity' AND l.target_id = ? AND e.scope_id = ?",
+                "WHERE l.kind = 'entity' AND l.target_id = ? AND e.scope_id COLLATE BINARY = ?",
                 (entity_id, self._scope_id),
             ).fetchone()
             self._legacy[entity_id] = row is not None
@@ -425,13 +427,8 @@ def _scoped_read(
     conn = snapshot.conn
     try:
         has_lifecycle = check_schema(conn)
-        scope_rows = conn.execute("SELECT * FROM scopes WHERE id = ?", (binding.scope_id,)).fetchall()
-        if len(scope_rows) != 1:
-            raise StoreUnavailable(
-                "scope_unavailable", "the authorized scope does not exist in the store"
-            )
+        scope_row = require_scope(conn, binding.scope_id)
         digest = hashlib.sha256()
-        scope_row = scope_rows[0]
         for column in sorted(scope_row.keys()):
             _feed(digest, "scope", column, scope_row[column])
 
@@ -441,7 +438,7 @@ def _scoped_read(
             sources: Set[str] = set()
             for src in conn.execute(
                 "SELECT source_id, revision, applied_revision, state, applied_digest "
-                f"FROM lifecycle_sources WHERE scope_id = ? AND {iso_sql} ORDER BY source_id",
+                f"FROM lifecycle_sources WHERE scope_id COLLATE BINARY = ? AND {iso_sql} ORDER BY source_id",
                 [binding.scope_id, *iso_params],
             ):
                 sources.add(src[0])
@@ -449,7 +446,7 @@ def _scoped_read(
             legacy_iso, legacy_params = _isolation("e")
             for legacy in conn.execute(
                 "SELECT l.target_id FROM lifecycle_legacy l JOIN entities e "
-                "ON e.id = l.target_id AND e.scope_id = ? "
+                "ON e.id = l.target_id AND e.scope_id COLLATE BINARY = ? "
                 f"WHERE l.kind = 'entity' AND {legacy_iso} ORDER BY l.target_id",
                 [binding.scope_id, *legacy_params],
             ):
@@ -462,7 +459,7 @@ def _scoped_read(
         df = [0] * len(terms)
         cursor = conn.execute(
             "SELECT id, type, name, properties, version, updated_at FROM entities "
-            f"WHERE scope_id = ? AND {iso_sql} ORDER BY id",
+            f"WHERE scope_id COLLATE BINARY = ? AND {iso_sql} ORDER BY id",
             [binding.scope_id, *iso_params],
         )
         for count, row in enumerate(cursor):
@@ -528,7 +525,7 @@ def _scoped_read(
             deadline.check()
             row = conn.execute(
                 "SELECT id, type, name, properties, version FROM entities "
-                f"WHERE id = ? AND scope_id = ? AND {iso_sql}",
+                f"WHERE id = ? AND scope_id COLLATE BINARY = ? AND {iso_sql}",
                 [entity_id, binding.scope_id, *iso_params],
             ).fetchone()
             if row is None:  # cannot happen inside one snapshot; never emit unscoped data

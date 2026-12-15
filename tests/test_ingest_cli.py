@@ -494,6 +494,52 @@ class TestCLIAddCommand:
         assert args.domain == "auto"
 
 
+def test_failed_chunk_is_not_cached_or_partially_stored(tmp_path, capsys):
+    from mnemosyne.cli import main
+    from mnemosyne.ingest.update import Updater
+
+    path = tmp_path / "note.md"
+    path.write_text("a" * 3001, encoding="utf-8")
+    db = tmp_path / "graph.db"
+    updater = Updater(db_path=db, raw_root=tmp_path)
+    good = {"nodes": [{"id": "early", "type": "person", "label": "Early"}], "edges": []}
+    failed = {"error": "provider unavailable"}
+    with patch("mnemosyne.ingest.llm_extractor.LLMBridge.extract",
+               side_effect=[good, failed, good, failed, good, good]):
+        main(["ingest", "update", str(tmp_path), "--stats", "--db-path", str(db)])
+        assert json.loads(capsys.readouterr().out)["new_files"] == 1
+        for command in ("add", "update"):
+            with pytest.raises(SystemExit) as error:
+                main(["ingest", command, str(path), "--db-path", str(db), "--no-wiki", "--quiet"])
+            assert error.value.code == 1
+            assert updater.stats_only().new_files == 1
+        assert not capsys.readouterr().out
+        result = updater.update()
+        assert result.new_files == 1 and result.errors == 0
+        assert updater.update().unchanged == 1
+
+
+def test_updater_reuses_original_snapshot_if_provider_changes_file(tmp_path):
+    from mnemosyne.ingest.update import Updater
+
+    note = tmp_path / "note.md"
+    note.write_bytes(b"before\r\n")
+    wiki = tmp_path / "wiki"
+    updater = Updater(db_path=tmp_path / "graph.db", raw_root=tmp_path, wiki_root=wiki,
+                      include_wiki_excerpts=True)
+
+    def extract(text, **kwargs):
+        assert text == "before\n"
+        note.write_bytes(b"after")
+        return {"nodes": [], "edges": []}
+
+    with patch("mnemosyne.ingest.llm_extractor.LLMBridge.extract", side_effect=extract):
+        assert updater.update().new_files == 1
+    pages = [p.read_text(encoding="utf-8") for p in wiki.rglob("*.md")]
+    assert any("before" in page for page in pages)
+    assert updater.stats_only().changed == 1
+
+
 def test_ingester_merges_existing_entities_and_records_history(tmp_path):
     from mnemosyne.graph.knowledge_graph import KnowledgeGraph
     from mnemosyne.ingest.ingester import Ingester

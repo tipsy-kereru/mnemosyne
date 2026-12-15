@@ -41,6 +41,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Tuple
 
+try:
+    import mnemosyne_core
+except ModuleNotFoundError as exc:
+    if exc.name != "mnemosyne_core":
+        raise
+    mnemosyne_core = None
+
 CONFIG_VERSION = 1
 MAX_CONFIG_BYTES = 1 << 20
 MAX_IDENT_CHARS = 256
@@ -115,7 +122,7 @@ def _ident(value: Any, field: str) -> str:
         or not value
         or value != value.strip()
         or len(value) > MAX_IDENT_CHARS
-        or any(ord(ch) < 0x20 for ch in value)
+        or any(ord(ch) < 0x20 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
     ):
         raise ProviderConfigError(
             "provider_config_invalid", f"{field} must be a trimmed, nonempty string"
@@ -206,6 +213,24 @@ def load_provider_config(path: "str | os.PathLike[str] | None") -> ProviderConfi
     )
 
 
+_DENIALS = {
+    "unbound": "no grant binds this app project to a scope",
+    "revoked": "the grant for this app project was revoked",
+    "ambiguous": "the app project maps to more than one scope",
+}
+
+
+def _resolve_grants(caller: str, app_project: str, grants: Tuple[Grant, ...]):
+    matching = [g for g in grants if g.caller == caller and g.app_project == app_project]
+    active = [g for g in matching if g.status == STATUS_ACTIVE]
+    if not active:
+        raise PermissionError("revoked" if matching else "unbound")
+    scopes = {g.scope_id for g in active}
+    if len(scopes) != 1:
+        raise PermissionError("ambiguous")
+    return scopes.pop(), sorted(g.grant_id for g in active)
+
+
 def resolve_binding(config: ProviderConfig, app_project: str) -> Binding:
     """Resolve the exact scope for ``app_project`` or raise :class:`AuthorizationDenied`.
 
@@ -213,24 +238,18 @@ def resolve_binding(config: ProviderConfig, app_project: str) -> Binding:
     a revoked grant without an active replacement is denied as revoked; no grant
     at all is unbound.
     """
-    matching = [
-        g
-        for g in config.grants
-        if g.caller == config.effective_caller and g.app_project == app_project
-    ]
-    active = [g for g in matching if g.status == STATUS_ACTIVE]
-    if not active:
-        if matching:
-            raise AuthorizationDenied("revoked", "the grant for this app project was revoked")
-        raise AuthorizationDenied("unbound", "no grant binds this app project to a scope")
-    scopes = {g.scope_id for g in active}
-    if len(scopes) != 1:
-        raise AuthorizationDenied("ambiguous", "the app project maps to more than one scope")
+    # Select once per decision. Never retry a denial on a different backend.
+    resolve = getattr(mnemosyne_core, "resolve_grants", _resolve_grants)
+    try:
+        scope_id, grant_ids = resolve(config.effective_caller, app_project, config.grants)
+    except PermissionError as exc:
+        reason = str(exc)
+        raise AuthorizationDenied(reason, _DENIALS[reason]) from None
     return Binding(
         caller=config.effective_caller,
         app_project=app_project,
-        scope_id=next(iter(scopes)),
-        grant_ids=tuple(sorted(g.grant_id for g in active)),
+        scope_id=scope_id,
+        grant_ids=tuple(grant_ids),
         store_path=config.store_path,
         wal_writers=config.wal_writers,
     )

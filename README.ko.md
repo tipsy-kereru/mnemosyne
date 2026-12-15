@@ -4,7 +4,7 @@ AI 에이전트를 위한 로컬 우선, API 비용 제로의 지식 메모리 �
 
 Google의 Gemini Universal Temporal Knowledge Graph 연구를 기반으로 하며, Andrej Karpathy의 통찰을 따릅니다: *"Obsidian은 IDE이고, 언어 모델은 프로그래머이며, 위키는 코드베이스입니다."*
 
-> 영문 문서는 [README.md](README.md)를 참고하세요. · 전체 매뉴얼: [MANUAL.ko.md](MANUAL.ko.md) · 바이너리 설치: [docs/BINARY_INSTALL.md](docs/BINARY_INSTALL.md)
+> 영문 문서는 [README.md](README.md)를 참고하세요. · 전체 매뉴얼: [MANUAL.ko.md](MANUAL.ko.md) · 바이너리 설치: [docs/BINARY_INSTALL.md](docs/BINARY_INSTALL.md) · [개발 로드맵: Rust 중심의 지식·경험 검증](docs/EXPERIENCE_GOVERNANCE_ROADMAP.ko.md)
 
 ## 이름의 기원
 
@@ -34,7 +34,7 @@ Wiki Layer (Markdown + [[wiki-links]])
        ↓
 Schema Layer (CLAUDE.md / AGENTS.md)
        ↓
-Knowledge Graph (SQLite + NetworkX)
+Knowledge Graph (SQLite)
 ```
 
 **4계층 추출 파이프라인:**
@@ -308,6 +308,39 @@ mnemosyne experience withdraw --app-project demo --id "seg:..." --provider-confi
 실행은 이 명령이 수행하지 않습니다. [요청 JSON 전체 규격](README.md#source-lifecycle-api)을
 참조하세요.
 
+`SQLITE_DRIVER_FORMAT = 1`을 지원하는 [선택적 Rust 코어](docs/RUST_CORE_GUIDE.ko.md)는
+기존 SQLite 연결에서 `rusqlite`로 그래프 쓰기와 생명주기 트랜잭션을 실행합니다.
+Python SQLite의 확장 로딩 지원이 필요합니다. 첫 투영 때 추적 테이블·인덱스·
+트리거를 추가하고, 이후에는 영향받는 대상과 연결된 관계를 갱신합니다.
+투영 형식 2·3은 변경 범위가 넓으면 전체 투영으로 전환합니다.
+`GRAPH_READ_FORMAT = 1`에서는 같은 연결에서 Rust가 개체·관계·이력 조회,
+검색과 경로 탐색을 수행합니다. 호환 코어가 없으면 Python으로 조회합니다.
+별도 [mnemosyne-native CLI](docs/RUST_CORE_GUIDE.ko.md#독립-그래프-cli)는 Python 없이
+로컬 그래프 생성·조회·쓰기와 `lifecycle apply`, `status`, `inspect`를 처리합니다.
+`apply --wiki-root`로 Wiki까지 발행하고 `lifecycle rebuild`로 복구할 수 있습니다.
+`graph backup --db-path 파일`은 백업만 만들고, `graph migrate --db-path 파일`은
+생명주기 도입 전 그래프를 백업한 뒤 이관합니다.
+`project register 경로 --db-path 파일`은 프로젝트와 루트 스코프를 함께 등록합니다.
+`scope` 명령으로 토픽과 중첩 세션을 관리하고 계층을 탐색할 수 있습니다.
+`ingest index 경로 --db-path 파일`은 모델 없이 로컬 Markdown·텍스트를 색인합니다.
+본문 조각과 이력을 저장하고 생명주기 추적을 시작하므로 **별도 그래프**를 사용하세요.
+[로컬 문서 색인 안내](docs/RUST_CORE_GUIDE.ko.md#로컬-문서-색인)를 참고하세요.
+`mnemosyne-native ingest extract ./src`는 Python 없이 코드 선언을 출력합니다.
+별도로 초기화한 그래프에 `ingest index ./src --code --db-path ./code.db`를 실행하면
+[모듈·선언·의존성·호출 관계](docs/RUST_CORE_GUIDE.ko.md#코드-색인)를 검색할 수 있습니다.
+등록한 루트에서 `ingest index 경로 --code --project-graph --db-path 파일`을 실행하면
+[파일 간 심벌과 의존성](docs/RUST_CORE_GUIDE.ko.md#프로젝트-의존성-그래프)을 연결합니다.
+삭제·제외된 파일도 반영하므로 `--dry-run`으로 변경 영향 범위를 먼저 확인하세요.
+`ingest watch 경로 --db-path 파일`은 시작할 때 전체를 대조하고 이후 파일 변경을 모아 반영합니다.
+Ctrl-C로 종료합니다. [상주 감시 안내](docs/RUST_CORE_GUIDE.ko.md#상주-감시)를 참고하세요.
+기본 설치와 독립 실행 파일에는 NetworkX가 필요 없습니다. Python 경로 탐색·통계와
+경험 회상도 그대로 동작합니다. Python에서 `kg.nx_graph`를 직접 쓸 때만
+`pip install "mnemosyne-kg[networkx]"`로 추가하세요. 소스에서는 `pip install -e ".[networkx]"`를 씁니다.
+이 호환 그래프에는 범위 필터가 없으므로 범위 제한이 필요하면 조회 API를 사용하세요.
+투영 형식 3은 첫 접근 전까지 캐시 갱신을 생략합니다.
+명령 변경이나 수동 이관은 필요하지 않으며,
+거부되거나 실패한 쓰기를 Python으로 재시도하지 않습니다.
+
 ```bash
 mnemosyne lifecycle apply observe.json --db-path ./knowledge.db
 mnemosyne lifecycle apply extracted.json --db-path ./knowledge.db --wiki-root ./wiki
@@ -445,69 +478,23 @@ SQLite 데이터베이스는 WAL 저널링과 완화된 동기화를 사용하�
 export MNEMOSYNE_LOCK_DIR=/tmp
 ```
 
-### 3. 네이티브 Rust 가속기 코어(mnemosyne-core)
-Mnemosyne는 디렉터리 글로빙 및 인덱스 페이지 생성 속도를 높이기 위해 PyO3/Rayon 기반 Rust 확장 모듈을 통합합니다:
-*   **자동 빌드**: `cargo`가 있으면 패키지 설치 시 자동으로 빌드됩니다.
-*   **정상 폴백**: Rust 컴파일러가 없으면 오류 없이 네이티브 Python 로직으로 전환됩니다.
+### 3. Rust 코어 (`mnemosyne-core`)
 
-새 컴퓨터에서 가속기를 활성화하려면 Rust 툴체인(`cargo` 제공)을 설치하십시오:
+소스 설치 시 Rust 확장은 선택 사항입니다. 지원하는 릴리스 바이너리에는 포함됩니다.
+호환되는 확장(`WIKI_INDEX_FORMAT = 1`)이 있으면 일반 Wiki의 `index.md`를 Rust로 구성합니다.
+확장이 없거나 이전 형식이면 Python이 구성합니다. 파일 선택과 수동 메모 보존은 Python이 담당합니다.
+Evidence·경험·프로젝트 뷰는 제공자 설정을 매번 읽고, `resolve_grants`가 있는 코어에서는 Rust로 권한을 판정합니다.
+확장이 없거나 구형이면 Python이 판정합니다. 로컬 그래프·DB의 범위 필터로 권한을 부여할 수는 없습니다.
+
+저장소 루트에서 개발용 가상환경을 활성화하고 Rust 도구 체인을 설치한 뒤:
+
 ```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-그런 다음 빌드가 `cargo`를 인식하도록 패키지를 재설치하십시오:
-```bash
-pip install --force-reinstall --no-deps "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git"
+python -m pip install maturin
+python -m maturin develop --release --manifest-path mnemosyne-core/Cargo.toml
+python -m pytest -q tests/test_rust_core_db.py tests/test_rust_core_graph.py tests/test_rust_core_integration.py
 ```
 
-#### Rust Core 모듈 (v0.6.0+)
-Rust 확장은 2-5배 성능 향상을 제공하는 세 가지 핵심 모듈을 제공합니다:
-
-| 모듈 | 함수 | 성능 향상 |
-|--------|-----------|-----------------|
-| **Wiki** | `glob_markdown`, `rebuild_index`, `write_entity_page`, `write_source_page` | 2.5-5배 더 빠름 |
-| **Graph** | `query_entities`, `query_relations`, `find_path`, `get_stats` | 2.5-5배 더 빠름 |
-| **Database** | `execute_query`, `batch_insert_entities`, `batch_insert_relations`, `batch_update_entities` | 3-5배 더 빠름 |
-
-**기능:**
-- BM25 랭킹이 포함된 FTS5 전체 텍스트 검색
-- 최단 경로 찾기를 위한 BFS
-- 트랜잭션 안전 배치 작업
-- 증분 업데이트를 위한 skip-unchanged 최적화
-- 콘텐츠 해시 추적
-
-**사용법 (Python API):**
-```python
-import mnemosyne_core
-
-# Wiki 작업
-markdown_files = mnemosyne_core.glob_markdown("/path/to/wiki")
-mnemosyne_core.rebuild_index("/path/to/wiki", entities)
-mnemosyne_core.write_entity_page("/path/to/wiki", entity_data)
-
-# Graph 쿼리
-query = mnemosyne_core.EntityQuery(search_term="auth", limit=100)
-results = mnemosyne_core.query_entities("/path/to/graph.db", query)
-
-path = mnemosyne_core.find_path("/path/to/graph.db", "EntityA", "EntityB")
-stats = mnemosyne_core.get_stats("/path/to/graph.db")
-
-# Database 작업
-batch_result = mnemosyne_core.batch_insert_entities("/path/to/db.db", entities)
-query_result = mnemosyne_core.execute_query("/path/to/db.db", "SELECT * FROM entities", None)
-```
-
-**소스에서 빌드:**
-```bash
-# 복제 및 빌드
-git clone https://github.com/tipsy-kereru/mnemosyne.git
-cd mnemosyne/mnemosyne-core
-
-# 릴리즈 wheel 빌드
-maturin build --release
-
-# 로컬 설치
-pip install target/wheels/mnemosyne_core-*.whl
-```
+[코어 가이드](docs/RUST_CORE_GUIDE.ko.md) · [호환성 및 전환 기준](docs/EXPERIENCE_GOVERNANCE_ROADMAP.ko.md)
 
 ## 핵심 기능
 

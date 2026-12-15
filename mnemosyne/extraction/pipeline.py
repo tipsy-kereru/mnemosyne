@@ -298,52 +298,42 @@ class ExtractionPipeline:
         started_at = utc_now_iso()
         domain = self.router.domain
 
-        # 1. Discover files
-        all_files = self._discover_files()
-        filtered = self.router.filter_files(all_files)
+        from mnemosyne.ingest.documents import snapshot
+
+        filtered = self._discover_files()
         files_discovered = len(filtered)
-
-        # 2. Incremental: compute hashes and skip unchanged
-        # Files that cannot be read for hashing are tracked separately.
-        unreadable: List[Path] = []
+        files_skipped = 0
+        unreadable = 0
         hashes: Dict[Path, str] = {}
-        for f in filtered:
-            try:
-                hashes[f] = content_hash(f.read_bytes())
-            except (PermissionError, OSError) as exc:
-                unreadable.append(f)
-                logger.warning("Cannot read %s for hashing: %s", f, exc)
-
         if self.incremental:
-            to_process = self.tracker.get_changed_files(
-                [f for f in filtered if f not in unreadable],
-                hashes,
-                domain,
-            )
-            files_skipped = files_discovered - len(to_process) - len(unreadable)
             self.tracker.cleanup_stale(filtered, domain)
-        else:
-            to_process = [f for f in filtered if f not in unreadable]
-            files_skipped = 0
 
-        # 3. Extract per file
         all_results: List[ExtractionResult] = []
         errors: List[ExtractionError] = []
         det_stats = LayerStats()
         sem_stats = LayerStats()
         syn_stats = LayerStats()
 
-        # Record unreadable files as errors.
-        for f in unreadable:
-            errors.append(ExtractionError(
-                file_path=str(f),
-                error_type="PermissionError",
-                error_message="Cannot read file for hashing",
-                layer="discovery",
-            ))
-
-        for file_path in to_process:
-            result = self._extract_file(file_path)
+        # Keep one code snapshot at a time; the tracker and parser must see identical bytes.
+        for file_path in filtered:
+            try:
+                if domain == "coding":
+                    digest, data = snapshot(file_path)
+                    hashes[file_path] = digest[:16]
+                else:
+                    data = None
+                    hashes[file_path] = content_hash(file_path.read_bytes())
+            except OSError as exc:
+                unreadable += 1
+                errors.append(ExtractionError(
+                    file_path=str(file_path), error_type=type(exc).__name__,
+                    error_message="Cannot read file for hashing", layer="discovery",
+                ))
+                continue
+            if self.incremental and not self.tracker.get_changed_files([file_path], hashes, domain):
+                files_skipped += 1
+                continue
+            result = self._extract_file(file_path, data)
             all_results.append(result)
             errors.extend(result.errors)
 
@@ -368,7 +358,7 @@ class ExtractionPipeline:
                 )
 
         files_failed = len([r for r in all_results if r.errors])
-        files_processed = len(to_process) - files_failed
+        files_processed = len(all_results) - files_failed
 
         # Merge and deduplicate entities across files.
         merged_entities, merged_relations = self._merge_results(all_results)
@@ -387,7 +377,7 @@ class ExtractionPipeline:
             if not result.errors:
                 p = Path(result.source)
                 entity_counts[p] = len(result.entities)
-        self.tracker.record_extraction(to_process, hashes, domain, entity_counts)
+        self.tracker.record_extraction(list(entity_counts), hashes, domain, entity_counts)
 
         completed_at = utc_now_iso()
 
@@ -402,7 +392,7 @@ class ExtractionPipeline:
             files_discovered=files_discovered,
             files_processed=files_processed,
             files_skipped=files_skipped,
-            files_failed=files_failed + len(unreadable),
+            files_failed=files_failed + unreadable,
             entities_extracted=total_entities,
             entities_stored=entities_stored,
             relations_extracted=total_relations,
@@ -420,17 +410,21 @@ class ExtractionPipeline:
     # -- File discovery -----------------------------------------------------
 
     def _discover_files(self) -> List[Path]:
-        """Return all regular files under *source* (recursively if directory)."""
+        """Discover only files supported by the selected domain."""
         source = self.source
+        if self.router.domain == "coding" and source.exists():
+            from mnemosyne.ingest.documents import collect_files
+
+            return collect_files(source, self.router.file_extensions, code=True)
         if source.is_file():
-            return [source]
+            return self.router.filter_files([source])
         if source.is_dir():
-            return sorted(f for f in source.rglob("*") if f.is_file())
+            return self.router.filter_files(sorted(f for f in source.rglob("*") if f.is_file()))
         return []
 
     # -- Per-file extraction ------------------------------------------------
 
-    def _extract_file(self, file_path: Path) -> ExtractionResult:
+    def _extract_file(self, file_path: Path, data: bytes | None = None) -> ExtractionResult:
         """Run configured extraction layers on a single file."""
         errors: List[ExtractionError] = []
         entities: List[Dict[str, Any]] = []
@@ -440,7 +434,7 @@ class ExtractionPipeline:
 
         # Layer 1: Deterministic
         try:
-            det_entities, det_rels = self._run_deterministic(file_path)
+            det_entities, det_rels = self._run_deterministic(file_path, data)
             for e in det_entities:
                 e["_layer"] = "deterministic"
             entities.extend(det_entities)
@@ -468,7 +462,7 @@ class ExtractionPipeline:
         # the file is additionally indexed via LongDocIndexer. Additive layer
         # on top of the existing deterministic/semantic flow.
         try:
-            longdoc_layer = self._maybe_index_longdoc(file_path)
+            longdoc_layer = self._maybe_index_longdoc(file_path, data)
             if longdoc_layer is not None:
                 layers_used.append(longdoc_layer)
         except Exception as exc:
@@ -534,16 +528,14 @@ class ExtractionPipeline:
             estimated_tokens=total_tokens,
         )
 
-    def _run_deterministic(
-        self, file_path: Path
-    ) -> tuple:
+    def _run_deterministic(self, file_path: Path, data: bytes | None) -> tuple:
         """Run deterministic extraction (TreeSitter or SpaCy)."""
         if self.router.deterministic_extractor == "tree_sitter":
-            return self._run_tree_sitter(file_path)
+            return self._run_tree_sitter(file_path, data)
         else:
             return self._run_spacy(file_path)
 
-    def _maybe_index_longdoc(self, file_path: Path) -> Optional[str]:
+    def _maybe_index_longdoc(self, file_path: Path, data: bytes | None = None) -> Optional[str]:
         """SPEC-LONGDOC-001 REQ-LD-007: index long docs via LongDocIndexer.
 
         Returns ``"longdoc"`` when the file was indexed, ``None`` when the
@@ -552,15 +544,16 @@ class ExtractionPipeline:
         in an ``ExtractionError(layer='longdoc')`` (REQ-LD-008 degraded).
         """
         try:
-            text = file_path.read_text(errors="ignore")
+            text = data.decode("utf-8", errors="ignore") if data is not None else file_path.read_text(errors="ignore")
         except (PermissionError, OSError):
             return None
 
         # Cheap token estimate matching longdoc.detector's heuristic.
-        estimated_tokens = int(len(text.split()) / 0.75) if text else 0
+        words = len(text.split())
+        estimated_tokens = int(words / 0.75)
         # Page estimate: 1 page per ~500 words for markdown/text; PDFs are
         # resolved exactly inside the splitter, so this is only a hint.
-        page_count = max(1, len(text.split()) // 500) if text else 0
+        page_count = max(1, words // 500) if text else 0
 
         if self.router.route(estimated_tokens=estimated_tokens, page_count=page_count) != "longdoc":
             return None
@@ -576,7 +569,7 @@ class ExtractionPipeline:
             domain=self.router.domain,
             raw_root=self.source,
         )
-        src_hash = content_hash(file_path.read_bytes())
+        src_hash = content_hash(data if data is not None else file_path.read_bytes())
         suffix = file_path.suffix.lower()
         if suffix == ".pdf":
             indexer.index_file(file_path, src_hash)
@@ -584,12 +577,13 @@ class ExtractionPipeline:
             indexer.index_text(text, src_hash, kind="markdown")
         return "longdoc"
 
-    def _run_tree_sitter(self, file_path: Path) -> tuple:
+    def _run_tree_sitter(self, file_path: Path, data: bytes | None) -> tuple:
         """Extract using TreeSitterExtractor."""
         parse_result = self.tree_sitter.extract_file_full(
             file_path,
             scope_id=self.scope_id,
             source_channel=self.source_channel,
+            content_bytes=data,
         )
         entities: List[Dict[str, Any]] = []
         for ce in parse_result.entities:
@@ -732,18 +726,18 @@ class ExtractionPipeline:
                 # Dedup check: upsert by (type, name, scope_id).
                 cursor = self.kg.conn.cursor()
                 existing = cursor.execute(
-                    "SELECT id, version FROM entities WHERE type=? AND name=? AND scope_id=?",
+                    "SELECT id FROM entities WHERE type=? AND name=? AND scope_id=? "
+                    "AND source_channel IS NOT 'work-slack'",
                     (ent_type, ent_name, self.scope_id),
                 ).fetchone()
 
                 if existing:
                     entity_id = existing[0]
-                    new_version = existing[1] + 1
-                    cursor.execute(
-                        "UPDATE entities SET properties=?, updated_at=?, version=? WHERE id=?",
-                        (json.dumps(full_props), now, new_version, entity_id),
-                    )
-                    self.kg.conn.commit()
+                    target = self.kg.get_entity(entity_id)
+                    if target is None:
+                        continue
+                    target.properties = full_props
+                    self.kg.update_entity(target)
                 else:
                     entity_id = str(uuid.uuid4())
                     kg_entity = Entity(

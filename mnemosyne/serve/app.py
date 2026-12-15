@@ -10,11 +10,11 @@ import logging
 import re
 import signal
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from mnemosyne.graph.knowledge_graph import KnowledgeGraph
-from mnemosyne.serve.handlers import APIError, Handlers, _row_to_entity_dict, _row_to_relation_dict
+from mnemosyne.serve.handlers import APIError, Handlers
 
 logger = logging.getLogger(__name__)
 
@@ -206,75 +206,10 @@ class _ThreadingAPIServer(ThreadingHTTPServer):
 
 
 class _ThreadSafeHandlers(Handlers):
-    """Handlers that route direct-SQL reads through the connection pool.
+    """Share the list visibility rules with MCP, but read through the thread-local pool."""
 
-    Under a :class:`~http.server.ThreadingHTTPServer` every request runs
-    in its own thread. The two read handlers below obtain a thread-local
-    read-only connection via :meth:`KnowledgeGraph.get_read_conn`
-    (``query_only=1``) so concurrent GETs never contend on the single
-    serialized write connection. Write endpoints (POST/PUT/DELETE) keep
-    using the KG's write path (``kg.conn`` / KG mutator methods), which
-    SQLite serializes safely under WAL mode.
-
-    Reads implemented as KG methods (get_entity, search, query,
-    list_projects, ...) still resolve through the shared write connection;
-    WAL mode guarantees those readers never block the writer and vice
-    versa, so they remain safe. Only the handlers that issue raw SELECTs
-    against ``self.kg.conn`` are overridden here to use the pool.
-    """
-
-    def list_entities(
-        self, params: Dict[str, str]
-    ) -> Tuple[int, Dict[str, Any]]:
-        conn = self.kg.get_read_conn()
-        conditions: List[str] = []
-        sql_params: List[Any] = []
-
-        entity_type = params.get("type")
-        scope_id = params.get("scope_id")
-        if entity_type:
-            conditions.append("type = ?")
-            sql_params.append(entity_type)
-        if scope_id:
-            conditions.append("scope_id = ?")
-            sql_params.append(scope_id)
-
-        where = " AND ".join(conditions) if conditions else "1=1"
-        rows = conn.execute(
-            f"SELECT * FROM entities WHERE {where}", sql_params
-        ).fetchall()
-
-        entities = [_row_to_entity_dict(r) for r in rows]
-        return 200, {"entities": entities, "count": len(entities)}
-
-    def list_relations(
-        self, params: Dict[str, str]
-    ) -> Tuple[int, Dict[str, Any]]:
-        conn = self.kg.get_read_conn()
-
-        source_id = params.get("source")
-        target_id = params.get("target")
-        rel_type = params.get("type")
-
-        conditions: List[str] = []
-        sql_params: List[Any] = []
-        if source_id:
-            conditions.append("source_id = ?")
-            sql_params.append(source_id)
-        if target_id:
-            conditions.append("target_id = ?")
-            sql_params.append(target_id)
-        if rel_type:
-            conditions.append("relation_type = ?")
-            sql_params.append(rel_type)
-
-        where = " AND ".join(conditions) if conditions else "1=1"
-        rows = conn.execute(
-            f"SELECT * FROM relations WHERE {where}", sql_params
-        ).fetchall()
-
-        relations = [_row_to_relation_dict(r) for r in rows]
-        return 200, {"relations": relations, "count": len(relations)}
+    def _list_connection(self):
+        return self.kg.get_read_conn()
 
 
 def create_server(

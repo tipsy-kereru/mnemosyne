@@ -45,7 +45,12 @@ be group/world writable. Resolution for `(effective_caller, app_project)`:
 | Config missing / invalid | `unauthorized` / `provider_config_missing` / `provider_config_invalid` |
 | Exactly one active scope (a revoked grant plus an active replacement is a rotation) | proceeds |
 
-All denials happen before the store is opened.
+Grant denials happen before the store is opened. The optional Rust resolver and the Python
+resolver match caller, project and scope IDs literally, without search-term normalization.
+They use all active grant IDs for the one scope, sorted for stable freshness tokens. A denial
+is final; it never triggers a retry on the other backend. After opening the read-only snapshot,
+a missing, duplicate or isolated scope returns `unavailable` / `scope_unavailable` rather than an
+empty success. The grant does not authorize writes to the knowledge graph.
 
 ## Exact-scope retrieval
 

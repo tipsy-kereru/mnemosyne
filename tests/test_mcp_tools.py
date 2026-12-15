@@ -382,6 +382,14 @@ class TestZeroCostRead:
 # ============================================================================
 
 class TestScopeFiltering:
+    def test_list_excludes_isolated_entities_even_with_explicit_scope(self, ctx):
+        from mnemosyne.graph.knowledge_graph import Entity
+
+        for key, channel in (("visible", "slack"), ("private", "work-slack")):
+            ctx.kg.add_entity(Entity(key, "note", key, {}, "", ""), "project", channel)
+        result = invoke_tool(ctx, "mnemosyne_list_entities", {"scope_id": "project"})
+        assert [row["id"] for row in result["entities"]] == ["visible"]
+
     def test_query_with_scope_filters_results(self, ctx):
         """AC9: scope params on mnemosyne_query filter results."""
         # Entity in scope "proj-a"

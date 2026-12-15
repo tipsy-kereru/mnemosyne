@@ -17,6 +17,7 @@ from mnemosyne.cli import main as cli_main
 from mnemosyne.evidence import evidence_freshness, search_evidence
 from mnemosyne.evidence import search as search_mod
 from mnemosyne.evidence import store as store_mod
+from mnemosyne.experience import execute
 from mnemosyne.graph.knowledge_graph import KnowledgeGraph
 from mnemosyne.graph.lifecycle import LifecycleStore
 from tests.evidence.helpers import (
@@ -380,6 +381,49 @@ def test_unavailable_scope_is_distinct_from_no_matches(world):
     _cfg = write_config(world.config, world.db, [grant("ghost", "scope-does-not-exist")])
     response = run(world, "ghost")
     assert (response["status"], response["reason"]) == ("unavailable", "scope_unavailable")
+
+
+def test_isolated_scope_is_unavailable_even_with_an_active_grant(world):
+    kg = KnowledgeGraph(str(world.db))
+    try:
+        scope = kg.create_scope("project", "private", source_channel="work-slack")
+        put(kg, "ordinary", "budget", scope.id)
+    finally:
+        kg.close()
+    _config(world, [grant("app", scope.id)])
+    before = tree_state(world.root)
+    for result in (run(world, "app"), fresh(world, "app"),
+                   execute(world.config, "record", {
+                       "app_project": "app", "task_id": "task", "segment_id": "one",
+                       "role": "tester", "event_type": "note", "brief": "budget",
+                   })):
+        assert (result["status"], result["reason"]) == ("unavailable", "scope_unavailable")
+    assert tree_state(world.root) == before
+
+
+def test_scope_identity_is_exact_even_on_a_legacy_nocase_store(tmp_path):
+    db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.executescript("""
+            CREATE TABLE scopes (id TEXT COLLATE NOCASE);
+            INSERT INTO scopes VALUES ('Alpha');
+            CREATE TABLE entities (id TEXT, type TEXT, name TEXT, properties TEXT,
+                version INTEGER, updated_at TEXT, scope_id TEXT COLLATE NOCASE, source_channel TEXT);
+            INSERT INTO entities VALUES ('visible','note','budget','{}',1,'','Alpha',NULL),
+                                        ('foreign','note','budget','{}',1,'','alpha',NULL);
+        """)
+    finally:
+        conn.close()
+    config = write_config(tmp_path / "config.json", db, [grant("app", "Alpha"), grant("other", "alpha")])
+    assert ids(search_evidence(config, {"app_project": "app", "query": "budget"})) == {"visible"}
+    assert evidence_freshness(config, {"app_project": "other"})["reason"] == "scope_unavailable"
+
+
+def test_invalid_unicode_cannot_cross_the_grant_boundary(world, no_store_access):
+    assert run(world, "\ud800")["status"] == "invalid_request"
+    _config(world, [grant("app", "\ud800")])
+    assert run(world, "app")["reason"] == "provider_config_invalid"
 
 
 def test_existing_scope_without_rows_is_no_matches(world):

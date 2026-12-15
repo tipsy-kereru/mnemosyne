@@ -1,6 +1,7 @@
 """Focused tests for the local Obsidian vault boundary."""
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -35,7 +36,8 @@ def test_sync_skips_obsidian_metadata_and_generated_wiki(tmp_path):
     (vault / "_MnemosyneWiki" / "generated.md").write_text("generated", encoding="utf-8")
     (vault / "_private-export" / "ignored.md").write_text("ignored", encoding="utf-8")
 
-    stats = sync_vault(_config(vault, tmp_path, exclude_dirs=("_private-export",)))
+    with patch("mnemosyne.ingest.llm_extractor.LLMBridge.extract", return_value={"nodes": [], "edges": []}):
+        stats = sync_vault(_config(vault, tmp_path, exclude_dirs=("_private-export",)))
 
     assert stats.total == 1
     assert stats.new_files == 1
@@ -72,9 +74,10 @@ def test_sync_file_uses_same_boundary_as_vault_sync(tmp_path):
     note = vault / "Notes" / "current.md"
     note.write_text("# Current\nSynthetic note", encoding="utf-8")
 
-    result = sync_file(_config(vault, tmp_path), note)
+    with patch("mnemosyne.ingest.llm_extractor.LLMBridge.extract", return_value={"nodes": [], "edges": []}):
+        result = sync_file(_config(vault, tmp_path), note)
 
-    assert result.source.endswith("/Notes/current.md")
+    assert Path(result.source) == note
     assert result.skipped is False
     with pytest.raises(ObsidianSyncError, match="inside the Obsidian vault"):
         sync_file(_config(vault, tmp_path), tmp_path / "outside.md")

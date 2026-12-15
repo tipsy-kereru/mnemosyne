@@ -1,0 +1,9 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+# Python wheels use the interpreter's SQLite API; standalone Cargo builds and
+# Rust-only tests have no Python connection and use the bundled library.
+[tool.maturin]
+no-default-features = true
+features = ["host-sqlite"]

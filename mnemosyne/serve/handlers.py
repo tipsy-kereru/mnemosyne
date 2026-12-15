@@ -11,7 +11,9 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from mnemosyne.graph.knowledge_graph import Entity, KnowledgeGraph, Relation
+from mnemosyne.graph.knowledge_graph import (
+    Entity, KnowledgeGraph, Relation, _ISOLATION_PARAMS, _isolation_clause,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,15 +58,17 @@ class Handlers:
 
     # -- Entities ------------------------------------------------------------
 
+    def _list_connection(self):
+        return self.kg.conn
+
     def list_entities(
         self, params: Dict[str, str]
     ) -> Tuple[int, Dict[str, Any]]:
         entity_type = params.get("type")
         scope_id = params.get("scope_id")
 
-        cursor = self.kg.conn.cursor()
-        conditions: List[str] = []
-        sql_params: List[Any] = []
+        conditions = [_isolation_clause()]
+        sql_params: List[Any] = list(_ISOLATION_PARAMS)
 
         if entity_type:
             conditions.append("type = ?")
@@ -73,10 +77,10 @@ class Handlers:
             conditions.append("scope_id = ?")
             sql_params.append(scope_id)
 
-        where = " AND ".join(conditions) if conditions else "1=1"
-        rows = cursor.execute(
+        where = " AND ".join(conditions)
+        rows = self._list_connection().execute(
             f"SELECT * FROM entities WHERE {where}", sql_params
-        ).fetchall()
+        )
 
         entities = [_row_to_entity_dict(r) for r in rows]
         return 200, {"entities": entities, "count": len(entities)}
@@ -153,24 +157,18 @@ class Handlers:
         target_id = params.get("target")
         rel_type = params.get("type")
 
-        cursor = self.kg.conn.cursor()
-        conditions: List[str] = []
-        sql_params: List[Any] = []
-
-        if source_id:
-            conditions.append("source_id = ?")
-            sql_params.append(source_id)
-        if target_id:
-            conditions.append("target_id = ?")
-            sql_params.append(target_id)
-        if rel_type:
-            conditions.append("relation_type = ?")
-            sql_params.append(rel_type)
-
-        where = " AND ".join(conditions) if conditions else "1=1"
-        rows = cursor.execute(
-            f"SELECT * FROM relations WHERE {where}", sql_params
-        ).fetchall()
+        visible, sql_params = self.kg._visible_relations({})
+        for column, value in (("source_id", source_id), ("target_id", target_id), ("relation_type", rel_type)):
+            if value:
+                visible += f" AND r.{column} = ?"
+                sql_params.append(value)
+        scope_id = params.get("scope_id")
+        if scope_id:
+            visible += " AND r.scope_id = ? AND s.scope_id = ? AND t.scope_id = ?"
+            sql_params.extend([scope_id] * 3)
+        rows = self._list_connection().execute(
+            f"SELECT r.* {visible} ORDER BY r.rowid", sql_params
+        )
 
         relations = [_row_to_relation_dict(r) for r in rows]
         return 200, {"relations": relations, "count": len(relations)}

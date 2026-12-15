@@ -1108,7 +1108,6 @@ version = "0.15.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
-    { name = "networkx" },
     { name = "python-dateutil" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
@@ -1119,6 +1118,7 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "gliner" },
+    { name = "networkx" },
     { name = "spacy" },
     { name = "torch" },
     { name = "transformers" },
@@ -1143,6 +1143,9 @@ ingest = [
     { name = "httpx" },
     { name = "requests" },
 ]
+networkx = [
+    { name = "networkx" },
+]
 semantic = [
     { name = "gliner" },
     { name = "torch" },
@@ -1152,6 +1155,7 @@ semantic = [
 [package.dev-dependencies]
 dev = [
     { name = "anthropic" },
+    { name = "networkx" },
     { name = "openai" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -1173,8 +1177,8 @@ requires-dist = [
     { name = "gliner", marker = "extra == 'semantic'", specifier = ">=0.2.0" },
     { name = "httpx", marker = "extra == 'ingest'", specifier = ">=0.27.0" },
     { name = "mcp", specifier = ">=1.27.2,<2" },
-    { name = "mnemosyne-kg", extras = ["deterministic", "semantic"], marker = "extra == 'all'" },
-    { name = "networkx", specifier = ">=3.2.1" },
+    { name = "mnemosyne-kg", extras = ["deterministic", "semantic", "networkx"], marker = "extra == 'all'" },
+    { name = "networkx", marker = "extra == 'networkx'", specifier = ">=3.2.1" },
     { name = "python-dateutil", specifier = ">=2.8.2" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "pyyaml", specifier = ">=6.0.1" },
@@ -1191,11 +1195,12 @@ requires-dist = [
     { name = "tree-sitter-rust", marker = "extra == 'deterministic'", specifier = ">=0.21.0" },
     { name = "tree-sitter-typescript", marker = "extra == 'deterministic'", specifier = ">=0.21.0" },
 ]
-provides-extras = ["deterministic", "semantic", "ingest", "all"]
+provides-extras = ["deterministic", "semantic", "ingest", "networkx", "all"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "anthropic", specifier = ">=0.40.0" },
+    { name = "networkx", specifier = ">=3.2.1" },
     { name = "openai", specifier = ">=1.0.0" },
     { name = "pytest", specifier = ">=7.4.0" },
     { name = "pytest-cov", specifier = ">=4.1.0" },

@@ -13,7 +13,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from mnemosyne.ingest.documents import collect_files, snapshot
 from mnemosyne.ingest.llm_extractor import (
+    MARKDOWN_EXTENSIONS,
+    SUPPORTED_EXTENSIONS,
     IngestEntity,
     LLMExtractor,
     ParsedIngestResult,
@@ -30,7 +33,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-_HIDDEN_PREFIXES: tuple[str, ...] = (".",)
+def is_generated_wiki(path: Path, data: bytes) -> bool:
+    return (
+        path.suffix.lower() in MARKDOWN_EXTENSIONS
+        and b"<!-- MNEMOSYNE:GENERATED:START -->" in data
+    )
 
 
 @dataclass
@@ -103,6 +110,8 @@ class Ingester:
             results = self._add_directory(path, domain, effective_scope, source_channel)
             return self._merge_results(target, results)
         if path.is_file():
+            if is_supported_file(path) and not collect_files(path, SUPPORTED_EXTENSIONS):
+                return IngestResult(source=target, skipped=True, skip_reason="hidden or linked file")
             return self._add_file(path, domain, effective_scope, source_channel)
 
         return IngestResult(
@@ -197,6 +206,8 @@ class Ingester:
         domain: str,
         scope_id: Optional[str],
         source_channel: str,
+        *,
+        file_snapshot: tuple[str, bytes] | None = None,
     ) -> IngestResult:
         result = IngestResult(source=str(path), raw_path=path)
 
@@ -205,37 +216,42 @@ class Ingester:
             result.skip_reason = f"unsupported extension: {path.suffix}"
             return result
 
-        # For wiki markdown files, read frontmatter to get scope_id
-        effective_scope = scope_id
-        if path.suffix in {".md", ".markdown"}:
+        if file_snapshot is None:
             try:
-                content = path.read_text(encoding="utf-8")
-                frontmatter = self._parse_frontmatter(content)
-                # If frontmatter has scope_id and no explicit scope_id was provided,
-                # use the frontmatter scope_id to preserve original scope
-                if frontmatter.get("scope_id") and scope_id is None:
-                    effective_scope = frontmatter["scope_id"]
-            except OSError:
-                pass  # Fall back to default scope_id
+                content_hash, data = snapshot(path)
+            except OSError as exc:
+                result.errors.append(f"read failed: {exc}")
+                return result
 
-        try:
-            content_hash = self._hash_file(path)
-        except OSError as exc:
-            result.errors.append(f"hash failed: {exc}")
-            return result
+            if is_generated_wiki(path, data):
+                result.skipped = True
+                result.skip_reason = "generated wiki page"
+                return result
+            if not self.dry_run and self._is_unchanged(path, content_hash):
+                result.skipped = True
+                result.skip_reason = "unchanged since last ingest"
+                return result
+        else:
+            # Updater already filtered generated pages and compared the cache.
+            content_hash, data = file_snapshot
 
-        if not self.dry_run and self._is_unchanged(path, content_hash):
-            result.skipped = True
-            result.skip_reason = "unchanged since last ingest"
-            return result
+        # Preserve read_text's universal newline handling without reopening the file.
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        effective_scope = scope_id
+        if scope_id is None and path.suffix.lower() in MARKDOWN_EXTENSIONS:
+            effective_scope = self._parse_frontmatter(text).get("scope_id") or None
 
         chosen_domain = "coding" if is_code_file(path) else domain
-        parsed = self._get_extractor().extract_file(
-            path,
+        parsed = self._get_extractor().extract_text(
+            text,
+            source_file=str(path),
             domain=chosen_domain,
             scope_id=effective_scope,
             source_channel=source_channel,
         )
+        if parsed.error:
+            result.errors.append(parsed.error)
+            return result
 
         if self.dry_run:
             result.entities_added = len(parsed.entities)
@@ -254,6 +270,7 @@ class Ingester:
             raw_path=path,
             original_source=result.source,
             content_hash=content_hash,
+            source_text=text if self.include_wiki_excerpts else None,
         )
 
         self._record_hash(path, content_hash)
@@ -267,7 +284,8 @@ class Ingester:
         source_channel: str,
     ) -> list[IngestResult]:
         results: list[IngestResult] = []
-        for file_path in self._iter_files(path):
+        excluded = (self.wiki_root,) if self.wiki_root else ()
+        for file_path in collect_files(path, SUPPORTED_EXTENSIONS, excluded):
             try:
                 results.append(
                     self._add_file(file_path, domain, scope_id, source_channel)
@@ -294,6 +312,9 @@ class Ingester:
             scope_id=scope_id,
             source_channel=source_channel,
         )
+        if parsed.error:
+            result.errors.append(parsed.error)
+            return result
 
         if self.dry_run:
             result.entities_added = len(parsed.entities)
@@ -360,6 +381,8 @@ class Ingester:
                 added_entities += 1
                 existing_ids.add(ie.id)
             except sqlite3.IntegrityError as exc:
+                if kg.get_entity(ie.id) is None:
+                    raise
                 logger.debug("Duplicate entity %s: %s", ie.id, exc)
                 existing_ids.add(ie.id)
 
@@ -383,23 +406,23 @@ class Ingester:
                 },
                 created_at=now,
             )
-            try:
-                get_relation = getattr(kg, "get_relation", None)
-                existing_relation = get_relation(rid) if callable(get_relation) else None
-                if getattr(existing_relation, "id", None) != rid:
-                    existing_relation = None
-                if existing_relation is None:
+            get_relation = getattr(kg, "get_relation", None)
+            existing_relation = get_relation(rid) if callable(get_relation) else None
+            if getattr(existing_relation, "id", None) != rid:
+                try:
                     kg.add_relation(
                         relation, scope_id=scope_id, source_channel=source_channel
                     )
                     added_relations += 1
-                else:
-                    relation.properties = self._merge_relation_properties(
-                        existing_relation.properties, relation.properties
-                    )
-                    kg.update_relation(relation, source_channel=source_channel)
-            except sqlite3.IntegrityError as exc:
-                logger.debug("Duplicate relation %s: %s", rid, exc)
+                except sqlite3.IntegrityError as exc:
+                    if not callable(get_relation) or get_relation(rid) is None:
+                        raise
+                    logger.debug("Duplicate relation %s: %s", rid, exc)
+            else:
+                relation.properties = self._merge_relation_properties(
+                    existing_relation.properties, relation.properties
+                )
+                kg.update_relation(relation, source_channel=source_channel)
 
         return added_entities, added_relations
 
@@ -480,30 +503,6 @@ class Ingester:
             merged[key] = value
         return merged
 
-    @staticmethod
-    def _iter_files(root: Path) -> list[Path]:
-        results: list[Path] = []
-        for child in sorted(root.rglob("*")):
-            if not child.is_file():
-                continue
-            # Skip hidden directories
-            if any(
-                part.startswith(_HIDDEN_PREFIXES) for part in child.relative_to(root).parts
-            ):
-                continue
-            if not is_supported_file(child):
-                continue
-            results.append(child)
-        return results
-
-    @staticmethod
-    def _hash_file(path: Path) -> str:
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-        return h.hexdigest()
-
     def _is_unchanged(self, path: Path, content_hash: str) -> bool:
         kg = self._get_kg()
         self._ensure_cache_table(kg.conn)
@@ -566,6 +565,7 @@ class Ingester:
         raw_path: Optional[Path],
         original_source: Optional[str] = None,
         content_hash: Optional[str] = None,
+        source_text: Optional[str] = None,
     ) -> list[Path]:
         """Update the Markdown LLM Wiki when a wiki root was configured."""
         if self.wiki_root is None or self.dry_run:
@@ -588,6 +588,7 @@ class Ingester:
             raw_path=raw_path,
             original_source=original_source,
             content_hash=content_hash,
+            source_text=source_text,
         )
         return update.paths
 
