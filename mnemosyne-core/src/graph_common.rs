@@ -1,7 +1,6 @@
 //! Visibility, search and traversal shared by both SQLite entry points.
-use petgraph::Direction::{Incoming, Outgoing};
-use rusqlite::Connection;
-use std::collections::HashMap;
+use rusqlite::{params_from_iter, Connection, OptionalExtension, Result as SqlResult};
+use std::collections::{HashMap, HashSet, VecDeque};
 use unicode_normalization::UnicodeNormalization;
 
 /// Match Python Path.resolve() for database, project and document fingerprints.
@@ -94,55 +93,84 @@ pub(crate) fn search_values(term: &str, ranked: bool) -> Vec<String> {
     }
 }
 
-// NetworkX shortest_path expands the smaller frontier, breaking ties forward.
-pub(crate) fn bfs_path(
-    start: i64,
-    goal: i64,
-    mut expand: impl FnMut(i64, petgraph::Direction, &mut Vec<i64>) -> rusqlite::Result<()>,
-) -> rusqlite::Result<Option<Vec<i64>>> {
-    if start == goal {
-        return Ok(Some(vec![start]));
+/// Resolve an exact visible ID first, otherwise all visible names in stable order.
+pub(crate) fn path_nodes(
+    conn: &Connection,
+    token: &str,
+    (filter, params): (&str, &[&str]),
+) -> SqlResult<Vec<i64>> {
+    let bindings = || params_from_iter(std::iter::once(token).chain(params.iter().copied()));
+    let mut by_id = conn.prepare_cached(&format!(
+        "SELECT e.rowid FROM entities e WHERE e.id=? AND {filter}"
+    ))?;
+    if let Some(id) = by_id.query_row(bindings(), |row| row.get(0)).optional()? {
+        return Ok(vec![id]);
     }
-    let mut neighbors = Vec::new();
-    let mut forward = vec![start];
-    let mut reverse = vec![goal];
-    let mut pred = HashMap::from([(start, start)]);
-    let mut succ = HashMap::from([(goal, goal)]);
-    let mut next = Vec::new();
-    let meeting = 'search: loop {
-        if forward.is_empty() || reverse.is_empty() {
-            return Ok(None);
+    let mut names = conn.prepare_cached(&format!(
+        "SELECT e.rowid FROM entities e WHERE e.name=? AND {filter} ORDER BY e.id"
+    ))?;
+    let rows = names.query_map(bindings(), |row| row.get(0))?;
+    rows.collect()
+}
+
+/// The caller holds the snapshot. Expand only the indexed outgoing edges of
+/// reached nodes; keep the first visible edge to each neighbor in relation ID order.
+pub(crate) fn bfs_path(
+    conn: &Connection,
+    starts: Vec<i64>,
+    targets: Vec<i64>,
+    (nodes, node_params): (&str, &[&str]),
+    (edges, edge_params): (&str, &[&str]),
+) -> SqlResult<(Vec<String>, Vec<String>)> {
+    let mut ids = conn.prepare_cached("SELECT id FROM entities WHERE rowid=?")?;
+    let targets: HashSet<_> = targets.into_iter().collect();
+    for start in &starts {
+        if targets.contains(start) {
+            return Ok((vec![ids.query_row([start], |row| row.get(0))?], Vec::new()));
         }
-        let (frontier, seen, other, direction) = if forward.len() <= reverse.len() {
-            (&mut forward, &mut pred, &succ, Outgoing)
-        } else {
-            (&mut reverse, &mut succ, &pred, Incoming)
+    }
+
+    let mut neighbors = conn.prepare_cached(&format!(
+        "SELECT e.rowid, r.rowid FROM relations r JOIN entities e ON e.id=r.target_id
+         WHERE r.source_id=(SELECT id FROM entities WHERE rowid=?) AND {edges} AND {nodes}
+         ORDER BY r.id"
+    ))?;
+    for (i, value) in edge_params.iter().chain(node_params).enumerate() {
+        neighbors.raw_bind_parameter(i + 2, value)?;
+    }
+    let mut parent: HashMap<_, _> = starts.iter().map(|&id| (id, (id, 0))).collect();
+    let mut queue = VecDeque::from(starts);
+    let mut found = 'search: loop {
+        let Some(node) = queue.pop_front() else {
+            return Ok((Vec::new(), Vec::new()));
         };
-        for node in frontier.drain(..) {
-            expand(node, direction, &mut neighbors)?;
-            for neighbor in neighbors.drain(..) {
-                if let std::collections::hash_map::Entry::Vacant(entry) = seen.entry(neighbor) {
-                    entry.insert(node);
-                    next.push(neighbor);
+        neighbors.raw_bind_parameter(1, node)?;
+        let mut rows = neighbors.raw_query();
+        while let Some(row) = rows.next()? {
+            let next = row.get::<_, i64>(0)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = parent.entry(next) {
+                entry.insert((node, row.get::<_, i64>(1)?));
+                if targets.contains(&next) {
+                    break 'search next;
                 }
-                if other.contains_key(&neighbor) {
-                    break 'search neighbor;
-                }
+                queue.push_back(next);
             }
         }
-        std::mem::swap(frontier, &mut next);
     };
-    let mut path = vec![meeting];
-    let mut node = meeting;
-    while node != start {
-        node = pred[&node];
-        path.push(node);
+
+    let mut labels = conn.prepare_cached("SELECT relation_type FROM relations WHERE rowid=?")?;
+    let mut path = Vec::new();
+    let mut kinds = Vec::new();
+    loop {
+        path.push(ids.query_row([found], |row| row.get(0))?);
+        let (prev, edge) = parent[&found];
+        if prev == found {
+            break;
+        }
+        kinds.push(labels.query_row([edge], |row| row.get(0))?);
+        found = prev;
     }
     path.reverse();
-    node = meeting;
-    while node != goal {
-        node = succ[&node];
-        path.push(node);
-    }
-    Ok(Some(path))
+    kinds.reverse();
+    Ok((path, kinds))
 }

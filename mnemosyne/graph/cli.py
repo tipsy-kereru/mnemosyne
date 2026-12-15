@@ -50,8 +50,6 @@ def main(argv=None, *, project_hash=None):
     parser.add_argument("--query", help="Query expression (see syntax below)")
     parser.add_argument("--stats", action="store_true", help="Show graph statistics as JSON")
     parser.add_argument("--db-path", help="Knowledge graph database path")
-    # Exact scope id resolved by `mnemosyne graph query` auto-detection.
-    parser.add_argument("--scope-id", help=argparse.SUPPRESS)
     parser.add_argument(
         "--examples", action="store_true",
         help="Show query syntax and examples",
@@ -71,7 +69,18 @@ def main(argv=None, *, project_hash=None):
         if args.stats:
             print(json.dumps(kg.get_stats(), indent=2))
         elif args.query:
-            result = kg.query(args.query, project_hash=project_hash) if project_hash else kg.query(args.query)
+            scope_id = None
+            if project_hash:
+                project = kg.get_project_by_hash(project_hash)
+                if project is not None:
+                    scope_id = project["scope_id"]
+                    if not scope_id:
+                        raise SystemExit(
+                            f"error: project '{project['project_name']}' is registered without "
+                            f"a scope in {kg.db_path}. Pass --project NAME to choose a scope "
+                            "or --global to search all projects."
+                        )
+            result = kg.query(args.query, scope_id=scope_id)
             print(json.dumps(result, indent=2, default=str))
             if result.get("error") == "slack_isolated":
                 return 2

@@ -119,6 +119,8 @@ class TestGraphGroupDispatch:
             foreign = custom_kg.register_project("0" * 64, "service", str(tmp_path / "other"))
             local = custom_kg.register_project(project_hash, "service", str(root))
             beta = custom_kg.create_scope("project", "Beta").id
+            topic = custom_kg.create_scope("topic", "Review", parent_id=beta).id
+            custom_kg.create_scope("session", "Today", parent_id=topic)
             for entity_id, name, scope_id in (
                 ("foreign", "entry", foreign), ("local", "entry", local), ("beta_x", "x", beta),
             ):
@@ -138,6 +140,9 @@ class TestGraphGroupDispatch:
         assert run("path:entry,entry")["path"] == ["local"]
         # An explicit scope in any key case is not narrowed by the detected one.
         assert run("path:x,x@PROJECT:Beta")["path"] == ["beta_x"]
+        assert run("path:x,x@ToPiC:Review")["path"] == ["beta_x"]
+        assert run("path:x,x@Session:Today")["path"] == ["beta_x"]
+        assert run(f"path:x,x@scope_id:{beta}")["error"] == "Entity not found"
         assert run("path:x,x")["error"] == "Entity not found"
 
         # A registration without a usable scope stops instead of going global.
@@ -154,6 +159,8 @@ class TestGraphGroupDispatch:
             # Names the queried DB; suggests no commands that would change the default one.
             assert custom_db in str(stopped.value)
             assert "unregister" not in str(stopped.value)
+            assert "--project NAME" in str(stopped.value) and "--global" in str(stopped.value)
+            assert run("path:x,x", "--project", "Beta")["path"] == ["beta_x"]
             assert run("path:x,x", "--global")["path"] == ["beta_x"]
 
         # A directory that is not registered at all stays unscoped.

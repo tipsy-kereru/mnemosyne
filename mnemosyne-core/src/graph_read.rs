@@ -1,7 +1,7 @@
 //! SQL shared by the host SQLite callback and the standalone read-only CLI.
-use crate::graph_common::{bfs_path, fts_search_ready, VISIBLE_ENTITY, VISIBLE_RELATIONS};
-use petgraph::{unionfind::UnionFind, Direction};
-use rusqlite::{params_from_iter, Connection, OptionalExtension, Result as SqlResult};
+use crate::graph_common::{bfs_path, fts_search_ready, path_nodes, VISIBLE_ENTITY, VISIBLE_RELATIONS};
+use petgraph::unionfind::UnionFind;
+use rusqlite::{params_from_iter, Connection, Result as SqlResult};
 use std::collections::{HashMap, HashSet};
 
 // Keep nullable legacy channels and full SQLite versions. Python decodes the
@@ -191,7 +191,7 @@ fn entities(conn: &Connection, filters: &Filters, op: &str, args: &[String]) -> 
         }
         ("entity", [kind, name]) | ("wildcard", [kind, name]) => {
             sql.push_str(if op == "wildcard" {
-                " AND e.type=? AND e.name LIKE ?"
+                " AND e.type=? AND e.name LIKE ? ESCAPE '\\'"
             } else {
                 " AND e.type=? AND e.name=?"
             });
@@ -263,83 +263,19 @@ fn relations(
 }
 
 fn path(conn: &Connection, filters: &Filters, start: &str, end: &str) -> SqlResult<Output> {
-    let mut sql = format!("SELECT e.rowid FROM entities e WHERE e.name=? AND {VISIBLE_ENTITY}");
+    let mut node_filter = String::from(VISIBLE_ENTITY);
     let mut node_params = Vec::new();
-    filters.append(&mut sql, &mut node_params, "e", false);
-    sql.push_str(" ORDER BY e.rowid LIMIT 1");
-    let mut names = conn.prepare_cached(&sql)?;
-    let mut lookup = |name: &str| {
-        names
-            .query_row(
-                params_from_iter(std::iter::once(name).chain(node_params.iter().copied())),
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-    };
-    let (Some(start), Some(end)) = (lookup(start)?, lookup(end)?) else {
+    filters.append(&mut node_filter, &mut node_params, "e", false);
+    let nodes = (node_filter.as_str(), node_params.as_slice());
+    let starts = path_nodes(conn, start, nodes)?;
+    let targets = path_nodes(conn, end, nodes)?;
+    if starts.is_empty() || targets.is_empty() {
         return Ok(Output::Missing);
-    };
-    let mut edge_filter = String::from("r.source_channel IS NOT 'work-slack'");
-    let mut params = Vec::new();
-    filters.append(&mut edge_filter, &mut params, "r", false);
-    let edge_params = params.len();
-    let mut next_filter = String::from(VISIBLE_ENTITY);
-    filters.append(&mut next_filter, &mut params, "e", false);
-    // The current endpoint was already checked. Check the next one before
-    // offering it to BFS, including on the reverse frontier.
-    let neighbors = |here: &str, next: &str| {
-        conn.prepare_cached(&format!(
-        "SELECT e.rowid FROM relations r JOIN entities e ON e.id=r.{next}
-         WHERE r.{here}=(SELECT id FROM entities WHERE rowid=?) AND {edge_filter} AND {next_filter} ORDER BY r.rowid"))
-    };
-    let mut forward = neighbors("source_id", "target_id")?;
-    let mut reverse = neighbors("target_id", "source_id")?;
-    for stmt in [&mut forward, &mut reverse] {
-        for (i, value) in params.iter().enumerate() {
-            stmt.raw_bind_parameter(i + 2, value)?;
-        }
     }
-    let Some(nodes) = bfs_path(start, end, |node, direction, out| {
-        let stmt = if direction == Direction::Outgoing {
-            &mut forward
-        } else {
-            &mut reverse
-        };
-        stmt.raw_bind_parameter(1, node)?;
-        let mut rows = stmt.raw_query();
-        while let Some(row) = rows.next()? {
-            out.push(row.get(0)?);
-        }
-        Ok(())
-    })?
-    else {
-        return Ok(Output::Path(Vec::new(), Vec::new()));
-    };
-    let mut ids = conn.prepare_cached("SELECT id FROM entities WHERE rowid=?")?;
-    let path = nodes
-        .into_iter()
-        .map(|n| ids.query_row([n], |row| row.get::<_, String>(0)))
-        .collect::<SqlResult<Vec<_>>>()?;
-    // Parallel edges retain their first neighbor position but the last visible label.
-    let mut labels = conn.prepare_cached(&format!(
-        "SELECT relation_type FROM relations r
-        WHERE r.source_id=?1 AND r.target_id=?2
-          AND substr(CAST(r.target_id AS BLOB),-12)=substr(CAST(?2 AS BLOB),-12)
-          AND {edge_filter} ORDER BY r.rowid DESC LIMIT 1"
-    ))?;
-    let kinds = path
-        .windows(2)
-        .map(|pair| {
-            labels.query_row(
-                params_from_iter(
-                    pair.iter()
-                        .map(String::as_str)
-                        .chain(params[..edge_params].iter().copied()),
-                ),
-                |row| row.get(0),
-            )
-        })
-        .collect::<SqlResult<_>>()?;
+    let mut edge_filter = String::from("r.source_channel IS NOT 'work-slack'");
+    let mut edge_params = Vec::new();
+    filters.append(&mut edge_filter, &mut edge_params, "r", false);
+    let (path, kinds) = bfs_path(conn, starts, targets, nodes, (&edge_filter, &edge_params))?;
     Ok(Output::Path(path, kinds))
 }
 

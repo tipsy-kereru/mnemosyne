@@ -5,7 +5,7 @@ use crate::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) fn detected_hash() -> Result<Option<String>> {
     let cwd = std::env::current_dir()?.canonicalize()?;
@@ -204,9 +204,6 @@ pub fn execute(db: &Connection, text: &str, project: Option<String>, auto: bool)
             json!({"error":"slack_isolated", "hint":"use `mnemosyne-slack query` for work-slack content", "results":[], "count":0}),
         );
     }
-    if let Some(name) = base.strip_prefix("scope:") {
-        return scope_tree(db, name.trim());
-    }
     if let Some(name) = project {
         modifiers.entry("project".into()).or_insert(name);
     }
@@ -218,27 +215,35 @@ pub fn execute(db: &Connection, text: &str, project: Option<String>, auto: bool)
     };
     for kind in ["session", "project", "topic"] {
         if let Some(name) = modifiers.get(kind) {
-            filters.scopes = Some(visible_scopes(
-                db,
-                scope_id(db, name, Some(kind))?,
-                siblings,
-            )?);
-            break;
-        }
-        if kind == "project" && auto && table_exists(db, "projects")? {
-            if let Some(hash) = detected_hash()? {
-                // A display name may match another directory or an unregistered old root.
-                let selected = db.query_row(
-                    "SELECT s.id FROM projects p LEFT JOIN scopes s
-                     ON s.id=p.scope_id AND s.source_channel IS NOT 'work-slack' WHERE p.project_hash=?",
-                    [hash], |r| r.get::<_, Option<String>>(0)
-                ).optional()?;
-                if let Some(id) = selected {
-                    filters.scopes = Some(visible_scopes(db, id, siblings)?);
-                    break;
-                }
+            let visible = visible_scopes(db, scope_id(db, name, Some(kind))?, siblings)?;
+            if let Some(scopes) = &mut filters.scopes {
+                let allowed: HashSet<_> = visible.into_iter().collect();
+                scopes.retain(|id| allowed.contains(id));
+            } else {
+                filters.scopes = Some(visible);
             }
         }
+    }
+    if filters.scopes.is_none() && auto && table_exists(db, "projects")? {
+        if let Some(hash) = detected_hash()? {
+            let selected = db.query_row(
+                "SELECT p.scope_id, s.id FROM projects p LEFT JOIN scopes s
+                 ON s.id=p.scope_id AND s.source_channel IS NOT 'work-slack' WHERE p.project_hash=?",
+                [hash], |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?))
+            ).optional()?;
+            if let Some((registered, visible)) = selected {
+                if registered.as_deref().unwrap_or_default().is_empty() {
+                    return Err(format!(
+                        "project is registered without a scope in {}. Pass --project NAME to choose a scope or --global to search all projects.",
+                        db.path().unwrap_or(":memory:")
+                    ).into());
+                }
+                filters.scopes = Some(visible_scopes(db, visible, siblings)?);
+            }
+        }
+    }
+    if let Some(name) = base.strip_prefix("scope:") {
+        return scope_tree(db, name.trim());
     }
     let (op, arg) = base.split_once(':').unwrap_or(("", ""));
     let data =
@@ -247,16 +252,22 @@ pub fn execute(db: &Connection, text: &str, project: Option<String>, auto: bool)
                 let (kind, name) = arg.split_once('[').unwrap_or((arg, ""));
                 let name = name.trim_end_matches(']');
                 let mut args = vec![kind.to_owned()];
-                if !name.is_empty() {
-                    args.push(name.replace('*', "%"));
+                let wildcard = name.contains('*');
+                if wildcard {
+                    let mut pattern = String::with_capacity(name.len());
+                    for c in name.chars() {
+                        if matches!(c, '\\' | '%' | '_') {
+                            pattern.push('\\');
+                        }
+                        pattern.push(if c == '*' { '%' } else { c });
+                    }
+                    args.push(pattern);
+                } else if !name.is_empty() {
+                    args.push(name.to_owned());
                 }
                 read(
                     db,
-                    if name.contains('*') {
-                        "wildcard"
-                    } else {
-                        "entity"
-                    },
+                    if wildcard { "wildcard" } else { "entity" },
                     &args,
                     &filters,
                 )?
@@ -276,12 +287,12 @@ pub fn execute(db: &Connection, text: &str, project: Option<String>, auto: bool)
             }
             "search" => search(db, arg.trim(), &filters)?,
             "path" => {
-                let (a, b) = arg
-                    .trim()
-                    .trim_start_matches('(')
-                    .trim_end_matches(')')
-                    .split_once(',')
-                    .ok_or("expected path:FROM,TO")?;
+                let arg = arg.trim();
+                let endpoints = arg
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(arg);
+                let (a, b) = endpoints.split_once(',').ok_or("expected path:FROM,TO")?;
                 let names = [a.trim().to_owned(), b.trim().to_owned()];
                 let found = read(db, "path", &names, &filters)?;
                 if let Output::Path(ids, labels) = &found {

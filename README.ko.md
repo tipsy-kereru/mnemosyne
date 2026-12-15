@@ -313,7 +313,7 @@ mnemosyne experience withdraw --app-project demo --id "seg:..." --provider-confi
 Python SQLite의 확장 로딩 지원이 필요합니다. 첫 투영 때 추적 테이블·인덱스·
 트리거를 추가하고, 이후에는 영향받는 대상과 연결된 관계를 갱신합니다.
 투영 형식 2·3은 변경 범위가 넓으면 전체 투영으로 전환합니다.
-`GRAPH_READ_FORMAT = 1`에서는 같은 연결에서 Rust가 개체·관계·이력 조회,
+`GRAPH_READ_FORMAT = 2`에서는 같은 연결에서 Rust가 개체·관계·이력 조회,
 검색과 경로 탐색을 수행합니다. 호환 코어가 없으면 Python으로 조회합니다.
 별도 [mnemosyne-native CLI](docs/RUST_CORE_GUIDE.ko.md#독립-그래프-cli)는 Python 없이
 로컬 그래프 생성·조회·쓰기와 `lifecycle apply`, `status`, `inspect`를 처리합니다.

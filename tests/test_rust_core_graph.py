@@ -562,7 +562,7 @@ def test_live_reads_match_python_on_scoped_parallel_graph(graph, monkeypatch):
         }
 
     result = snapshot()
-    assert result["queries"][6]["edges"][0]["relation"] == "latest"
+    assert result["queries"][6]["edges"][0]["relation"] == "calls"
     assert result["stats"]["relations"] == 6
     assert result["stats"]["density"] == 4 / 12
     assert result["relation"] is None
@@ -571,18 +571,52 @@ def test_live_reads_match_python_on_scoped_parallel_graph(graph, monkeypatch):
     assert snapshot() == result
 
 
+def test_path_scope_anchor_and_visible_parallel_edges_match_python(graph, monkeypatch):
+    foreign = graph.register_project("foreign", "shared", "/foreign")
+    local = graph.register_project("local", "shared", "/local")
+    topic = graph.create_scope("topic", "notes", parent_id=local).id
+    first = graph.create_scope("session", "first", parent_id=topic).id
+    second = graph.create_scope("session", "second", parent_id=topic).id
+    private = graph.create_scope("project", "private", source_channel="work-slack").id
+    _function(graph, "a", "start", foreign)
+    _function(graph, "b", "start", first)
+    _function(graph, "c", "finish", second)
+    _function(graph, "global")
+    _edge(graph, "0", "b", "c", foreign, kind="outside")
+    _edge(graph, "1", "b", "c", local, channel="work-slack", kind="private")
+    _edge(graph, "4", "b", "c", topic, kind="last-id")
+    _edge(graph, "2", "b", "c", topic, kind="first-id")
+    _edge(graph, "3", "b", "c", topic, kind="last-row")
+    _edge(graph, "bridge", "b", "a", local)
+
+    assert graph._read_graph is not None
+    for read in (graph._read_graph, None):
+        monkeypatch.setattr(graph, "_read_graph", read)
+        assert graph.query("path:start,start", scope_id=local)["path"] == ["b"]
+        assert graph.query("path:start,finish@session:first", scope_id=local)["error"] == "Entity not found"
+        path = graph.query("path:start,finish@session:first@topic:notes@siblings", scope_id=topic)
+        assert path["edges"] == [{"from": "b", "to": "c", "relation": "first-id"}]
+        rows = graph.query("entity:function@topic:notes", scope_id=foreign)["results"]
+        assert [row["id"] for row in rows] == ["global"]
+        assert graph.query("entity:function@siblings", scope_id=private)["results"] == []
+        assert graph.query("relation:calls", scope_id=local)["results"] == []
+
+
 def test_live_read_uses_callers_uncommitted_snapshot_and_authorizer():
     with closing(KnowledgeGraph(":memory:")) as kg:
         _function(kg, "a")
         _function(kg, "b")
         _edge(kg, "edge", "a", "b")
-        kg.conn.execute("UPDATE entities SET name='pending' WHERE id='b'")
-        assert kg.query("path:a,pending")["path"] == ["a", "b"]
-        assert kg.get_entity("b").name == "pending"
-        assert kg.get_stats()["connected_components"] == 1
-        assert kg.conn.in_transaction
-        kg.conn.rollback()
-        assert kg.query("path:a,pending")["error"] == "Entity not found"
+        native = kg._read_graph
+        for read in (None, native):
+            kg._read_graph = read
+            kg.conn.execute("UPDATE entities SET name='pending' WHERE id='b'")
+            assert kg.query("path:a,pending")["path"] == ["a", "b"]
+            assert kg.get_entity("b").name == "pending"
+            assert kg.get_stats()["connected_components"] == 1
+            assert kg.conn.in_transaction
+            kg.conn.rollback()
+            assert kg.query("path:a,pending")["error"] == "Entity not found"
 
         def deny_dispatch(action, table, function, db, origin):
             if action == sqlite3.SQLITE_FUNCTION and function == "mnemosyne_dispatch":
@@ -607,7 +641,7 @@ def test_live_path_keeps_one_wal_snapshot_across_frontiers(graph):
         committed = []
 
         def remove_edge(sql):
-            if "SELECT e.rowid FROM relations r" in sql and not committed:
+            if "FROM relations r JOIN entities e" in sql and not committed:
                 with writer:
                     writer.execute("DELETE FROM relations WHERE id='bc'")
                 committed.append(True)
@@ -748,7 +782,7 @@ def test_scope_filters_both_endpoints_and_edges_before_limit_and_traversal(graph
     _edge(graph, "global-edge", "a1", "a2", kind="imports")
     _edge(graph, "isolated", "a1", "a2", alpha, "work-slack", kind="contains")
 
-    assert mnemosyne_core.find_path(db, "start", "end", scope_id=None).path == ["b1", "b2"]
+    assert mnemosyne_core.find_path(db, "start", "end", scope_id=None).path == ["a1", "a2"]
     assert mnemosyne_core.find_path(db, "start", "end", scope_id=alpha) is None
     assert mnemosyne_core.find_path(db, "start", "start", scope_id=alpha).path == ["a1"]
     for name in ("global", "foreign", "hidden"):
@@ -828,8 +862,9 @@ def test_path_visible_endpoints_direction_and_ties(graph, first_incoming):
     _edge(graph, "one", first_incoming, "end")
     _edge(graph, "two", other, "end")
     _edge(graph, "updated", first_incoming, "end", kind="imports")
-    assert _check_path(graph, "start", "end") == ["z", first_incoming, "end"]
-    assert _check_path(graph, "start", "start") == ["z"]
+    assert _check_path(graph, "start", "end") == ["z", "left", "end"]
+    assert _check_path(graph, "start", "start") == ["a"]
+    assert _check_path(graph, "z", "end") == ["z", "left", "end"]
     assert graph.query("path:end,start")["error"] == "No path found"
     assert mnemosyne_core.find_path(db, "end", "start") is None
     for start, end, role in (("bridge", "end", "Source"), ("start", "bridge", "Target")):

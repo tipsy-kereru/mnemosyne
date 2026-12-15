@@ -1,12 +1,11 @@
 //! Graph operations module.
 //!
-//! Provides high-performance graph query operations using SQLite and petgraph.
+//! Provides graph query operations using SQLite.
 
-use crate::graph_common::{bfs_path, fts_search_ready, search_values, table_exists, VISIBLE_ENTITY, VISIBLE_RELATIONS};
+use crate::graph_common::{bfs_path, fts_search_ready, path_nodes, search_values, table_exists, VISIBLE_ENTITY, VISIBLE_RELATIONS};
 use crate::types::{EntityQuery, GraphStats, MnemosyneError, RelationQuery};
-use petgraph::graphmap::DiGraphMap;
 use pyo3::prelude::*;
-use rusqlite::{params_from_iter, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params_from_iter, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -323,8 +322,8 @@ pub fn query_relations(db_path: String, query: &RelationQuery) -> PyResult<Vec<R
 ///
 /// Args:
 ///     db_path: Path to SQLite database
-///     source_name: Name of the source entity
-///     target_name: Name of the target entity
+///     source_name: Visible ID or name of the source entity
+///     target_name: Visible ID or name of the target entity
 ///     scope_id: Optional exact filter on every entity and relation in the path
 ///
 /// Returns:
@@ -340,23 +339,25 @@ pub fn find_path(
     let mut conn = open_graph(db_path)?;
     // Resolve names, traverse edges and read IDs from the same projection.
     let tx = conn.transaction().map_err(MnemosyneError::Db)?;
-    let scope = scope_id.map_or("", |_| ENTITY_SCOPE);
-    let lookup_sql = format!(
-        "SELECT e.rowid FROM entities e WHERE e.name = ? AND {VISIBLE_ENTITY}{scope}
-         ORDER BY e.rowid LIMIT 1"
-    );
-    let lookup = |name: &str, role: &str| -> Result<i64, MnemosyneError> {
-        tx.query_row(
-            &lookup_sql,
-            params_from_iter(std::iter::once(name).chain(scope_id)),
-            |row| row.get(0),
-        ).optional()?.ok_or_else(|| {
-            MnemosyneError::InvalidInput(format!("{role} entity not found: {name}"))
-        })
+    let node_filter = format!("{VISIBLE_ENTITY}{}", scope_id.map_or("", |_| ENTITY_SCOPE));
+    let nodes = (node_filter.as_str(), scope_id.as_slice());
+    let lookup = |name: &str, role: &str| -> Result<Vec<i64>, MnemosyneError> {
+        let ids = path_nodes(&tx, name, nodes)?;
+        if ids.is_empty() {
+            return Err(MnemosyneError::InvalidInput(format!("{role} entity not found: {name}")));
+        }
+        Ok(ids)
     };
-    let source = lookup(&source_name, "Source")?;
-    let target = lookup(&target_name, "Target")?;
-    Ok(shortest_path(&tx, source, target, scope_id).map_err(MnemosyneError::Db)?)
+    let starts = lookup(&source_name, "Source")?;
+    let targets = lookup(&target_name, "Target")?;
+    let edges = if scope_id.is_some() {
+        "r.source_channel IS NOT 'work-slack' AND r.scope_id=?"
+    } else {
+        "r.source_channel IS NOT 'work-slack'"
+    };
+    let (path, labels) = bfs_path(&tx, starts, targets, nodes, (edges, scope_id.as_slice()))
+        .map_err(MnemosyneError::Db)?;
+    Ok((!path.is_empty()).then(|| PathResult::new(path, labels)))
 }
 
 /// Get graph statistics.
@@ -405,39 +406,6 @@ pub fn get_stats(db_path: String, scope_id: Option<&str>) -> PyResult<GraphStats
         scope_count,
         type_counts: serde_json::to_string(&type_counts).map_err(MnemosyneError::Json)?,
     })
-}
-
-fn shortest_path(
-    conn: &Connection,
-    source: i64,
-    target: i64,
-    scope_id: Option<&str>,
-) -> rusqlite::Result<Option<PathResult>> {
-    // Like NetworkX DiGraph, retain first neighbor order and the last edge label.
-    let mut graph = DiGraphMap::new();
-    if source != target {
-        let scope = scope_id.map_or("", |_| RELATION_SCOPE);
-        let mut stmt = conn.prepare(&format!(
-            "SELECT s.rowid, t.rowid, r.relation_type {VISIBLE_RELATIONS}{scope} ORDER BY r.rowid"
-        ))?;
-        let mut rows = stmt.query(params_from_iter(scope_id))?;
-        while let Some(row) = rows.next()? {
-            graph.add_edge(row.get(0)?, row.get(1)?, row.get::<_, String>(2)?);
-        }
-    }
-    let Some(nodes) = bfs_path(source, target, |node, direction, neighbors| {
-        neighbors.extend(graph.neighbors_directed(node, direction));
-        Ok(())
-    })? else {
-        return Ok(None);
-    };
-    let mut stmt = conn.prepare("SELECT id FROM entities WHERE rowid = ?")?;
-    let ids = nodes.iter().map(|node| stmt.query_row([node], |row| row.get(0)))
-        .collect::<rusqlite::Result<_>>()?;
-    let labels = nodes.windows(2)
-        .map(|pair| graph[(pair[0], pair[1])].clone())
-        .collect();
-    Ok(Some(PathResult::new(ids, labels)))
 }
 
 // ============================================================================

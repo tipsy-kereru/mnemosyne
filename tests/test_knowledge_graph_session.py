@@ -348,10 +348,10 @@ def test_python_topology_without_networkx(kg, monkeypatch):
     ):
         kg.add_relation(Relation(label, src, dst, label, {}, ''))
 
-    # The smaller reverse frontier reaches right first, despite left being added first.
     result = kg.query('path:start,end')
-    assert result['path'] == ['start', 'right', 'end']
-    assert [edge['relation'] for edge in result['edges']] == ['second', 'updated']
+    assert result['path'] == ['start', 'left', 'end']
+    assert [edge['relation'] for edge in result['edges']] == ['first', 'later']
+    assert kg.query('path:right,end')['edges'][0]['relation'] == 'earlier'
     assert kg.query('path:end,end')['path'] == ['end']
     assert kg.query('path:start,alone')['error'] == 'No path found'
     assert kg.query('path:start,missing')['error'] == 'Entity not found'
@@ -489,12 +489,13 @@ class TestBackwardCompatibility:
         assert result['length'] == 1
 
     def test_wildcard_treats_like_metacharacters_literally(self, kg):
-        for i, name in enumerate(('a_b', 'axb', 'p%q', 'pzq')):
+        for i, name in enumerate(('a_b', 'axb', 'p%q', 'pzq', r'a\b', 'ab')):
             kg.add_entity(Entity(id=f'lk{i}', type='task', name=name, properties={},
                                  created_at='', updated_at=''))
 
         assert [r['name'] for r in kg.query('entity:task[a_*]')['results']] == ['a_b']
         assert [r['name'] for r in kg.query('entity:task[p%*]')['results']] == ['p%q']
+        assert [r['name'] for r in kg.query(r'entity:task[a\*]')['results']] == [r'a\b']
 
     def test_add_entity_without_new_params(self, kg):
         """Old calling convention still works."""

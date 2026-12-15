@@ -1528,15 +1528,16 @@ def _resolve_graph_query_string(args) -> str | None:
 def _run_graph_query(args):
     """Execute ``mnemosyne graph query`` (and legacy ``query`` alias)."""
     from mnemosyne.graph.cli import main as graph_main
-    # Normalize: positional `query` is the source of truth; legacy --query flag
-    # is mirrored into the positional slot before dispatch.
-    if getattr(args, "query_flag", None) and not getattr(args, "query", None):
-        args.query = args.query_flag
+    from mnemosyne.graph.knowledge_graph import SCOPE_MODIFIERS, parse_query_modifiers
+
+    query = _resolve_graph_query_string(args)
     project_hash = None
-    if getattr(args, "query", None) and not getattr(args, "global_scope", False) and "@project:" not in args.query:
+    if query and not getattr(args, "global_scope", False):
+        _, modifiers = parse_query_modifiers(query)
         if getattr(args, "project", None):
-            args.query = f"{args.query}@project:{args.project}"
-        else:
+            if "project" not in modifiers:
+                args.query = f"{query}@project:{args.project}"
+        elif not any(key in modifiers for key in SCOPE_MODIFIERS):
             from mnemosyne.graph.project import detect_project
 
             detected = detect_project()
@@ -1743,9 +1744,6 @@ def _build_query_argv(args):
     db_path = getattr(args, "db_path", None)
     if isinstance(db_path, str) and db_path:
         argv.extend(["--db-path", db_path])
-    scope_id = getattr(args, "scope_id", None)
-    if isinstance(scope_id, str) and scope_id:
-        argv.extend(["--scope-id", scope_id])
     query = _resolve_graph_query_string(args)
     if query:
         argv.extend(["--query", query])

@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections import deque
 from pathlib import Path
 from mnemosyne.timestamps import utc_now_iso
 from typing import TYPE_CHECKING, Dict, List, Any, Optional, Tuple
@@ -153,7 +152,7 @@ class KnowledgeGraph:
                 raise
         self._read_graph = (
             lifecycle._native.read_graph
-            if getattr(lifecycle._native, "GRAPH_READ_FORMAT", None) == 1 else None
+            if getattr(lifecycle._native, "GRAPH_READ_FORMAT", None) == 2 else None
         )
         self.conn.row_factory = sqlite3.Row
         self.conn.execute(f"PRAGMA synchronous={self._synchronous}")
@@ -622,7 +621,7 @@ class KnowledgeGraph:
         """Get all entities of a specific type."""
         return [self._entity(row) for row in self._entity_rows("entity", (entity_type,), {})]
 
-    def query(self, query_str: str, *, project_hash: Optional[str] = None) -> Dict[str, Any]:
+    def query(self, query_str: str, *, scope_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Query the knowledge graph using a simple query language.
 
@@ -675,12 +674,6 @@ class KnowledgeGraph:
         if base_query.startswith('scope:'):
             return self._query_scope_hierarchy(base_query, modifiers)
 
-        # Resolve against this DB, not the default DB or a possibly duplicated display name.
-        if project_hash and 'project' not in modifiers and 'session' not in modifiers:
-            project = self.get_project_by_hash(project_hash)
-            if project:
-                modifiers['project_id'] = project['scope_id']
-
         # Entity query: entity:type[name]
         if base_query.startswith('entity:'):
             return self._query_entity(base_query, modifiers)
@@ -715,14 +708,14 @@ class KnowledgeGraph:
         matches nothing. @siblings widens each set with its siblings' visible
         scopes before the intersection.
         """
-        for kind in ('session', 'project', 'topic'):
-            if kind == 'project' and 'project_id' in modifiers:
-                key = modifiers['project_id']
-                scope = self.scope_manager.get_scope(key) if key else None
-            elif kind in modifiers:
-                scope = self.scope_manager.find_scope_by_name(modifiers[kind], scope_type=kind)
-            else:
+        scope_filter = None
+        for kind in (*SCOPE_MODIFIERS, 'scope_id'):
+            if kind not in modifiers:
                 continue
+            if kind == 'scope_id':
+                scope = self.scope_manager.get_scope(modifiers[kind])
+            else:
+                scope = self.scope_manager.find_scope_by_name(modifiers[kind], scope_type=kind)
             if scope is None or _is_isolated_channel(scope.source_channel):
                 return []
             visible = self.scope_manager.resolve_visible_scope_ids(scope.id)
@@ -734,8 +727,12 @@ class KnowledgeGraph:
                             if key not in seen:
                                 visible.append(key)
                                 seen.add(key)
-            return visible
-        return None
+            if scope_filter is None:
+                scope_filter = visible
+            else:
+                allowed = set(visible)
+                scope_filter = [key for key in scope_filter if key in allowed]
+        return scope_filter
 
     def _build_where_clauses(
         self,
@@ -856,7 +853,7 @@ class KnowledgeGraph:
         else:
             clauses.append("e.type=?")
             if len(args) == 2:
-                clauses.append("e.name LIKE ?" if operation == "wildcard" else "e.name=?")
+                clauses.append("e.name LIKE ? ESCAPE '\\'" if operation == "wildcard" else "e.name=?")
         return self.conn.execute(
             "SELECT e.id,e.type,e.name,e.properties,e.created_at,e.updated_at,e.version,"
             "e.scope_id,e.source_channel FROM entities e WHERE " + " AND ".join(clauses),
@@ -870,7 +867,9 @@ class KnowledgeGraph:
         parts = query_str.replace('entity:', '').split('[')
         name = parts[1].rstrip(']') if len(parts) > 1 else ''
         operation = "wildcard" if '*' in name else "entity"
-        args = (parts[0], name.replace('*', '%')) if name else (parts[0],)
+        if operation == "wildcard":
+            name = name.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_').replace('*', '%')
+        args = (parts[0], name) if name else (parts[0],)
         rows = self._entity_rows(operation, args, modifiers or {})
         entities = [
             dict(id=key, type=kind, name=label, properties=json.loads(props or '{}'),
@@ -883,7 +882,7 @@ class KnowledgeGraph:
     def _visible_relations(self, modifiers: Dict[str, str]) -> Tuple[str, List[Any]]:
         """An edge must not disclose the ID of a hidden or missing endpoint."""
         clauses, params = self._build_where_clauses(modifiers, 'r')
-        scope = {k: v for k, v in modifiers.items() if k in ('project', 'session', 'topic', 'siblings')}
+        scope = {k: v for k, v in modifiers.items() if k in (*SCOPE_MODIFIERS, 'scope_id', 'siblings')}
         for alias in ('s', 't'):
             endpoint, values = self._build_where_clauses(scope, alias)
             clauses.extend(endpoint)
@@ -931,22 +930,25 @@ class KnowledgeGraph:
         """Read one snapshot and filter both endpoints before collapsing parallel rows."""
         clauses, params = self._build_where_clauses(modifiers, 'item')
         where = ' AND '.join(clauses)
-        field, label = ('name', ', relation_type') if for_path else ('type', '')
+        field, label, order = ('name', ', relation_type', 'id') if for_path else ('type', '', 'rowid')
         # Start both cursors before exhausting either so they share SQLite's read transaction.
         rows = self.conn.execute(
-            f'SELECT id, {field} FROM entities item WHERE {where} ORDER BY item.rowid', params
+            f'SELECT id, {field} FROM entities item WHERE {where} ORDER BY item.{order}', params
         )
         edges = self.conn.execute(
             f'SELECT source_id, target_id{label} FROM relations item '
-            f'WHERE {where} ORDER BY item.rowid', params
+            f'WHERE {where} ORDER BY item.{order}', params
         )
         nodes = dict(rows)
         return nodes, (row for row in edges if row[0] in nodes and row[1] in nodes)
 
     def _query_path(self, query_str: str, modifiers: Dict[str, str]) -> Dict[str, Any]:
         """Find a path using only visible names, intermediate nodes and edges."""
-        parts = query_str.replace('path:', '').strip().lstrip('(').rstrip(')').split(',')
-        source, target = parts[0].strip(), parts[1].strip()
+        args = query_str.removeprefix('path:').strip()
+        if args.startswith('(') and args.endswith(')'):
+            args = args[1:-1]
+        source, _, target = args.partition(',')
+        source, target = source.strip(), target.strip()
         if self._read_graph:
             result = self._read_graph(self.conn, "path", (source, target), *self._read_filters(modifiers))
         else:
@@ -963,11 +965,14 @@ class KnowledgeGraph:
 
     def _python_path(self, source, target, modifiers):
         names, edges = self._visible_topology(modifiers, for_path=True)
-        start = next((key for key, name in names.items() if name == source), None)
-        end = next((key for key, name in names.items() if name == target), None)
-        if start is None or end is None:
+
+        def resolve(ref):
+            return [ref] if ref in names else [key for key, name in names.items() if name == ref]
+
+        starts, targets = resolve(source), set(resolve(target))
+        if not starts or not targets:
             return None
-        return shortest_path(start, end, edges)
+        return shortest_path(starts, targets, edges)
 
     def _query_search(
         self, query_str: str, modifiers: Optional[Dict[str, str]] = None

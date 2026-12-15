@@ -329,7 +329,7 @@ existing SQLite connection. This requires Python SQLite extension loading.
 The first projection adds tracking tables, indexes and triggers. Subsequent
 projections update affected claims and dependent edges. Projection formats 2 and 3
 also switch to a full refresh for broad changes.
-With `GRAPH_READ_FORMAT = 1`, `KnowledgeGraph` reads entities, relations and
+With `GRAPH_READ_FORMAT = 2`, `KnowledgeGraph` reads entities, relations and
 history, runs search and traverses visible paths on the same SQLite connection.
 The Python query path remains available without a compatible wheel.
 The separate [`mnemosyne-native` CLI](docs/RUST_CORE_GUIDE.md#standalone-graph-cli)

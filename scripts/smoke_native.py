@@ -82,6 +82,8 @@ def smoke(binary, root):
             'entity:task@after:1900@before:2100', 'relation:calls@topic:notes',
             'relation:calls(a,b)', 'scope:alpha', 'scope:private', 'path:start,end',
             'path:start,start', 'path:end,start', 'path:start,outside@project:alpha',
+            'path:(a,c)', 'path:start,end@session:today@project:beta',
+            'entity:task@topic:notes@project:beta', 'entity:task@topic:notes@project:beta@siblings',
             'search:내부-처리', 'search:ＡＬＰＨＡ@project:alpha', 'search:"unterminated',
             'search:alpha@channel:work-slack', 'unknown:query',
         ):
@@ -95,6 +97,7 @@ def smoke(binary, root):
         assert graph('path', 'start', 'end') == kg.query('path:start,end')
         graph('query', 'path:missing-comma', code=1)
         graph('query', 'entity:task@projet:typo', code=1)
+        graph('query', 'entity:task@scope_id:alpha', code=1)
         assert snapshot() == before
         smoke_wiki(run, root, kg)
         kg.conn.execute("UPDATE entities SET name='pending' WHERE id='a'")
@@ -473,6 +476,16 @@ def smoke_registry(run, root):
         # Re-registering does not bind the new project to the old same-name scope.
         replacement = cli(*register)['scope_id']
         assert replacement != project and cli('graph', 'query', 'entity:task')['count'] == 0
+        assert cli('graph', 'query', 'path:start,end@ToPiC:notes')['path'] == ['a', 'b']
+        assert cli('graph', 'query', 'path:start,end@SESSION:today')['path'] == ['a', 'b']
+        for missing in (None, ''):
+            with kg.conn:
+                kg.conn.execute('UPDATE projects SET scope_id=? WHERE project_hash=?', (missing, identity))
+            cli('graph', 'query', 'entity:task', code=1)
+            assert cli('graph', 'query', 'path:start,end', '--global')['path'] == ['a', 'b']
+            assert cli('graph', 'query', 'entity:task', '--project', 'legacy')['count'] == 1
+        with kg.conn:
+            kg.conn.execute('UPDATE projects SET scope_id=? WHERE project_hash=?', (replacement, identity))
         assert cli('project', 'unregister', identity) == {'unregistered': True}
         cli('scope', 'delete', project, code=1)
         kg.conn.executescript("""CREATE TRIGGER fail_delete BEFORE DELETE ON scopes
@@ -485,6 +498,11 @@ def smoke_registry(run, root):
         assert all(kg.get_scope(key) is None for key in (project, topic.id, sid, leaf))
         assert kg.get_entity('a').scope_id is kg.get_entity('b').scope_id is kg.get_relation('edge').scope_id is None
         assert kg.get_entity('other').scope_id == outside['id']
+        for key, name in (('literal', r'a\_%b'), ('decoy', r'a\Xb'), ('duplicate', 'end')):
+            kg.add_entity(Entity(key, 'task', name, {}, '', ''))
+        matches = cli('graph', 'query', r'entity:task[a\_%*]')['results']
+        assert [row['id'] for row in matches] == ['literal']
+        assert cli('graph', 'query', 'path:start,end')['path'] == ['a', 'b']
     print('Native registry passed: detection, concurrent registration, migration, hierarchy, isolation and rollback')
 
 

@@ -78,7 +78,7 @@ fn mnemosyne_core(_py: Python, m: &PyModule) -> PyResult<()> {
         m.add("LIFECYCLE_FORMAT", 1)?;
         m.add("SQLITE_DRIVER_FORMAT", 1)?;
         m.add("PROJECTION_FORMAT", 3)?;
-        m.add("GRAPH_READ_FORMAT", 1)?;
+        m.add("GRAPH_READ_FORMAT", 2)?;
         m.add("LIFECYCLE_WIKI_FORMAT", 1)?;
         m.add("GRAPH_MIGRATION_FORMAT", 1)?;
         m.add("GRAPH_REGISTRY_FORMAT", 1)?;

@@ -74,7 +74,7 @@ def run(root):
     from mnemosyne.graph import KnowledgeGraph, lifecycle
     from scripts.bench.projection import replace
 
-    if getattr(lifecycle._native, 'GRAPH_READ_FORMAT', None) != 1:
+    if getattr(lifecycle._native, 'GRAPH_READ_FORMAT', None) != 2:
         raise SystemExit('A wheel with native graph reads is required')
     results = {}
     for total, touched in ((500, 10), (500, 500), (5000, 10)):

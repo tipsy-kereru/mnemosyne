@@ -161,7 +161,7 @@ def smoke(binary: Path, version: str) -> None:
             "-c",
             "import json, mnemosyne_core as core; from pathlib import Path; "
             "assert core.LIFECYCLE_FORMAT == core.SQLITE_DRIVER_FORMAT == 1 and core.PROJECTION_FORMAT == 3; "
-            "assert core.GRAPH_READ_FORMAT == 1; "
+            "assert core.GRAPH_READ_FORMAT == 2; "
             "from mnemosyne.graph.knowledge_graph import KnowledgeGraph; "
             "kg=KnowledgeGraph(':memory:'); "
             "assert kg._read_graph is core.read_graph and kg.get_stats()['entities']==0; "
