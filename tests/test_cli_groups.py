@@ -87,53 +87,56 @@ class TestGraphGroupDispatch:
         ])
         assert ns.db_path == "/tmp/personal.db"
 
-    def test_auto_scope_uses_queried_db_and_yields_to_explicit_scope(
-        self, tmp_path, monkeypatch
+    def test_auto_scope_targets_exact_project_in_queried_db(
+        self, tmp_path, monkeypatch, capsys
     ):
-        from argparse import Namespace
+        import json
 
-        from mnemosyne.cli import _inject_project_scope
-        from mnemosyne.graph.knowledge_graph import Entity, KnowledgeGraph, Relation
+        from mnemosyne.cli import main
+        from mnemosyne.graph.knowledge_graph import Entity, KnowledgeGraph
         from mnemosyne.graph.project import detect_project
 
-        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
         project_dir = tmp_path / "proj"
         (project_dir / ".git").mkdir(parents=True)
         monkeypatch.chdir(project_dir)
         root, project_hash = detect_project()
 
         default_kg = KnowledgeGraph()
-        default_kg.register_project(project_hash, "Alpha", str(root))
-        default_kg.close()
+        try:
+            assert default_kg.db_path.resolve().is_relative_to(tmp_path.resolve())
+            default_kg.register_project(project_hash, "Alpha", str(root))
+        finally:
+            default_kg.close()
+
         custom_db = str(tmp_path / "custom.db")
         custom_kg = KnowledgeGraph(db_path=custom_db)
-        scope_id = custom_kg.register_project(project_hash, "Custom", str(root))
-        for name in ("start", "end"):
-            custom_kg.add_entity(
-                Entity(id=name, type="api", name=name, properties={},
-                       created_at="", updated_at=""),
-                scope_id=scope_id,
-            )
-        custom_kg.add_relation(
-            Relation(id="start->end", source_id="start", target_id="end",
-                     relation_type="calls", properties={}, created_at=""),
-            scope_id=scope_id,
-        )
-        custom_kg.close()
-
-        def inject(query):
-            args = Namespace(query=query, global_scope=False, project=None, db_path=custom_db)
-            _inject_project_scope(args)
-            return args.query
-
-        scoped = inject("path:start,end")
-        assert scoped == "path:start,end@project:Custom"
-        custom_kg = KnowledgeGraph(db_path=custom_db)
         try:
-            assert custom_kg.query(scoped)["path"] == ["start", "end"]
+            # Same name, registered first: a name lookup would pick it.
+            foreign = custom_kg.register_project("0" * 64, "service", str(tmp_path / "other"))
+            local = custom_kg.register_project(project_hash, "service", str(root))
+            beta = custom_kg.create_scope("project", "Beta").id
+            for entity_id, name, scope_id in (
+                ("foreign", "entry", foreign), ("local", "entry", local), ("beta_x", "x", beta),
+            ):
+                custom_kg.add_entity(
+                    Entity(id=entity_id, type="api", name=name, properties={},
+                           created_at="", updated_at=""),
+                    scope_id=scope_id,
+                )
         finally:
             custom_kg.close()
-        assert inject("path:start,end@topic:Other") == "path:start,end@topic:Other"
+
+        def run(query):
+            capsys.readouterr()
+            main(["graph", "query", query, "--db-path", custom_db])
+            return json.loads(capsys.readouterr().out)
+
+        assert run("path:entry,entry")["path"] == ["local"]
+        # An explicit scope in any key case is not narrowed by the detected one.
+        assert run("path:x,x@PROJECT:Beta")["path"] == ["beta_x"]
 
     def test_graph_stats_verb(self):
         from mnemosyne.cli import build_parser

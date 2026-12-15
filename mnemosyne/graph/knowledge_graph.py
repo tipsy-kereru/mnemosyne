@@ -61,6 +61,35 @@ def _is_isolated_channel(source_channel: Optional[str]) -> bool:
     return source_channel in ISOLATED_SOURCE_CHANNELS
 
 
+# Modifiers that select a scope; @scope_id: names one scope by its exact id.
+SCOPE_MODIFIERS: Tuple[str, ...] = ('session', 'project', 'topic', 'scope_id')
+_QUERY_MODIFIERS = frozenset({*SCOPE_MODIFIERS, 'channel', 'after', 'before'})
+
+
+def parse_query_modifiers(query_str: str) -> Tuple[str, Dict[str, str]]:
+    """Split a query into its base and its @ modifiers.
+
+    Modifier keys are case-insensitive and returned lowercased; values keep
+    their case. Returns (base_query, modifiers) where modifiers holds any of
+    session, project, topic, scope_id, channel, after, before and siblings.
+    """
+    modifiers: Dict[str, str] = {}
+    parts = query_str.split('@')
+    base_query = parts[0].strip()
+
+    for part in parts[1:]:
+        part = part.strip()
+        if ':' in part:
+            key, value = part.split(':', 1)
+            key = key.lower()
+            if key in _QUERY_MODIFIERS:
+                modifiers[key] = value
+        elif part.lower() == 'siblings':
+            modifiers['siblings'] = 'true'
+
+    return base_query, modifiers
+
+
 @dataclass
 class Scope:
     """Hierarchical scope entity for session memory"""
@@ -654,6 +683,7 @@ class KnowledgeGraph:
           - @session:name - Filter to specific session scope
           - @project:name - Filter to specific project scope
           - @topic:name - Filter to specific topic scope
+          - @scope_id:id - Filter to one scope by its exact id
           - @channel:source - Filter by source_channel
           - @after:ISO_DATE - Filter entities created after date
           - @before:ISO_DATE - Filter entities created before date
@@ -665,7 +695,7 @@ class KnowledgeGraph:
         logger.info("Executing query: %s", query_str)
 
         # Extract @ modifiers from the query
-        base_query, modifiers = self._parse_modifiers(query_str)
+        base_query, modifiers = parse_query_modifiers(query_str)
 
         # Asking for an isolated channel by name is refused explicitly, so
         # the caller learns where the content actually lives. Queries that
@@ -703,30 +733,6 @@ class KnowledgeGraph:
 
         return {'error': 'Unknown query format'}
 
-    def _parse_modifiers(self, query_str: str) -> Tuple[str, Dict[str, str]]:
-        """
-        Parse @ modifiers from a query string.
-
-        Returns (base_query, modifiers_dict) where modifiers_dict keys are
-        modifier types (session, project, topic, channel, after, before, siblings).
-        """
-        modifiers: Dict[str, str] = {}
-        # Split on @ but preserve the base query (first segment)
-        parts = query_str.split('@')
-        base_query = parts[0].strip()
-
-        for part in parts[1:]:
-            part = part.strip()
-            if ':' in part:
-                key, value = part.split(':', 1)
-                key = key.lower()
-                if key in ('session', 'project', 'topic', 'channel', 'after', 'before'):
-                    modifiers[key] = value
-            elif part.lower() == 'siblings':
-                modifiers['siblings'] = 'true'
-
-        return base_query, modifiers
-
     def _resolve_scope_filter(
         self, modifiers: Dict[str, str]
     ) -> Optional[List[Optional[str]]]:
@@ -737,19 +743,23 @@ class KnowledgeGraph:
         Returns a list of scope IDs (including None for global) to filter by.
 
         Every scope modifier given narrows the result: the visible sets of
-        @session, @project and @topic are intersected, so combining scopes
-        from different projects leaves only global entities. An unknown
-        scope matches nothing. @siblings widens each set with its siblings'
-        visible scopes before the intersection.
+        @session, @project, @topic and @scope_id are intersected, so combining
+        scopes from different projects leaves only global entities. Named
+        modifiers resolve by name; @scope_id by exact id. An unknown scope
+        matches nothing. @siblings widens each set with its siblings' visible
+        scopes before the intersection.
         """
         scope_filter: Optional[List[Optional[str]]] = None
 
-        for scope_type in ('session', 'project', 'topic'):
+        for scope_type in SCOPE_MODIFIERS:
             if scope_type not in modifiers:
                 continue
-            scope = self.scope_manager.find_scope_by_name(
-                modifiers[scope_type], scope_type=scope_type
-            )
+            if scope_type == 'scope_id':
+                scope = self.scope_manager.get_scope(modifiers[scope_type])
+            else:
+                scope = self.scope_manager.find_scope_by_name(
+                    modifiers[scope_type], scope_type=scope_type
+                )
             if scope is None:
                 return []
             visible_ids = self.scope_manager.resolve_visible_scope_ids(scope.id)

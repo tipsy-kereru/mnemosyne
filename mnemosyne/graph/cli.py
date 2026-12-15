@@ -14,6 +14,7 @@ Query Syntax:
   entity:TYPE[NAME]                Lookup entity by type and name (* wildcard)
   entity:TYPE[NAME]@session:SID    Scope query to a specific session
   entity:TYPE[NAME]@project:PID    Scope query to a specific project
+  entity:TYPE[NAME]@scope_id:ID    Scope query to one exact scope id
   relation:TYPE                    List all relations of a given type
   path:FROM,TO                     Shortest path between two entities (name or id)
 

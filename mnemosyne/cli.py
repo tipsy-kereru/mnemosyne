@@ -32,6 +32,7 @@ Query Syntax:
   entity:TYPE[NAME]                Lookup entity by type and name (* wildcard)
   entity:TYPE[NAME]@session:SID    Scope query to a specific session
   entity:TYPE[NAME]@project:PID    Scope query to a specific project
+  entity:TYPE[NAME]@scope_id:ID    Scope query to one exact scope id
   relation:TYPE                    List all relations of a given type
   path:FROM,TO                     Shortest path between two entities (name or id)
 
@@ -1942,29 +1943,35 @@ def _run_hook(args):
 
 
 def _inject_project_scope(args):
-    """Inject @project: modifier into the query string based on --project or auto-detection.
+    """Scope the query string to --project or to the auto-detected project.
 
-    Auto-detection looks the project up in the database being queried, and
-    steps aside when the query already names a scope (@project:, @session:
-    or @topic:), so an explicit scope is never narrowed by the implicit one.
+    Auto-detection looks the project up in the database being queried and
+    scopes the query to that project's exact scope id (project names are not
+    unique). It steps aside when the query already names a scope, so an
+    explicit scope is never narrowed by the implicit one. Modifiers are read
+    with the query parser itself, so any key case counts.
     """
     if getattr(args, "global_scope", False):
         return
     if not hasattr(args, "query") or not args.query:
         return
 
+    from mnemosyne.graph.knowledge_graph import (
+        SCOPE_MODIFIERS, KnowledgeGraph, parse_query_modifiers,
+    )
+
+    _, modifiers = parse_query_modifiers(args.query)
     project_name = getattr(args, "project", None)
     if project_name:
-        if "@project:" not in args.query:
+        if "project" not in modifiers:
             args.query = f"{args.query}@project:{project_name}"
         return
 
-    if any(f"@{scope}:" in args.query for scope in ("project", "session", "topic")):
+    if any(scope in modifiers for scope in SCOPE_MODIFIERS):
         return
 
     # Auto-detect current project
     from mnemosyne.graph.project import detect_project
-    from mnemosyne.graph.knowledge_graph import KnowledgeGraph
 
     result = detect_project()
     if result is None:
@@ -1975,8 +1982,8 @@ def _inject_project_scope(args):
     kg = KnowledgeGraph(db_path=db_path if isinstance(db_path, str) and db_path else None)
     try:
         project = kg.get_project_by_hash(project_hash)
-        if project and "@project:" not in args.query:
-            args.query = f"{args.query}@project:{project['project_name']}"
+        if project and project["scope_id"]:
+            args.query = f"{args.query}@scope_id:{project['scope_id']}"
     finally:
         kg.close()
 

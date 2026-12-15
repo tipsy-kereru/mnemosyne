@@ -524,25 +524,36 @@ class TestPathQuery:
         assert [r['id'] for r in kg.query('entity:api@project:Alpha@session:AlphaSession')[
             'results']] == ['w']
 
-    def test_concurrent_writer_is_seen_in_one_snapshot(self, kg, db_path):
-        _add(kg, 'old', 'old')
-        kg.query('path:old,old')  # prime any in-memory state
+    def test_commit_during_path_read_is_not_mixed_in(self, kg, db_path):
+        _add(kg, 'a', 'a')
+        _add(kg, 'b', 'b')
+        for i in range(50):
+            _add(kg, f'pad{i}', f'pad{i}')
+        calls = []
 
-        other = sqlite3.connect(db_path)
+        def commit_from_another_connection():
+            calls.append(None)
+            if len(calls) == 2:  # the read is under way
+                other = sqlite3.connect(db_path)
+                try:
+                    other.execute(
+                        "INSERT INTO relations (id, source_id, target_id, relation_type, "
+                        "created_at) VALUES ('a->b', 'a', 'b', 'calls', '')"
+                    )
+                    other.commit()
+                finally:
+                    other.close()
+            return 0
+
+        kg.conn.set_progress_handler(commit_from_another_connection, 10)
         try:
-            other.execute(
-                "INSERT INTO entities (id, type, name, properties, created_at, updated_at) "
-                "VALUES ('late', 'api', 'late', '{}', '', '')"
-            )
-            other.execute(
-                "INSERT INTO relations (id, source_id, target_id, relation_type, created_at) "
-                "VALUES ('late->old', 'late', 'old', 'calls', '')"
-            )
-            other.commit()
+            in_flight = kg.query('path:a,b')
         finally:
-            other.close()
+            kg.conn.set_progress_handler(None, 0)
 
-        assert kg.query('path:late,old')['path'] == ['late', 'old']
+        assert len(calls) >= 2
+        assert in_flight['error'] == 'No path found'
+        assert kg.query('path:a,b')['path'] == ['a', 'b']
 
     def test_visible_id_takes_precedence_over_same_name(self, kg):
         _add(kg, 'caller', 'caller')
