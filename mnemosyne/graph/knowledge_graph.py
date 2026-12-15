@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections import deque
 from pathlib import Path
 from mnemosyne.timestamps import utc_now_iso
 from typing import TYPE_CHECKING, Dict, List, Any, Optional, Tuple
@@ -52,6 +53,35 @@ def _isolation_clause(table_alias: str = '') -> str:
 
 def _is_isolated_channel(source_channel: Optional[str]) -> bool:
     return source_channel in ISOLATED_SOURCE_CHANNELS
+
+
+# Query-language modifiers that select a scope by name.
+SCOPE_MODIFIERS: Tuple[str, ...] = ('session', 'project', 'topic')
+_QUERY_MODIFIERS = frozenset({*SCOPE_MODIFIERS, 'channel', 'after', 'before'})
+
+
+def parse_query_modifiers(query_str: str) -> Tuple[str, Dict[str, str]]:
+    """Split a query into its base and its @ modifiers.
+
+    Modifier keys are case-insensitive and returned lowercased; values keep
+    their case. Returns (base_query, modifiers) where modifiers holds any of
+    session, project, topic, channel, after, before and siblings.
+    """
+    modifiers: Dict[str, str] = {}
+    parts = query_str.split('@')
+    base_query = parts[0].strip()
+
+    for part in parts[1:]:
+        part = part.strip()
+        if ':' in part:
+            key, value = part.split(':', 1)
+            key = key.lower()
+            if key in _QUERY_MODIFIERS:
+                modifiers[key] = value
+        elif part.lower() == 'siblings':
+            modifiers['siblings'] = 'true'
+
+    return base_query, modifiers
 
 
 @dataclass
@@ -596,10 +626,16 @@ class KnowledgeGraph:
         """
         Query the knowledge graph using a simple query language.
 
+        ``scope_id`` anchors the query on one scope by its exact id, with that
+        scope's normal visibility (itself, ancestors, descendants and global),
+        intersected with any scope modifiers. It is how callers that already
+        resolved a scope (the CLI's auto-detected project) avoid a name lookup;
+        the query language itself has no id modifier.
+
         Query format:
-          - entity:type[name] - Find entity by type and name
+          - entity:type[name] - Find entity by type and name (* is a wildcard)
           - relation:type(source, target) - Find relation by type
-          - path(source, target) - Find shortest path between entities
+          - path:source,target - Find shortest path between entities (name or id)
           - search:term - Search by name or properties
 
         Modifiers (appended with @):
@@ -617,7 +653,9 @@ class KnowledgeGraph:
         logger.info("Executing query: %s", query_str)
 
         # Extract @ modifiers from the query
-        base_query, modifiers = self._parse_modifiers(query_str)
+        base_query, modifiers = parse_query_modifiers(query_str)
+        if scope_id is not None:
+            modifiers['scope_id'] = scope_id  # never produced by the parser
 
         # Asking for an isolated channel by name is refused explicitly, so
         # the caller learns where the content actually lives. Queries that
@@ -651,7 +689,7 @@ class KnowledgeGraph:
         elif base_query.startswith('relation:'):
             return self._query_relation(base_query, modifiers)
 
-        # Path query: path(source, target)
+        # Path query: path:source,target
         elif base_query.startswith('path:'):
             return self._query_path(base_query, modifiers)
 
@@ -661,30 +699,6 @@ class KnowledgeGraph:
 
         return {'error': 'Unknown query format'}
 
-    def _parse_modifiers(self, query_str: str) -> Tuple[str, Dict[str, str]]:
-        """
-        Parse @ modifiers from a query string.
-
-        Returns (base_query, modifiers_dict) where modifiers_dict keys are
-        modifier types (session, project, topic, channel, after, before, siblings).
-        """
-        modifiers: Dict[str, str] = {}
-        # Split on @ but preserve the base query (first segment)
-        parts = query_str.split('@')
-        base_query = parts[0].strip()
-
-        for part in parts[1:]:
-            part = part.strip()
-            if ':' in part:
-                key, value = part.split(':', 1)
-                key = key.lower()
-                if key in ('session', 'project', 'topic', 'channel', 'after', 'before'):
-                    modifiers[key] = value
-            elif part.lower() == 'siblings':
-                modifiers['siblings'] = 'true'
-
-        return base_query, modifiers
-
     def _resolve_scope_filter(
         self, modifiers: Dict[str, str]
     ) -> Optional[List[Optional[str]]]:
@@ -693,6 +707,13 @@ class KnowledgeGraph:
 
         Returns None if no scope filtering is needed (return all).
         Returns a list of scope IDs (including None for global) to filter by.
+
+        Every scope given narrows the result: the visible sets of @session,
+        @project, @topic and the ``scope_id`` anchor are intersected, so
+        combining scopes from different projects leaves only global entities.
+        Modifiers resolve by name, the anchor by exact id. An unknown scope
+        matches nothing. @siblings widens each set with its siblings' visible
+        scopes before the intersection.
         """
         for kind in ('session', 'project', 'topic'):
             if kind == 'project' and 'project_id' in modifiers:
@@ -1001,15 +1022,6 @@ class KnowledgeGraph:
         ]
         logger.info("Search query '%s' returned %d results", term, len(entities))
         return {'type': 'search', 'term': term, 'results': entities, 'count': len(entities)}
-
-    def _find_entity_id_by_name(self, name: str) -> Optional[str]:
-        """Find entity ID by name (isolated channels are invisible here)"""
-        cursor = self.conn.cursor()
-        row = cursor.execute(
-            f'SELECT id FROM entities WHERE name = ? AND {_isolation_clause()}',
-            (name, *_ISOLATION_PARAMS),
-        ).fetchone()
-        return row['id'] if row else None
 
     def get_entity_history(self, entity_id: str) -> List[Dict[str, Any]]:
         """Get temporal history of an entity"""
