@@ -199,6 +199,12 @@ class LifecycleStore:
                             (target_id,),
                         )
                     ]
+                    if source["kind"] == "local-code-project":
+                        for version in versions:
+                            token = json.loads(version["token"])
+                            if "retired" in token and "source_version" not in token:
+                                token["source_version"] = token["content_hash"]
+                                version["token"] = _json(token)
                 else:
                     evidence = self.conn.execute(
                         "SELECT * FROM lifecycle_evidence WHERE kind=? AND target_id=? ORDER BY source_id,revision",

@@ -656,19 +656,25 @@ def test_active_source_suffix_collision_never_retires_another_source(graph):
     assert graph.get_entity("right-node").properties["evidence"][0]["source_id"] == right
 
 
-@pytest.mark.parametrize("custom_merge", [False, True])
-def test_incremental_entity_merges_keep_fts_searchable_and_respect_policy(graph, custom_merge):
+@pytest.mark.parametrize("policy", [None, "automerge", "pgsz"])
+def test_incremental_entity_merges_keep_fts_searchable_and_respect_policy(graph, policy):
     conn = graph.conn
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='entity_fts'").fetchone():
         pytest.skip("SQLite without FTS5")
     source(graph, token("base"), [entity(f"base{i}") for i in range(30)])
-    if custom_merge:
-        conn.execute("INSERT INTO entity_fts(entity_fts,rank) VALUES('automerge',0)")
+    if policy:
+        conn.execute(
+            "INSERT INTO entity_fts(entity_fts,rank) VALUES(?,?)",
+            (policy, 0 if policy == "automerge" else 3072),
+        )
         conn.commit()
+        settings = dict(conn.execute("SELECT k,v FROM entity_fts_config"))
     for i in range(8):
         source(graph, token(f"edit{i}"), [entity(f"item{i}", status="findme")])
     segments = conn.execute("SELECT count(DISTINCT segid) FROM entity_fts_idx").fetchone()[0]
-    if custom_merge:
+    if policy:
+        assert dict(conn.execute("SELECT k,v FROM entity_fts_config")) == settings
+    if policy == "automerge":
         assert segments >= 8
     else:
         assert segments < 8

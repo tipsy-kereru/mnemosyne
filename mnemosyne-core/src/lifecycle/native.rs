@@ -396,12 +396,20 @@ impl Db<'_> {
             result["source"] = self
                 .one("SELECT * FROM lifecycle_sources WHERE source_id=?", [id])?
                 .ok_or_else(|| invalid("unknown source_id"))?;
-            result["versions"] = self
-                .all(
-                    "SELECT * FROM lifecycle_versions WHERE source_id=? ORDER BY revision",
-                    [id],
-                )?
-                .into();
+            let mut versions = self.all(
+                "SELECT * FROM lifecycle_versions WHERE source_id=? ORDER BY revision",
+                [id],
+            )?;
+            if result["source"]["kind"] == "local-code-project" {
+                for version in &mut versions {
+                    let mut token = parse(text(version, "token")?)?;
+                    if token["retired"].is_array() && token.get("source_version").is_none() {
+                        token["source_version"] = token["content_hash"].clone();
+                        version["token"] = encode(&token)?.into();
+                    }
+                }
+            }
+            result["versions"] = versions.into();
             self.all("SELECT * FROM lifecycle_evidence WHERE source_id=? ORDER BY revision,kind,target_id", [id])?
         } else {
             result["source"] = Value::Null;

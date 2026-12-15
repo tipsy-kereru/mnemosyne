@@ -281,6 +281,84 @@ def test_project_aliases_cycles_provider_deletion_and_retry(graph, tmp_path):
     assert graph.conn.execute("SELECT count(*) FROM lifecycle_versions").fetchone()[0] == 3
 
 
+def test_project_job_collision_rolls_back_delta_and_allows_retry(graph, tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    register(graph, root)
+    path = root / "work.py"
+    path.write_bytes(b"def previous(): pass\n")
+    project(graph, root)
+    conn = graph.conn
+    generation = conn.execute("SELECT generation FROM lifecycle_state").fetchone()[0]
+    clone = tmp_path / "copy.db"
+    with closing(sqlite3.connect(clone)) as copy:
+        conn.backup(copy)
+    path.write_bytes(b"def replacement(): pass\n")
+    index_path(clone, root, code=True, project_graph=True)
+    with closing(sqlite3.connect(clone)) as copy:
+        job = copy.execute("SELECT * FROM lifecycle_jobs WHERE job_id LIKE '%:2'").fetchone()
+
+    for digest, error in [(job[1], "job already exists"), ("different", "job_id reused")]:
+        with conn:
+            conn.execute("INSERT INTO lifecycle_jobs VALUES (?,?,?,?)", (job[0], digest, *job[2:]))
+        with pytest.raises(ValueError, match=error):
+            project(graph, root)
+        assert tuple(conn.execute("SELECT generation,writing FROM lifecycle_state").fetchone()) == (
+            generation, 0,
+        )
+        assert conn.execute("SELECT revision FROM lifecycle_sources").fetchone()[0] == 1
+        assert not conn.execute("SELECT 1 FROM lifecycle_versions WHERE revision=2").fetchone()
+        assert graph.query("search:previous")["count"] and not graph.query("search:replacement")["count"]
+        with conn:
+            conn.execute("DELETE FROM lifecycle_jobs WHERE job_id=?", (job[0],))
+
+    assert project(graph, root)["changed"] == 1
+    token, state, observed, applied = conn.execute(
+        "SELECT token,state,observed_at,applied_at FROM lifecycle_versions WHERE revision=2"
+    ).fetchone()
+    assert state == "applied" and observed <= applied and json.loads(token)["retired"]
+    saved = conn.execute(
+        "SELECT request_digest,result FROM lifecycle_jobs WHERE job_id=?", (job[0],)
+    ).fetchone()
+    assert tuple(saved) == job[1:3]
+    assert json.loads(saved[1])["generation"] == generation + 2
+
+
+def test_project_history_and_job_replay_keep_original_revision(graph, tmp_path, monkeypatch):
+    register(graph, tmp_path)
+    path = tmp_path / "example.py"
+    path.write_bytes(b"def work(): return 1\n")
+    project(graph, tmp_path)
+    path.write_bytes(b"def work(): return 2\n")
+    assert project(graph, tmp_path)["retired"] == 0
+    store = lifecycle.LifecycleStore(graph)
+    sid = graph.conn.execute("SELECT source_id FROM lifecycle_sources").fetchone()[0]
+    snapshot = store.inspect("source", sid)
+    src = snapshot["source"]
+    req = {k: src[k] for k in (
+        "source_id", "revision", "source_version", "content_hash", "extractor_version",
+        "ontology_version", "location", "kind", "scope_id", "source_channel",
+    )}
+    req.update(
+        action="replace", job_id=f"{sid}:2", complete=False, retired=[],
+        checkpoint=json.loads(src["checkpoint"]), entities=[], relations=[],
+    )
+    path.write_bytes(b"def renamed(): return 3\n")
+    project(graph, tmp_path)
+    history = store.inspect("source", sid)
+    first, body, rename = [json.loads(v["token"]) for v in history["versions"]]
+    assert "retired" not in first and body["retired"] == [] and rename["retired"]
+    assert body["source_version"] == body["content_hash"] == req["content_hash"]
+    assert rename["source_version"] == rename["content_hash"] != body["source_version"]
+    expected = {
+        "source_id": sid, "status": "duplicate", "entities": 0, "relations": 0,
+        "applied_generation": snapshot["generation"], **store.status(),
+    }
+    assert store.apply(req) == expected
+    monkeypatch.setattr(lifecycle, "_native", None)
+    assert store.apply(req) == expected
+
+
 def test_project_stamps_forced_reads_and_same_size_rewrite(graph, tmp_path):
     register(graph, tmp_path)
     source = tmp_path / "a.py"

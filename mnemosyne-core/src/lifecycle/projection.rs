@@ -1148,14 +1148,24 @@ fn publish(
         "UPDATE entities SET properties=?,updated_at=?,version=?,content_hash=NULL WHERE id=?",
         entity_updates,
     )?;
-    // Reuse the generation clock: an odd interval also samples writers that
-    // advance it twice (observe + apply). Merging every edit churns small segments.
-    if incremental_nodes && generation % 5 == 0 && has_fts(db, false)? {
-        // A positive page budget only advances eligible merges. Leave explicit
-        // policies and SQLite's automatic merging in place.
+    // Sample both parities: observe + apply advances by two, but approvals
+    // advance by one. Smaller, more frequent merges spread the cost of a large run.
+    if incremental_nodes && generation % 4 < 2 && has_fts(db, false)? {
+        // Fit two new FTS blocks per 4 KiB leaf, allowing for cell headers and
+        // term boundaries. Existing segments need no rebuild. Keep custom settings.
         db.exec(
             "INSERT INTO main.entity_fts(entity_fts,rank)
-             SELECT 'merge',24 WHERE NOT EXISTS (
+             SELECT 'pgsz',1984 WHERE NOT EXISTS (
+                 SELECT 1 FROM main.entity_fts_config WHERE k!='version')
+             AND (SELECT page_size FROM pragma_page_size)=4096",
+            (),
+        )?;
+        // A positive budget advances eligible merges only, in FTS blocks.
+        db.exec(
+            "INSERT INTO main.entity_fts(entity_fts,rank)
+             SELECT 'merge',CASE WHEN (SELECT v FROM main.entity_fts_config WHERE k='pgsz')=1984
+                                 THEN 20 ELSE 24 END
+             WHERE NOT EXISTS (
                  SELECT 1 FROM main.entity_fts_config WHERE k IN ('automerge','crisismerge','usermerge'))",
             (),
         )?;

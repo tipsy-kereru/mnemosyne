@@ -90,7 +90,7 @@ fn parse(s: &str) -> WriteResult<Value> {
     serde_json::from_str(s).map_err(|e| invalid(format!("invalid lifecycle JSON: {e}")))
 }
 
-fn encode(value: &Value) -> WriteResult<String> {
+fn encode(value: &impl serde::Serialize) -> WriteResult<String> {
     serde_json::to_string(value).map_err(|e| invalid(e.to_string()))
 }
 
@@ -227,6 +227,17 @@ impl Db<'_> {
         })
     }
 
+    fn prior_job(&self, id: &str, hash: &str) -> WriteResult<Option<Value>> {
+        let row = self.one(
+            "SELECT request_digest,result FROM lifecycle_jobs WHERE job_id=?",
+            (id,),
+        )?;
+        if row.as_ref().is_some_and(|r| r["request_digest"] != hash) {
+            return Err(invalid("job_id reused for a different request"));
+        }
+        Ok(row)
+    }
+
     fn apply(
         &self,
         req: &Value,
@@ -234,25 +245,24 @@ impl Db<'_> {
         mode: source::Replacement,
     ) -> WriteResult<String> {
         let action = text(req, "action")?;
+        let local = matches!(mode, source::Replacement::Local(_));
         let job = if matches!(action, "replace" | "delete" | "execute") {
             let id = text(req, "job_id")?;
             let hash = request_hash();
-            if let Some(row) = self.one(
-                "SELECT request_digest,result FROM lifecycle_jobs WHERE job_id=?",
-                (id,),
-            )? {
-                if row["request_digest"] != hash {
-                    return Err(invalid("job_id reused for a different request"));
+            // Local jobs never replay a response. Let the insert check uniqueness
+            // and read the existing digest only on a collision.
+            if !local {
+                if let Some(row) = self.prior_job(id, &hash)? {
+                    let mut saved = parse(text(&row, "result")?)?;
+                    let mut state = self.state()?;
+                    saved["status"] = json!("duplicate");
+                    saved["applied_generation"] = saved["generation"].take();
+                    saved["generation"] = state["generation"].take();
+                    saved["wiki_dirty"] = state["wiki_dirty"].take();
+                    return encode(&saved);
                 }
-                let mut saved = parse(text(&row, "result")?)?;
-                let state = self.state()?;
-                saved["status"] = json!("duplicate");
-                saved["applied_generation"] = saved["generation"].take();
-                saved["generation"] = state["generation"].clone();
-                saved["wiki_dirty"] = state["wiki_dirty"].clone();
-                return encode(&saved);
             }
-            Some((id.to_owned(), hash))
+            Some((id, hash))
         } else {
             None
         };
@@ -264,15 +274,34 @@ impl Db<'_> {
             "execute" => changes::execute(self, req)?,
             _ => return Err(invalid("unknown lifecycle action")),
         };
+        if local && result["status"] == "duplicate" {
+            return Err(invalid("document job already exists"));
+        }
         let mut state = self.state()?;
         result["generation"] = state["generation"].take();
-        result["wiki_dirty"] = state["wiki_dirty"].take();
+        // Local deltas have no response consumer. Both replay engines replace
+        // status and wiki_dirty; keep exceptional outcomes and all public jobs.
+        if local
+            && req.get("retired").is_some()
+            && result["status"] == "applied"
+            && state["wiki_dirty"] == true
+        {
+            result.as_object_mut().unwrap().remove("status");
+        } else {
+            result["wiki_dirty"] = state["wiki_dirty"].take();
+        }
         let response = encode(&result)?;
         if let Some((id, hash)) = job {
-            self.write_one(
-                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?)",
-                (id, hash, &response, now()),
-            )?;
+            if self.exec(
+                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?) ON CONFLICT(job_id) DO NOTHING",
+                (id, &hash, &response, now()),
+            )? != 1
+            {
+                if local && self.prior_job(id, &hash)?.is_some() {
+                    return Err(invalid("document job already exists"));
+                }
+                return Err(invalid("lifecycle write was not applied"));
+            }
         }
         Ok(response)
     }

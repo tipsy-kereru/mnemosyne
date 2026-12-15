@@ -49,6 +49,28 @@ fn token(obj: &Value) -> WriteResult<(i64, &str, &str, &str, &str)> {
     ))
 }
 
+fn version_token(req: &Value) -> WriteResult<String> {
+    let mut fields = BTreeMap::from([
+        ("revision", &req["revision"]),
+        ("source_version", &req["source_version"]),
+        ("content_hash", &req["content_hash"]),
+        ("extractor_version", &req["extractor_version"]),
+        ("ontology_version", &req["ontology_version"]),
+    ]);
+    // Absence means a complete snapshot; even an empty retirement list is a delta.
+    if req["action"] == "replace" {
+        if let Some(retired) = req.get("retired") {
+            fields.insert("retired", retired);
+            // Project deltas use the content hash as their version. Store it
+            // once in the WITHOUT ROWID tree; inspection expands the token.
+            if req["source_version"] == req["content_hash"] {
+                fields.remove("source_version");
+            }
+        }
+    }
+    encode(&fields)
+}
+
 pub(super) fn observe(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
     let sid = text(req, "source_id")?;
     if sid.starts_with("legacy:") {
@@ -116,19 +138,10 @@ pub(super) fn observe(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
             ),
         )?;
     }
-    let mut version_token = json!({
-        "revision":rev, "source_version":version, "content_hash":hash,
-        "extractor_version":extractor, "ontology_version":ontology
-    });
-    // A version without this field is a complete snapshot. Deltas retire before adding.
-    if req["action"] == "replace" && req.get("retired").is_some() {
-        version_token["retired"] = req["retired"].clone();
-    }
-    let encoded = encode(&version_token)?;
     db.write_one(
         "INSERT INTO lifecycle_versions (source_id,revision,token,state,observed_at)
          VALUES (?,?,?,'pending',?)",
-        (sid, rev, encoded, timestamp),
+        (sid, rev, version_token(req)?, timestamp),
     )?;
     db.bump(false)?;
     Ok(json!({"status":"observed", "source_id":sid}))
@@ -141,10 +154,15 @@ pub(super) fn fence(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
             "stale extraction: source or processing rules changed",
         ));
     }
+    validate_checkpoint(req)?;
+    Ok(row)
+}
+
+fn validate_checkpoint(req: &Value) -> WriteResult<()> {
     if !req["checkpoint"].is_object() {
         return Err(invalid("checkpoint must be an object"));
     }
-    Ok(row)
+    Ok(())
 }
 
 fn payload(item: &Value, kind: &str) -> WriteResult<Box<RawValue>> {
@@ -462,23 +480,39 @@ struct Applied<'a> {
 }
 
 pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResult<Value> {
-    let row = fence(db, req)?;
     let local = matches!(mode, Replacement::Local(_));
     let approved_note = matches!(mode, Replacement::ApprovedNote);
     let delta = local && req.get("retired").is_some();
+    // A project delta observes and applies under the same write lock. Fence
+    // the previous revision here and publish only the final source and version.
+    let observed = delta.then(now);
+    let row = if delta {
+        validate_checkpoint(req)?;
+        let channel = text(req, "source_channel")?;
+        let scope = origin(db, req, channel)?;
+        db.one(
+            "SELECT source_id,kind,scope_id,applied_revision,applied_digest
+             FROM lifecycle_sources WHERE source_id=? AND revision=? AND applied_revision=revision
+             AND state='applied' AND kind='local-code-project' AND scope_id IS ? AND source_channel=?",
+            (text(req, "source_id")?, revision(req)? - 1, scope, channel),
+        )?
+        .ok_or_else(|| invalid("project delta requires its applied base revision"))?
+    } else {
+        if local && observe(db, req)?["status"] != "observed" {
+            return Err(invalid("concurrent document observation"));
+        }
+        fence(db, req)?
+    };
     if !delta && req["complete"] != true {
         return Err(invalid(
             "only complete, validated extraction may replace evidence",
         ));
     }
     let sid = text(&row, "source_id")?;
-    let rev = revision(&row)?;
+    let rev = revision(req)?;
     let scope = row["scope_id"].as_str();
     let applied = row["applied_revision"] == rev;
     if delta {
-        if row["kind"] != "local-code-project" || row["applied_revision"] != rev - 1 {
-            return Err(invalid("project delta requires its applied base revision"));
-        }
         projection::track_retirements(db)?;
         let retired = req["retired"]
             .as_array()
@@ -682,20 +716,50 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             }
         }
     }
-    finish(
-        db,
-        sid,
-        rev,
-        &hash,
-        &req["checkpoint"],
-        "applied",
-        req["note_text"].as_str(),
-    )?;
+    if let Some(observed) = observed {
+        finish_delta(db, req, &hash, &observed)?;
+    } else {
+        finish(db, sid, rev, &hash, &req["checkpoint"], "applied", note)?;
+    }
     let review = projection::project(db, initial)?;
     Ok(json!({
         "status": if review { "review" } else { "applied" }, "source_id":sid,
         "entities":entities, "relations":relations
     }))
+}
+
+fn finish_delta(db: &Db<'_>, req: &Value, digest: &str, observed: &str) -> WriteResult<()> {
+    let sid = text(req, "source_id")?;
+    let (rev, version, hash, extractor, ontology) = token(req)?;
+    let applied = now();
+    db.write_one(
+        "UPDATE lifecycle_sources SET revision=?1,applied_revision=?1,source_version=?2,
+         content_hash=?3,extractor_version=?4,ontology_version=?5,location=?6,
+         applied_digest=?7,checkpoint=?8,state='applied',note_text=NULL,updated_at=?9
+         WHERE source_id=?10",
+        (
+            rev,
+            version,
+            hash,
+            extractor,
+            ontology,
+            text(req, "location")?,
+            digest,
+            encode(&req["checkpoint"])?,
+            &applied,
+            sid,
+        ),
+    )?;
+    db.write_one(
+        "INSERT INTO lifecycle_versions (source_id,revision,token,state,observed_at,applied_at)
+         VALUES (?,?,?,'applied',?,?)",
+        (sid, rev, version_token(req)?, observed, applied),
+    )?;
+    // Preserve both logical generations for approvals, history and replay.
+    db.write_one(
+        "UPDATE lifecycle_state SET generation=generation+2,wiki_dirty=1 WHERE id=1",
+        (),
+    )
 }
 
 fn deactivate_source(db: &Db<'_>, sid: &str) -> WriteResult<()> {

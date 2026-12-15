@@ -238,13 +238,7 @@ impl Db<'_> {
         let result = self.transaction(true, || {
             self.document_scope(req["scope_id"].as_str())?;
             validate()?;
-            if source::observe(self, &req)?["status"] != "observed" {
-                return Err(invalid("concurrent document observation"));
-            }
-            let mode = source::Replacement::Local(groups);
-            if parse(&self.apply(&req, || request_hash, mode)?)?["status"] == "duplicate" {
-                return Err(invalid("document job already exists"));
-            }
+            self.apply(&req, || request_hash, source::Replacement::Local(groups))?;
             Ok(())
         });
         if bulk {
