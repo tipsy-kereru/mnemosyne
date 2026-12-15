@@ -1942,7 +1942,12 @@ def _run_hook(args):
 
 
 def _inject_project_scope(args):
-    """Inject @project: modifier into the query string based on --project or auto-detection."""
+    """Inject @project: modifier into the query string based on --project or auto-detection.
+
+    Auto-detection looks the project up in the database being queried, and
+    steps aside when the query already names a scope (@project:, @session:
+    or @topic:), so an explicit scope is never narrowed by the implicit one.
+    """
     if getattr(args, "global_scope", False):
         return
     if not hasattr(args, "query") or not args.query:
@@ -1954,6 +1959,9 @@ def _inject_project_scope(args):
             args.query = f"{args.query}@project:{project_name}"
         return
 
+    if any(f"@{scope}:" in args.query for scope in ("project", "session", "topic")):
+        return
+
     # Auto-detect current project
     from mnemosyne.graph.project import detect_project
     from mnemosyne.graph.knowledge_graph import KnowledgeGraph
@@ -1963,7 +1971,8 @@ def _inject_project_scope(args):
         return
 
     _, project_hash = result
-    kg = KnowledgeGraph()
+    db_path = getattr(args, "db_path", None)
+    kg = KnowledgeGraph(db_path=db_path if isinstance(db_path, str) and db_path else None)
     try:
         project = kg.get_project_by_hash(project_hash)
         if project and "@project:" not in args.query:

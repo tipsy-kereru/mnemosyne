@@ -135,6 +135,25 @@ def test_path_query_routes_around_isolated_nodes(db_path):
     kg.close()
 
 
+def test_path_query_ignores_isolated_relations(db_path):
+    """T-ISO-4: an isolated relation between visible entities is not an edge."""
+    from mnemosyne.graph.knowledge_graph import Relation
+
+    kg = KnowledgeGraph(str(db_path))
+    make_entity(kg, "alpha", "manual")
+    make_entity(kg, "omega", "manual")
+    kg.add_relation(
+        Relation(
+            id="r-iso", source_id="e-alpha", target_id="e-omega",
+            relation_type="links", properties={}, created_at="",
+        ),
+        source_channel=SOURCE_CHANNEL,
+    )
+
+    assert kg.query("path:alpha,omega")["error"] == "No path found"
+    kg.close()
+
+
 def test_stats_do_not_count_isolated_entities(db_path):
     """T-ISO-5: not even as a separate figure — a count discloses existence."""
     kg = KnowledgeGraph(str(db_path))

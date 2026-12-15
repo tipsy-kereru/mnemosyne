@@ -438,10 +438,11 @@ def _add(kg, entity_id, name, scope=None):
                   scope_id=scope.id if scope else None)
 
 
-def _link(kg, source_id, target_id):
-    kg.add_relation(Relation(id=f'{source_id}->{target_id}', source_id=source_id,
-                             target_id=target_id, relation_type='calls',
-                             properties={}, created_at=''))
+def _link(kg, source_id, target_id, scope=None, relation_type='calls', rel_id=None):
+    kg.add_relation(Relation(id=rel_id or f'{source_id}->{target_id}', source_id=source_id,
+                             target_id=target_id, relation_type=relation_type,
+                             properties={}, created_at=''),
+                    scope_id=scope.id if scope else None)
 
 
 class TestPathQuery:
@@ -485,6 +486,74 @@ class TestPathQuery:
 
         assert kg.query('path:from,to@project:Alpha')['error'] == 'No path found'
         assert kg.query('path:from,to')['path'] == ['a1', 'b1', 'a2']
+
+    def test_relation_in_other_scope_is_not_traversed(self, kg, projects):
+        alpha, beta = projects
+        _add(kg, 'e', 'e', alpha)
+        _add(kg, 'f', 'f', alpha)
+        _link(kg, 'e', 'f', beta)
+
+        assert kg.query('relation:calls@project:Alpha')['count'] == 0
+        assert kg.query('path:e,f@project:Alpha')['error'] == 'No path found'
+        assert kg.query('path:e,f')['path'] == ['e', 'f']
+
+    def test_hidden_parallel_relation_does_not_relabel_edge(self, kg, projects):
+        alpha, beta = projects
+        _add(kg, 'e', 'e', alpha)
+        _add(kg, 'f', 'f', alpha)
+        _link(kg, 'e', 'f', alpha, relation_type='calls', rel_id='r2-visible')
+        _link(kg, 'e', 'f', beta, relation_type='secret', rel_id='r1-hidden')
+
+        edges = kg.query('path:e,f@project:Alpha')['edges']
+        assert [edge['relation'] for edge in edges] == ['calls']
+
+    def test_combined_scope_modifiers_intersect(self, kg, projects):
+        alpha, beta = projects
+        alpha_topic = kg.create_scope('topic', 'AlphaTopic', parent_id=alpha.id)
+        beta_topic = kg.create_scope('topic', 'BetaTopic', parent_id=beta.id)
+        alpha_session = kg.create_scope('session', 'AlphaSession', parent_id=alpha_topic.id)
+        beta_session = kg.create_scope('session', 'BetaSession', parent_id=beta_topic.id)
+        _add(kg, 'u', 'u', beta_session)
+        _add(kg, 'w', 'w', alpha_session)
+
+        assert kg.query('entity:api@session:BetaSession@project:Alpha')['count'] == 0
+        assert kg.query('path:u,u@session:BetaSession@project:Alpha')['error'] == (
+            'Entity not found'
+        )
+        assert kg.query('path:u,u@session:BetaSession')['path'] == ['u']
+        assert [r['id'] for r in kg.query('entity:api@project:Alpha@session:AlphaSession')[
+            'results']] == ['w']
+
+    def test_concurrent_writer_is_seen_in_one_snapshot(self, kg, db_path):
+        _add(kg, 'old', 'old')
+        kg.query('path:old,old')  # prime any in-memory state
+
+        other = sqlite3.connect(db_path)
+        try:
+            other.execute(
+                "INSERT INTO entities (id, type, name, properties, created_at, updated_at) "
+                "VALUES ('late', 'api', 'late', '{}', '', '')"
+            )
+            other.execute(
+                "INSERT INTO relations (id, source_id, target_id, relation_type, created_at) "
+                "VALUES ('late->old', 'late', 'old', 'calls', '')"
+            )
+            other.commit()
+        finally:
+            other.close()
+
+        assert kg.query('path:late,old')['path'] == ['late', 'old']
+
+    def test_visible_id_takes_precedence_over_same_name(self, kg):
+        _add(kg, 'caller', 'caller')
+        _add(kg, 'impostor', 'target')
+        _add(kg, 'p', 'p')
+        _add(kg, 'target', 'Target node')
+        _link(kg, 'caller', 'impostor')
+        _link(kg, 'caller', 'p')
+        _link(kg, 'p', 'target')
+
+        assert kg.query('path:caller,target')['path'] == ['caller', 'p', 'target']
 
     def test_endpoints_by_id_and_names_ending_in_paren(self, kg):
         _add(kg, 'ui_retry', 'retryDocument')

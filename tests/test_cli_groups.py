@@ -87,6 +87,54 @@ class TestGraphGroupDispatch:
         ])
         assert ns.db_path == "/tmp/personal.db"
 
+    def test_auto_scope_uses_queried_db_and_yields_to_explicit_scope(
+        self, tmp_path, monkeypatch
+    ):
+        from argparse import Namespace
+
+        from mnemosyne.cli import _inject_project_scope
+        from mnemosyne.graph.knowledge_graph import Entity, KnowledgeGraph, Relation
+        from mnemosyne.graph.project import detect_project
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        project_dir = tmp_path / "proj"
+        (project_dir / ".git").mkdir(parents=True)
+        monkeypatch.chdir(project_dir)
+        root, project_hash = detect_project()
+
+        default_kg = KnowledgeGraph()
+        default_kg.register_project(project_hash, "Alpha", str(root))
+        default_kg.close()
+        custom_db = str(tmp_path / "custom.db")
+        custom_kg = KnowledgeGraph(db_path=custom_db)
+        scope_id = custom_kg.register_project(project_hash, "Custom", str(root))
+        for name in ("start", "end"):
+            custom_kg.add_entity(
+                Entity(id=name, type="api", name=name, properties={},
+                       created_at="", updated_at=""),
+                scope_id=scope_id,
+            )
+        custom_kg.add_relation(
+            Relation(id="start->end", source_id="start", target_id="end",
+                     relation_type="calls", properties={}, created_at=""),
+            scope_id=scope_id,
+        )
+        custom_kg.close()
+
+        def inject(query):
+            args = Namespace(query=query, global_scope=False, project=None, db_path=custom_db)
+            _inject_project_scope(args)
+            return args.query
+
+        scoped = inject("path:start,end")
+        assert scoped == "path:start,end@project:Custom"
+        custom_kg = KnowledgeGraph(db_path=custom_db)
+        try:
+            assert custom_kg.query(scoped)["path"] == ["start", "end"]
+        finally:
+            custom_kg.close()
+        assert inject("path:start,end@topic:Other") == "path:start,end@topic:Other"
+
     def test_graph_stats_verb(self):
         from mnemosyne.cli import build_parser
         ns = build_parser().parse_args(["graph", "stats"])

@@ -249,8 +249,7 @@ ISOLATED_SOURCE_CHANNELS = frozenset({"work-slack"})
 |---|---|---|
 | `query()` | `:575` | 수정자 `@channel:work-slack`가 오면 즉시 `{"error": "slack_isolated", "hint": "mnemosyne-slack query", "results": [], "count": 0}` 반환 |
 | `_build_where_clauses()` | `:698` | 모든 호출에 `{alias}.source_channel NOT IN (...)` 절을 무조건 추가 |
-| `_find_entity_ids()` | `:980` | 동일 제외 절 추가 (path 질의 입구) |
-| `_query_path()` | `:879` | `nx.subgraph_view(...)`로 격리 노드를 제외한 부분그래프에서 최단경로 계산 |
+| `_query_path()` | `:879` | `_build_where_clauses()` 제외 절로 거른 엔티티·관계를 한 문장으로 읽어, 격리 노드와 격리 관계를 모두 뺀 부분그래프에서 최단경로 계산 (끝점 조회 포함) |
 | `get_entities_by_type()` | `:558` | 동일 제외 절 추가 |
 | `get_active_entities()` | `:1112` | 동일 제외 절 추가 |
 | `get_stats()` | `:1005` | entities/relations/by_type/scope 조인 카운트에서 제외. 별도 "격리 건수" 필드는 만들지 않는다(존재 노출 방지) |
@@ -338,8 +337,7 @@ FORBIDDEN_SCOPES = ("groups:history", "groups:read", "im:history", "im:read",
 | " | `_init_session_schema` `:153`, `chat_store.init_chat_schema` 호출 직후 `:254` | `init_slack_schema(self.conn)` 호출 (멱등·가산, longdoc/chat 선례와 동일) |
 | " | `query` `:575` | `@channel:work-slack` 명시 요청 시 `slack_isolated` 오류 반환 |
 | " | `_build_where_clauses` `:698` | 제외 절 무조건 추가 |
-| " | `_query_path` `:879` | 격리 노드 제외 부분그래프에서 경로 계산 |
-| " | `_find_entity_ids` `:980` | 제외 절 추가 |
+| " | `_query_path` `:879` | 격리 노드·관계 제외 부분그래프에서 끝점 조회와 경로 계산 |
 | " | `get_entities_by_type` `:558`, `get_active_entities` `:1112`, `get_stats` `:1005` | 제외 절 추가 |
 | `mnemosyne/graph/cli.py` | `QUERY_SYNTAX` `:11`, `main` `:37` | 경계 안내 문구 추가, 결과가 `slack_isolated`면 종료 코드 2 |
 | `pyproject.toml` | `[project.scripts]` `:48` | `mnemosyne-slack = "mnemosyne.integrations.slack.cli:main"` 한 줄 추가. **의존성 블록은 건드리지 않는다.** |
@@ -677,7 +675,7 @@ class MockSlackServer:
 - **T-ISO-3** `kg.query("entity:note[x]@channel:work-slack")` → `{"error": "slack_isolated", "count": 0}`.
 - **T-ISO-4** `kg.query("path:a,b")`가 격리 노드를 경유하지 않음(격리 노드가 유일 경로면 `No path found`).
 - **T-ISO-5** `kg.get_stats()`의 `entities`/`by_type`/scope 카운트에 격리 엔티티가 포함되지 않음.
-- **T-ISO-6** `get_entities_by_type`, `get_active_entities`, `_find_entity_ids`가 격리 엔티티를 반환하지 않음.
+- **T-ISO-6** `get_entities_by_type`, `get_active_entities`, `path:` 끝점 조회가 격리 엔티티를 반환하지 않음.
 - **T-ISO-7** `mnemosyne-slack query`는 같은 데이터를 정상 반환(격리가 기능을 죽이지 않음을 확인).
 
 ### `tests/integrations/slack/test_credentials.py`
