@@ -403,9 +403,10 @@ pub(super) fn track_retirements(db: &Db<'_>) -> WriteResult<()> {
     Ok(())
 }
 
-// Keep outgoing probes on the full source key. Pair probes also check the
-// exact target, but only its tail needs space in each index entry.
-const PAIR: &str = "CREATE INDEX lifecycle_project_pair ON relations(source_id,substr(CAST(target_id AS BLOB),-12))";
+// Keep the full source for outgoing and FK probes. The target bucket only
+// narrows the search; pair readers always check the full target too.
+const PAIR: &str = "CREATE INDEX lifecycle_project_pair ON relations(source_id,substr(CAST(target_id AS BLOB),-6))";
+const PREVIOUS_PAIR: &str = "CREATE INDEX lifecycle_project_pair ON relations(source_id,substr(CAST(target_id AS BLOB),-12))";
 const WIDE_PAIR: &str = "CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)";
 
 fn needs_install(db: &Db<'_>) -> WriteResult<bool> {
@@ -444,7 +445,7 @@ pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
          EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_active_source'
             AND sql='CREATE INDEX lifecycle_active_source ON lifecycle_evidence(source_id) WHERE active=1')"
     )?.query_row((), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
-    if migrate && pair.as_deref() == Some(WIDE_PAIR) {
+    if migrate && matches!(pair.as_deref(), Some(PREVIOUS_PAIR | WIDE_PAIR)) {
         db.batch("DROP INDEX main.lifecycle_project_pair")?;
         db.batch(PAIR)?;
     }
@@ -460,7 +461,7 @@ pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
              CREATE INDEX main.lifecycle_active_source ON lifecycle_evidence(substr(source_id,-12)) WHERE active=1;",
         )?;
     }
-    if source_index && matches!(pair.as_deref(), Some(PAIR | WIDE_PAIR)) {
+    if source_index && matches!(pair.as_deref(), Some(PAIR | PREVIOUS_PAIR | WIDE_PAIR)) {
         db.batch("DROP INDEX main.idx_relations_source")?;
     }
     Ok(())
@@ -565,7 +566,7 @@ impl Initial<'_> {
             .ok_or_else(|| invalid("missing lifecycle state"))?
             .get(0)?;
         let at = timestamp.as_str();
-        let merge_search = self.entities >= 1024 && has_fts(db)?;
+        let merge_search = self.entities >= 1024 && has_fts(db, true)?;
         // The (source, revision, kind, target) key supplies the same history
         // and parallel-edge order as the general merge, without a sorter.
         // Keep the writing gate open as the outer cursor: all three insert
@@ -629,15 +630,15 @@ impl Initial<'_> {
     }
 }
 
-fn has_fts(db: &Db<'_>) -> WriteResult<bool> {
+fn has_fts(db: &Db<'_>, require_empty: bool) -> WriteResult<bool> {
     Ok(db
         .conn
         .prepare_cached(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_fts'
          AND sql LIKE 'CREATE VIRTUAL TABLE entity_fts USING fts5(%'
-         AND NOT EXISTS (SELECT 1 FROM entities)",
+         AND (NOT ?1 OR NOT EXISTS (SELECT 1 FROM entities))",
         )?
-        .exists(())?)
+        .exists((require_empty,))?)
 }
 
 pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<bool> {
@@ -1110,6 +1111,7 @@ fn publish(
     )?;
     const HISTORY: &str = "INSERT INTO entity_history
         (entity_id,type,name,properties,changed_at,change_type,version) VALUES (?,?,?,?,?,?,?)";
+    let incremental_nodes = !full && (!old_nodes.is_empty() || !history.is_empty());
     let mut inactive = Vec::with_capacity(old_nodes.len());
     for (&id, &row) in &old_nodes {
         inactive.push((
@@ -1128,8 +1130,8 @@ fn publish(
         old_nodes.into_keys().map(|id| (id,)).collect(),
     )?;
     // Finish the initial FTS merge before history and relations reuse its freed pages.
-    // Never compact an existing graph as a side effect of an incremental save.
-    let merge_search = full && nodes.is_empty() && entity_rows.len() >= 1024 && has_fts(db)?;
+    // Never force a full compaction of an existing graph on an incremental save.
+    let merge_search = full && nodes.is_empty() && entity_rows.len() >= 1024 && has_fts(db, true)?;
     upsert_graph(
         db,
         "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
@@ -1146,6 +1148,18 @@ fn publish(
         "UPDATE entities SET properties=?,updated_at=?,version=?,content_hash=NULL WHERE id=?",
         entity_updates,
     )?;
+    // Reuse the generation clock: an odd interval also samples writers that
+    // advance it twice (observe + apply). Merging every edit churns small segments.
+    if incremental_nodes && generation % 5 == 0 && has_fts(db, false)? {
+        // A positive page budget only advances eligible merges. Leave explicit
+        // policies and SQLite's automatic merging in place.
+        db.exec(
+            "INSERT INTO main.entity_fts(entity_fts,rank)
+             SELECT 'merge',24 WHERE NOT EXISTS (
+                 SELECT 1 FROM main.entity_fts_config WHERE k IN ('automerge','crisismerge','usermerge'))",
+            (),
+        )?;
+    }
     db.many(HISTORY, history)?;
     db.many(
         "UPDATE relations SET properties=?,version=? WHERE id=?",
@@ -1157,12 +1171,17 @@ fn publish(
     let rebuild = if full && edges.is_empty() && relation_rows.len() >= 1024 {
         db.conn
             .prepare_cached(
-                "SELECT (SELECT sql=?1 FROM sqlite_master WHERE name='lifecycle_project_pair'
-                 AND sql IN (?1,?2) AND NOT EXISTS (SELECT 1 FROM relations)
+                "SELECT (SELECT sql FROM sqlite_master WHERE name='lifecycle_project_pair'
+                 AND NOT EXISTS (SELECT 1 FROM relations)
                  AND EXISTS (SELECT 1 FROM sqlite_master WHERE name='idx_relations_target'
                      AND sql='CREATE INDEX idx_relations_target ON relations(target_id)'))",
             )?
-            .query_row((PAIR, WIDE_PAIR), |r| r.get::<_, Option<bool>>(0))?
+            .query_row((), |r| {
+                let sql = r.get_ref(0)?;
+                Ok([PAIR, PREVIOUS_PAIR, WIDE_PAIR]
+                    .into_iter()
+                    .find(|key| sql == rusqlite::types::ValueRef::Text(key.as_bytes())))
+            })?
     } else {
         None
     };
@@ -1177,9 +1196,9 @@ fn publish(
          scope_id=excluded.scope_id,source_channel=excluded.source_channel",
         relation_rows,
     )?;
-    if let Some(compact) = rebuild {
+    if let Some(pair) = rebuild {
         db.batch("CREATE INDEX main.idx_relations_target ON relations(target_id)")?;
-        db.batch(if compact { PAIR } else { WIDE_PAIR })?;
+        db.batch(pair)?;
     }
     Ok(())
 }

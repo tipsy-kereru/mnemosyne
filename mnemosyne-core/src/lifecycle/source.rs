@@ -538,16 +538,6 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
     } else {
         None
     };
-    // Enroll while each validated ID is hot, before writing the sorted evidence.
-    // Scanning the evidence index afterwards rereads spilled WAL pages.
-    let mut owners = if fresh {
-        Some(
-            db.conn
-                .prepare_cached("INSERT INTO lifecycle_managed VALUES (?,?,?)")?,
-        )
-    } else {
-        None
-    };
     let mut entity_ids = HashSet::new();
     let mut external = Vec::with_capacity(if local { 0 } else { entities + relations });
     for (index, (kind, key)) in [("entity", "entities"), ("relation", "relations")]
@@ -569,14 +559,10 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             if retained(kind, id)? {
                 return Err(invalid("project evidence already active"));
             }
-            if let Some(stmt) = &mut owners {
-                if stmt.execute((kind, id, scope))? != 1 {
-                    return Err(invalid("incomplete lifecycle batch"));
-                }
-                Ok(())
-            } else {
-                db.enroll(kind, id, scope)
+            if !fresh {
+                db.enroll(kind, id, scope)?;
             }
+            Ok(())
         };
         match &mode {
             Replacement::Local(groups) => {
@@ -612,7 +598,6 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         }
     }
     drop(entity_ids);
-    drop(owners);
     let payloads = match mode {
         Replacement::Local(groups) => Payloads::Local(groups),
         _ => Payloads::External(external),
@@ -663,13 +648,28 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             Ok(())
         };
         match input.payloads {
-            Payloads::Local(groups) => {
-                // Hash in extraction order first. Cluster initial writes by target
-                // so projection reads adjacent payload pages in the WAL.
-                for (kind, mut claims) in ["entity", "relation"].into_iter().zip(groups) {
-                    if initial.is_some() {
-                        Claim::sort(&mut claims);
+            Payloads::Local(mut groups) => {
+                // Hash in extraction order, then share one ordering across both
+                // B-trees. Finish ownership before evidence can evict its pages.
+                if initial.is_some() {
+                    for claims in &mut groups {
+                        Claim::sort(claims);
                     }
+                }
+                let kinds = ["entity", "relation"];
+                if fresh {
+                    let mut owners = db
+                        .conn
+                        .prepare_cached("INSERT INTO lifecycle_managed VALUES (?,?,?)")?;
+                    for (kind, claims) in kinds.into_iter().zip(&groups) {
+                        for claim in claims {
+                            if owners.execute((kind, claim.id(), scope))? != 1 {
+                                return Err(invalid("incomplete lifecycle batch"));
+                            }
+                        }
+                    }
+                }
+                for (kind, claims) in kinds.into_iter().zip(groups) {
                     for claim in claims {
                         insert(kind, claim.id(), &claim.data)?;
                     }

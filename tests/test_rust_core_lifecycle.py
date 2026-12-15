@@ -656,12 +656,35 @@ def test_active_source_suffix_collision_never_retires_another_source(graph):
     assert graph.get_entity("right-node").properties["evidence"][0]["source_id"] == right
 
 
+@pytest.mark.parametrize("custom_merge", [False, True])
+def test_incremental_entity_merges_keep_fts_searchable_and_respect_policy(graph, custom_merge):
+    conn = graph.conn
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='entity_fts'").fetchone():
+        pytest.skip("SQLite without FTS5")
+    source(graph, token("base"), [entity(f"base{i}") for i in range(30)])
+    if custom_merge:
+        conn.execute("INSERT INTO entity_fts(entity_fts,rank) VALUES('automerge',0)")
+        conn.commit()
+    for i in range(8):
+        source(graph, token(f"edit{i}"), [entity(f"item{i}", status="findme")])
+    segments = conn.execute("SELECT count(DISTINCT segid) FROM entity_fts_idx").fetchone()[0]
+    if custom_merge:
+        assert segments >= 8
+    else:
+        assert segments < 8
+    source(graph, token("edit2", 2), [entity("item2", status="newtoken")])
+    assert conn.execute("SELECT count(*) FROM entity_fts WHERE entity_fts MATCH 'findme'").fetchone()[0] == 7
+    assert conn.execute("SELECT name FROM entity_fts WHERE entity_fts MATCH 'newtoken'").fetchone()[0] == "item2"
+    conn.execute("INSERT INTO entity_fts(entity_fts,rank) VALUES('integrity-check',1)")
+    conn.rollback()
+
+
 def test_relation_pair_suffix_collision_keeps_exact_edges_and_last_label(graph, monkeypatch):
     from mnemosyne_core import RelationQuery, query_relations
 
     from mnemosyne.retrieval.strategies.graph import GraphStrategy
 
-    left, right = "앞:0123456789ab", "뒤:0123456789ab"
+    left, right = "앞:0123456789ab", "뒤:fedcba6789ab"
     nodes = [entity(), entity(left), entity(right)]
     edges = [relation("a", target=left), relation("b", target=right)]
     edges[1]["relation_type"] = "other"
@@ -722,12 +745,12 @@ def test_bulk_document_projection_preserves_escaped_provenance(graph, tmp_path):
     assert raw == json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-@pytest.mark.parametrize("old_target", [
-    "(active,kind,target_id)",
-    "(kind,target_id) WHERE active=1",
-    "(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1",
+@pytest.mark.parametrize(("old_target", "old_pair"), [
+    ("(active,kind,target_id)", "target_id"),
+    ("(kind,target_id) WHERE active=1", "target_id"),
+    ("(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1", "substr(CAST(target_id AS BLOB),-12)"),
 ])
-def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, old_target):
+def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, old_target, old_pair):
     source(graph, token("cold"), [entity("other")])
     source(graph, token(), [entity(status="priorword"), entity("task")], [relation(weight=1)])
     conn = graph.conn
@@ -737,7 +760,7 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, 
         DROP INDEX lifecycle_active_source;
         CREATE INDEX lifecycle_active_source ON lifecycle_evidence(source_id) WHERE active=1;
         DROP INDEX lifecycle_project_pair;
-        CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id);
+        CREATE INDEX lifecycle_project_pair ON relations(source_id,{old_pair});
         CREATE INDEX idx_relations_source ON relations(source_id);
         CREATE TEMP TRIGGER reject_job BEFORE INSERT ON lifecycle_jobs
         BEGIN SELECT RAISE(ABORT,'interrupted'); END;
@@ -769,13 +792,17 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, 
     finally:
         conn.set_authorizer(None)
     assert [row[0] for row in conn.execute(target_key)] == previous
-    pair_key = "SELECT name FROM pragma_index_info('lifecycle_project_pair') WHERE seqno=1"
-    assert conn.execute(pair_key).fetchone()[0] == "target_id"
+    pair_key = "SELECT sql FROM sqlite_master WHERE name='lifecycle_project_pair'"
+    assert conn.execute(pair_key).fetchone()[0].endswith(f"(source_id,{old_pair})")
     active_key = "SELECT name FROM pragma_index_info('lifecycle_active_source')"
     assert conn.execute(active_key).fetchone()[0] == "source_id"
     assert lifecycle._native.migrate_graph(conn) is None
     assert [row[0] for row in conn.execute(target_key)] == [None]
-    assert conn.execute(pair_key).fetchone()[0] is None
+    plan = conn.execute("""
+        EXPLAIN QUERY PLAN SELECT rowid FROM relations WHERE source_id=?1 AND target_id=?2
+        AND substr(CAST(target_id AS BLOB),-6)=substr(CAST(?2 AS BLOB),-6)
+    """, ("project", "task")).fetchall()
+    assert any("lifecycle_project_pair" in row[3] and "<expr>=?" in row[3] for row in plan)
     assert conn.execute("SELECT partial FROM pragma_index_list('lifecycle_evidence') "
                         "WHERE name='lifecycle_evidence_active'").fetchone()[0] == 1
     assert conn.execute(active_key).fetchone()[0] is None

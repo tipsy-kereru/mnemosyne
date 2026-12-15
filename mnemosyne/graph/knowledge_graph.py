@@ -459,7 +459,7 @@ class KnowledgeGraph:
                            r.scope_id,r.source_channel
                     FROM temp.lifecycle_projection_delta d LEFT JOIN relations r ON r.rowid=(
                         SELECT rowid FROM relations WHERE source_id=d.first AND target_id=d.second
-                        AND substr(CAST(target_id AS BLOB),-12)=substr(CAST(d.second AS BLOB),-12)
+                        AND substr(CAST(target_id AS BLOB),-6)=substr(CAST(d.second AS BLOB),-6)
                         ORDER BY rowid DESC LIMIT 1)
                     WHERE d.kind='edge'"""):
                     if row["source_id"] is not None:
@@ -900,7 +900,7 @@ class KnowledgeGraph:
         condition = "r.id=?" if operation == "relation_id" else "r.relation_type=?"
         if len(args) == 3:
             condition += " AND r.source_id=? AND r.target_id=?"
-            condition += " AND substr(CAST(r.target_id AS BLOB),-12)=substr(CAST(? AS BLOB),-12)"
+            condition += " AND substr(CAST(r.target_id AS BLOB),-6)=substr(CAST(? AS BLOB),-6)"
             args = (*args, args[2])
         return self.conn.execute(
             "SELECT r.id,r.source_id,r.target_id,r.relation_type,r.properties,r.created_at,"
