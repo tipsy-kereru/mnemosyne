@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import zlib
 from contextlib import closing
 from pathlib import Path
 
@@ -453,8 +454,10 @@ def test_project_large_legacy_parse_moves_once_and_recovers(graph, tmp_path):
     conn = graph.conn
     external = "SELECT facts FROM lifecycle_project_facts WHERE path='lib.py'"
     inline = "SELECT facts FROM lifecycle_project_files WHERE path='lib.py'"
-    facts = conn.execute(external).fetchone()[0]
-    assert "hidden_text" not in facts and not conn.execute(inline).fetchone()[0]
+    packed = conn.execute(external).fetchone()[0]
+    facts = zlib.decompress(packed).decode()
+    assert len(packed) < len(facts) and "hidden_text" not in facts
+    assert not conn.execute(inline).fetchone()[0]
     # Recreate an inline v4 checkpoint without the side table or its triggers.
     conn.execute("UPDATE lifecycle_project_files SET facts=? WHERE path='lib.py'", (facts,))
     conn.executescript("""
@@ -487,7 +490,13 @@ def test_project_large_legacy_parse_moves_once_and_recovers(graph, tmp_path):
     """)
     path.write_bytes(body + b"# recover\n")
     assert project(graph, tmp_path)["parsed_files"] == 2
-    assert conn.execute(external).fetchone()[0] == facts
+    assert zlib.decompress(conn.execute(external).fetchone()[0]).decode() == facts
+    for damaged in (packed[:-5], zlib.compress(b"{}")):
+        conn.execute("UPDATE lifecycle_project_facts SET facts=? WHERE path='lib.py'", (damaged,))
+        conn.commit()
+        path.write_bytes(path.read_bytes() + b"# retry\n")
+        assert project(graph, tmp_path)["parsed_files"] == 2
+        assert zlib.decompress(conn.execute(external).fetchone()[0]).decode() == facts
     assert calls(graph) == {("use", "function", "f0", "lib.py")}
     path.write_bytes(b"def f0(): pass\n")
     project(graph, tmp_path)
@@ -500,6 +509,52 @@ def test_project_large_legacy_parse_moves_once_and_recovers(graph, tmp_path):
     assert calls(graph) == {("use", "call_target", "f0", None)}
 
 
+def test_bulk_projection_respects_bind_limit_and_rolls_back_skipped_edge(graph, tmp_path):
+    register(graph, tmp_path)
+    (tmp_path / "many.py").write_bytes(
+        b"".join(f"def f{i}(): pass\n".encode() for i in range(75))
+    )
+    conn = graph.conn
+    conn.executescript("""
+        CREATE TRIGGER skip_edge BEFORE INSERT ON relations
+        WHEN (SELECT count(*) FROM relations)=40 BEGIN SELECT RAISE(IGNORE); END;
+    """)
+    # Exercise full batches and the tail even on builds with a high default variable limit.
+    if hasattr(conn, "setlimit"):
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 180)
+    with pytest.raises(ValueError, match="incomplete lifecycle batch"):
+        project(graph, tmp_path)
+    for table in ("entities", "relations", "entity_history", "lifecycle_evidence", "lifecycle_jobs"):
+        assert not conn.execute(f"SELECT 1 FROM {table}").fetchone()
+    conn.execute("DROP TRIGGER skip_edge")
+    stats = project(graph, tmp_path)
+    assert stats["entities"] == 76 and stats["relations"] == 75
+    assert graph.query("search:f74")["count"] == 1
+    assert conn.execute("SELECT count(*) FROM entity_history").fetchone()[0] == 76
+
+
+def test_bulk_scan_reports_first_path_and_retries_without_partial_results(graph, tmp_path):
+    register(graph, tmp_path)
+    paths = [tmp_path / f"part{i:03}.py" for i in range(80)]
+    for i, path in enumerate(paths):
+        path.write_bytes(f"def f{i}(): pass\n".encode())
+    paths[9].write_bytes(b"def first(:\n")
+    paths[71].write_bytes(b"def second(:\n")
+    with pytest.raises(ValueError, match=r"part009\.py: Tree-sitter syntax error"):
+        project(graph, tmp_path)
+    assert not graph.conn.execute("SELECT 1 FROM lifecycle_sources").fetchone()
+    paths[9].write_bytes(b"def f9(): pass\n")
+    paths[71].write_bytes(b"from part009 import f9\ndef f71(): f9()\n")
+    assert project(graph, tmp_path)["parsed_files"] == len(paths)
+    assert calls(graph) == {("f71", "function", "f9", "part009.py")}
+    replay = project(graph, tmp_path, full_scan=True)
+    assert replay["hashed_files"] == len(paths) and replay["parsed_files"] == 0
+    paths[9].write_bytes(b"def renamed(): pass\n")
+    diff = project(graph, tmp_path, full_scan=True)
+    assert diff["parsed_files"] == 1 and diff["affected"] == ["part009.py", "part071.py"]
+    assert calls(graph) == {("f71", "call_target", "f9", None)}
+
+
 def test_bulk_project_restores_page_cache_after_rollback(graph, tmp_path):
     register(graph, tmp_path)
     (tmp_path / "bulk.py").write_bytes(
@@ -508,16 +563,22 @@ def test_bulk_project_restores_page_cache_after_rollback(graph, tmp_path):
     conn = graph.conn
     conn.executescript("""
         PRAGMA cache_size=-2000;
-        CREATE TRIGGER interrupt BEFORE INSERT ON lifecycle_sources
+        CREATE TRIGGER interrupt BEFORE INSERT ON entity_history
         BEGIN SELECT RAISE(ABORT,'interrupted'); END;
     """)
     with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
         project(graph, tmp_path)
     assert conn.execute("PRAGMA cache_size").fetchone()[0] == -2000
     assert not conn.execute("SELECT 1 FROM lifecycle_sources").fetchone()
+    assert not graph.query("search:f2099")["count"]
     conn.executescript("DROP TRIGGER interrupt; PRAGMA cache_size=-8192;")
     assert project(graph, tmp_path)["entities"] >= 2100
     assert conn.execute("PRAGMA cache_size").fetchone()[0] == -8192
+    assert graph.query("search:f2099")["count"] == 1
+    (tmp_path / "bulk.py").write_bytes(b"def replacement(): pass\n")
+    project(graph, tmp_path)
+    assert not graph.query("search:f2099")["count"]
+    assert graph.query("search:replacement")["count"] == 1
 
 
 def test_project_cache_damage_rebuilds_from_disk_and_rolls_back(graph, tmp_path):

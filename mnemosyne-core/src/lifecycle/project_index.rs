@@ -174,6 +174,14 @@ fn event_files(
     Ok(Some(files))
 }
 
+struct ScannedFile {
+    name: String,
+    stamp: Option<String>,
+    hash: String,
+    hashed: bool,
+    facts: Option<(code::Parsed, code::Bindings)>,
+}
+
 fn scan(
     root: &Path,
     excluded: &[PathBuf],
@@ -182,7 +190,7 @@ fn scan(
     forced: &BTreeSet<String>,
     full: bool,
     events: bool,
-    mut visit: impl FnMut(&str, &str, &[u8]) -> WriteResult<()>,
+    mut updates: Option<&mut code_index::Files>,
 ) -> WriteResult<Scan> {
     let subset = if events && !full {
         event_files(root, excluded, forced, previous)?
@@ -190,7 +198,7 @@ fn scan(
         None
     };
     let direct = subset.is_some();
-    let files = if let Some(files) = subset {
+    let mut files = if let Some(files) = subset {
         files
     } else {
         let mut extensions = Vec::from(code::EXTENSIONS.map(String::from));
@@ -203,46 +211,87 @@ fn scan(
     let mut hashed = 0;
     let mut go_mod = None;
     let mut has_go = false;
-    for file in files {
-        let relative = file
-            .strip_prefix(root)
-            .map_err(|_| invalid("file outside project"))?;
+    files.retain(|file| {
         let ext = file.extension().unwrap().to_str().unwrap();
         if ext.eq_ignore_ascii_case("mod") {
-            if relative == Path::new("go.mod") {
-                go_mod = Some(file);
+            if file.strip_prefix(root).ok() == Some(Path::new("go.mod")) {
+                go_mod = Some(file.clone());
             }
-            continue;
+            return false;
         }
         has_go |= ext.eq_ignore_ascii_case("go");
-        let name = relative
+        true
+    });
+    let parse = updates.is_some();
+    let read = |file: &PathBuf| -> WriteResult<ScannedFile> {
+        let name = file
+            .strip_prefix(root)
+            .map_err(|_| invalid("file outside project"))?
             .to_str()
             .ok_or_else(|| invalid("project path is not UTF-8"))?;
         #[cfg(windows)]
         let name = name.replace('\\', "/");
-        #[cfg(windows)]
-        let name = name.as_str();
-        let stamp = file_changes::stamp(&file)?;
-        let cached = previous.hashes.get(name).filter(|_| {
+        #[cfg(not(windows))]
+        let name = name.to_owned();
+        let stamp = file_changes::stamp(file)?;
+        let previous_hash = previous.hashes.get(&name);
+        let cached = previous_hash.filter(|_| {
             !events
                 && !full
                 && stamp.is_some()
-                && stamps.get(name) == Some(&stamp)
-                && !forced.contains(name)
+                && stamps.get(&name) == Some(&stamp)
+                && !forced.contains(&name)
         });
-        let hash = if let Some(hash) = cached {
-            hash.clone()
+        let (hash, facts) = if let Some(hash) = cached {
+            (hash.clone(), None)
         } else {
-            let (hash, bytes) = snapshot(&file, Some(code::MAX_BYTES))?;
-            if stamp.is_some() && stamp != file_changes::stamp(&file)? {
+            let (hash, bytes) = snapshot(file, Some(code::MAX_BYTES))?;
+            if stamp.is_some() && stamp != file_changes::stamp(file)? {
                 return Err(invalid(format!("file changed while reading: {name}")));
             }
-            hashed += 1;
-            visit(name, &hash, &bytes)?;
-            hash
+            let facts = (parse && previous_hash != Some(&hash))
+                .then(|| parse_file(&name, &bytes))
+                .transpose()?;
+            (hash, facts)
         };
-        current.insert(name.to_owned(), stamp);
-        manifest.hashes.insert(name.to_owned(), hash);
+        Ok(ScannedFile {
+            name,
+            stamp,
+            hash,
+            hashed: cached.is_none(),
+            facts,
+        })
+    };
+    let mut record = |file: ScannedFile| {
+        if let (Some(files), Some(facts)) = (&mut updates, file.facts) {
+            files.insert(file.name.clone(), facts);
+        }
+        hashed += usize::from(file.hashed);
+        current.insert(file.name.clone(), file.stamp);
+        manifest.hashes.insert(file.name, file.hash);
+    };
+    // Only snapshots and parsing run concurrently. Join in discovery order so the first
+    // error and the committed manifest stay deterministic, without sharing the SQLite handle.
+    if full && files.len() >= 64 {
+        std::thread::scope(|scope| -> WriteResult<()> {
+            let mut workers = Vec::new();
+            for chunk in files.chunks(files.len().div_ceil(8)) {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    chunk.iter().map(read).collect::<WriteResult<Vec<_>>>()
+                })?);
+            }
+            for worker in workers {
+                let batch = worker
+                    .join()
+                    .map_err(|_| invalid("project scan worker panicked"))??;
+                batch.into_iter().for_each(&mut record);
+            }
+            Ok(())
+        })?;
+    } else {
+        for file in &files {
+            record(read(file)?);
+        }
     }
     if let Some(file) = go_mod.filter(|_| has_go) {
         let bytes = crate::documents::read_bytes(&file, Some(code::MAX_BYTES))?;
@@ -408,13 +457,13 @@ impl Db<'_> {
             let Some(row) = rows.next()? else {
                 return Ok(false);
             };
-            let Ok(facts) = row.get_ref(0)?.as_str() else {
+            let Some(facts) = checkpoint::decode_facts(row.get_ref(0)?) else {
                 return Ok(false);
             };
-            if row.get_ref(1)?.as_str().ok() != Some(sha256(facts).as_str()) {
+            if row.get_ref(1)?.as_str().ok() != Some(sha256(&facts).as_str()) {
                 return Ok(false);
             }
-            let Ok(data) = serde_json::from_str(facts) else {
+            let Ok(data) = serde_json::from_str(&facts) else {
                 return Ok(false);
             };
             files.insert(path, data);
@@ -536,21 +585,17 @@ impl Db<'_> {
         }
         let forced = file_changes::hints(root, &options.changed, options.git_changes)?;
         let mut updates = code_index::Files::new();
+        let empty = Manifest::default();
         let read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
             scan(
                 root,
                 &skip,
-                previous,
+                if reuse { previous } else { &empty },
                 &stamps,
                 &forced,
                 options.full_scan || !reuse,
                 events,
-                |name, hash, bytes| {
-                    if !reuse || previous.hashes.get(name).is_none_or(|old| old != hash) {
-                        updates.insert(name.to_owned(), parse_file(name, bytes)?);
-                    }
-                    Ok(())
-                },
+                Some(updates),
             )
         };
         let mut cache_reads = cache.files.len();
@@ -690,7 +735,7 @@ impl Db<'_> {
                 &forced,
                 (watching && !direct) || options.full_scan,
                 direct,
-                |_, _, _| Ok(()),
+                None,
             )?;
             let matches = if verified.direct {
                 forced

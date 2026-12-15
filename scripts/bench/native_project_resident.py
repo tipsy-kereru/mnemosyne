@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import zlib
 from collections import Counter
 from contextlib import closing, contextmanager
 from hashlib import sha256
@@ -182,7 +183,8 @@ def checkpoint_state(conn, version, stats, identity, revision, expected):
                 "SELECT facts FROM lifecycle_project_facts WHERE source_id=? AND path=?",
                 (identity[0], path),
             )
-        assert file_hash == expected_hash and sha256(facts.encode()).hexdigest() == digest, path
+        raw = zlib.decompress(facts) if isinstance(facts, bytes) else facts.encode()
+        assert file_hash == expected_hash and sha256(raw).hexdigest() == digest, path
         if stamp is not None:
             assert int(stamp.split(":", 4)[3]) == length, (path, stamp, length)
         hashes[path] = file_hash

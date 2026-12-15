@@ -525,6 +525,51 @@ fn changed<'a>(
     )))
 }
 
+// Entity and relation upserts bind the same nine SQL types in the same order.
+type GraphRow<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    i64,
+    Option<&'a str>,
+    &'a str,
+);
+
+fn upsert_graph(db: &Db<'_>, sql: &str, rows: Vec<GraphRow<'_>>) -> WriteResult<()> {
+    use rusqlite::{limits::Limit, params_from_iter, ToSql};
+
+    // Each trigger-bearing statement journals dirty index pages for statement rollback.
+    // Share that work across rows, without retaining large statements in the watcher cache.
+    if rows.len() < 16 {
+        return db.many(sql, rows);
+    }
+    let variables = db.conn.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER) as usize;
+    let limit = (variables / 9).clamp(1, 1024);
+    let mut pending = rows.as_slice();
+    while !pending.is_empty() {
+        let width = pending.len().min(limit);
+        let extra = "(?,?,?,?,?,?,?,?,?),".repeat(width - 1);
+        let batch_sql = sql.replacen("VALUES ", &format!("VALUES {extra}"), 1);
+        let mut stmt = db.conn.prepare(&batch_sql)?;
+        let mut batches = pending.chunks_exact(width);
+        for batch in &mut batches {
+            let params = batch.iter().flat_map(
+                |(a, b, c, d, e, f, version, scope, channel)| -> [&dyn ToSql; 9] {
+                    [a, b, c, d, e, f, version, scope, channel]
+                },
+            );
+            if stmt.execute(params_from_iter(params))? != batch.len() {
+                return Err(invalid("incomplete lifecycle batch"));
+            }
+        }
+        pending = batches.remainder();
+    }
+    Ok(())
+}
+
 fn publish(
     db: &Db<'_>,
     entities: &[(&str, Value)],
@@ -701,13 +746,30 @@ fn publish(
         "DELETE FROM entities WHERE id=?",
         old_nodes.into_keys().map(|id| (id,)).collect(),
     )?;
-    db.many(
+    // Finish the initial FTS merge before history and relations reuse its freed pages.
+    // Never compact an existing graph as a side effect of an incremental save.
+    let merge_search = full
+        && nodes.is_empty()
+        && entity_rows.len() >= 1024
+        && db
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_fts'
+                 AND sql LIKE 'CREATE VIRTUAL TABLE entity_fts USING fts5(%'
+                 AND NOT EXISTS (SELECT 1 FROM entities)",
+            )?
+            .exists(())?;
+    upsert_graph(
+        db,
         "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET type=excluded.type,name=excluded.name,
          properties=excluded.properties,updated_at=excluded.updated_at,version=excluded.version,
          scope_id=excluded.scope_id,source_channel=excluded.source_channel,content_hash=NULL",
         entity_rows,
     )?;
+    if merge_search {
+        db.exec("INSERT INTO entity_fts(entity_fts) VALUES('optimize')", ())?;
+    }
     // Naming unchanged indexed columns in SET still makes SQLite maintain their B-trees.
     db.many(
         "UPDATE entities SET properties=?,updated_at=?,version=?,content_hash=NULL WHERE id=?",
@@ -718,7 +780,8 @@ fn publish(
         "UPDATE relations SET properties=?,version=? WHERE id=?",
         relation_updates,
     )?;
-    db.many(
+    upsert_graph(
+        db,
         "INSERT INTO relations (id,source_id,target_id,relation_type,properties,created_at,version,scope_id,source_channel)
          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET properties=excluded.properties,version=excluded.version,
          source_id=excluded.source_id,target_id=excluded.target_id,relation_type=excluded.relation_type,

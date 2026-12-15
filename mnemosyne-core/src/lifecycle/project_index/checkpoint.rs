@@ -1,9 +1,27 @@
 //! The source row commits the manifest and graph digests. File rows own the variable-size data.
 use super::*;
+use rusqlite::types::ValueRef;
+use std::borrow::Cow;
 use std::ops::Bound::{Included, Unbounded};
 
 // Leave room for the key, hashes and stamp below a 4 KiB index page's local payload limit.
 const INLINE_BYTES: usize = 640;
+
+// SQLite TEXT is the original JSON format; BLOB is zlib. Never inflate unbounded cache data.
+const MAX_INFLATED_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) fn decode_facts(value: ValueRef<'_>) -> Option<Cow<'_, str>> {
+    match value {
+        ValueRef::Text(raw) => Some(Cow::Borrowed(std::str::from_utf8(raw).ok()?)),
+        ValueRef::Blob(raw) => {
+            let bytes =
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, MAX_INFLATED_BYTES)
+                    .ok()?;
+            Some(Cow::Owned(String::from_utf8(bytes).ok()?))
+        }
+        _ => None,
+    }
+}
 
 #[derive(Deserialize)]
 struct Header {
@@ -225,10 +243,17 @@ impl Db<'_> {
                 serde_json::to_string(&cache.files[path]).map_err(|e| invalid(e.to_string()))?;
             let external = facts.len() > INLINE_BYTES;
             if external {
+                let packed = (4096..=MAX_INFLATED_BYTES)
+                    .contains(&facts.len())
+                    .then(|| miniz_oxide::deflate::compress_to_vec_zlib(facts.as_bytes(), 1));
+                let payload: &dyn rusqlite::ToSql = match packed.as_ref() {
+                    Some(bytes) if bytes.len() < facts.len() => bytes,
+                    _ => &facts,
+                };
                 self.write_one(
                     "INSERT INTO lifecycle_project_facts VALUES (?,?,?)
                      ON CONFLICT(source_id,path) DO UPDATE SET facts=excluded.facts",
-                    (sid, path, &facts),
+                    (sid, path, payload),
                 )?;
             }
             if stmt.execute((
