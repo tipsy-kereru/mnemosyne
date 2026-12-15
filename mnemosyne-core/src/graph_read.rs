@@ -249,11 +249,13 @@ fn relations(
         params.push(id);
     } else {
         sql.push_str(" AND r.relation_type=?");
+        params.extend(args.iter().map(String::as_str));
         if args.len() == 3 {
             sql.push_str(" AND r.source_id=? AND r.target_id=?");
+            sql.push_str(crate::graph_common::PAIR_TARGET);
+            params.push(&args[2]);
         }
         sql.push_str(" ORDER BY r.rowid");
-        params.extend(args.iter().map(String::as_str));
     }
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(params), |row| row.try_into())?;
@@ -321,7 +323,9 @@ fn path(conn: &Connection, filters: &Filters, start: &str, end: &str) -> SqlResu
     // Parallel edges retain their first neighbor position but the last visible label.
     let mut labels = conn.prepare_cached(&format!(
         "SELECT relation_type FROM relations r
-        WHERE r.source_id=? AND r.target_id=? AND {edge_filter} ORDER BY r.rowid DESC LIMIT 1"
+        WHERE r.source_id=?1 AND r.target_id=?2
+          AND substr(CAST(r.target_id AS BLOB),-12)=substr(CAST(?2 AS BLOB),-12)
+          AND {edge_filter} ORDER BY r.rowid DESC LIMIT 1"
     ))?;
     let kinds = path
         .windows(2)

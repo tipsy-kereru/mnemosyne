@@ -158,40 +158,58 @@ impl<'de: 'a, 'a> serde::Deserialize<'de> for LocalProperty<'a> {
 // it inside INSERT ... SELECT so SQLite can consume each result immediately.
 pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
-    conn.create_scalar_function(
-        "mnemosyne_project_properties",
-        4,
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DIRECTONLY
-            | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            let field = |i| {
-                ctx.get_raw(i)
-                    .as_str()
-                    .map_err(|_| rusqlite::Error::InvalidQuery)
-            };
-            let LocalClaim {
-                mut properties,
-                excerpt,
-                locator,
-            } = serde_json::from_str(field(0)?)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-            let location = field(3)?;
-            let record = LocalEvidence {
-                excerpt,
-                location,
-                locator,
-                revision: ctx.get(2)?,
-                source_id: field(1)?,
-            };
-            properties.insert("evidence", LocalProperty::Evidence([&record]));
-            properties.insert("review_required", LocalProperty::Review(false));
-            properties.insert("source_file", LocalProperty::File(location));
-            properties.insert("source_files", LocalProperty::Files([location]));
-            serde_json::to_string(&properties)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
-        },
-    )
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DIRECTONLY
+        | FunctionFlags::SQLITE_DETERMINISTIC;
+    let json_error = |e| rusqlite::Error::UserFunctionError(Box::new(e));
+    // Local edges have no per-row excerpt or locator. SQLite already decoded
+    // the payload for the endpoints; only merge its properties into the template.
+    conn.create_scalar_function("mnemosyne_project_relation", 2, flags, move |ctx| {
+        let props = ctx
+            .get_raw(0)
+            .as_str()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if props == "{}" {
+            return ctx.get::<String>(1);
+        }
+        let defaults = ctx.get_or_create_aux(
+            1,
+            |value| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(
+                    value.as_bytes()?,
+                )?)
+            },
+        )?;
+        let mut fields: BTreeMap<&str, &RawValue> =
+            serde_json::from_str(props).map_err(json_error)?;
+        fields.extend(defaults.iter().map(|(k, v)| (k.as_str(), v.as_ref())));
+        serde_json::to_string(&fields).map_err(json_error)
+    })?;
+    conn.create_scalar_function("mnemosyne_project_properties", 4, flags, move |ctx| {
+        let field = |i| {
+            ctx.get_raw(i)
+                .as_str()
+                .map_err(|_| rusqlite::Error::InvalidQuery)
+        };
+        let LocalClaim {
+            mut properties,
+            excerpt,
+            locator,
+        } = serde_json::from_str(field(0)?).map_err(json_error)?;
+        let location = field(3)?;
+        let record = LocalEvidence {
+            excerpt,
+            location,
+            locator,
+            revision: ctx.get(2)?,
+            source_id: field(1)?,
+        };
+        properties.insert("evidence", LocalProperty::Evidence([&record]));
+        properties.insert("review_required", LocalProperty::Review(false));
+        properties.insert("source_file", LocalProperty::File(location));
+        properties.insert("source_files", LocalProperty::Files([location]));
+        serde_json::to_string(&properties).map_err(json_error)
+    })
 }
 
 fn merge<'a>(
@@ -385,6 +403,11 @@ pub(super) fn track_retirements(db: &Db<'_>) -> WriteResult<()> {
     Ok(())
 }
 
+// Keep outgoing probes on the full source key. Pair probes also check the
+// exact target, but only its tail needs space in each index entry.
+const PAIR: &str = "CREATE INDEX lifecycle_project_pair ON relations(source_id,substr(CAST(target_id AS BLOB),-12))";
+const WIDE_PAIR: &str = "CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)";
+
 fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
     let installed: i64 = db.conn.prepare_cached(
         "SELECT count(*) FROM sqlite_master WHERE name IN (
@@ -398,6 +421,7 @@ fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
     match installed {
         0 => {
             db.batch(include_str!("projection.sql"))?;
+            db.batch(PAIR)?;
             Ok(true)
         }
         12 => Ok(false),
@@ -407,20 +431,24 @@ fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
 
 // Rebuilding an existing full index scans all history. Reserve that for explicit migration.
 pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
-    let (historical, redundant, wide_source): (bool, bool, bool) = db.conn.prepare_cached(
+    let (wide_target, source_index, pair, wide_source): (bool, bool, Option<String>, bool) = db.conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_evidence_active'
-            AND sql='CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)'),
+            AND sql IN ('CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)',
+                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1')),
          EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'
-            AND sql='CREATE INDEX idx_relations_source ON relations(source_id)')
-         AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_project_pair'
-            AND sql='CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)'),
+            AND sql='CREATE INDEX idx_relations_source ON relations(source_id)'),
+         (SELECT sql FROM sqlite_master WHERE type='index' AND name='lifecycle_project_pair'),
          EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_active_source'
             AND sql='CREATE INDEX lifecycle_active_source ON lifecycle_evidence(source_id) WHERE active=1')"
-    )?.query_row((), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
-    if migrate && historical {
+    )?.query_row((), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+    if migrate && pair.as_deref() == Some(WIDE_PAIR) {
+        db.batch("DROP INDEX main.lifecycle_project_pair")?;
+        db.batch(PAIR)?;
+    }
+    if migrate && wide_target {
         db.batch(
             "DROP INDEX main.lifecycle_evidence_active;
-             CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1;",
+             CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1;",
         )?;
     }
     if migrate && wide_source {
@@ -429,7 +457,7 @@ pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
              CREATE INDEX main.lifecycle_active_source ON lifecycle_evidence(substr(source_id,-12)) WHERE active=1;",
         )?;
     }
-    if redundant {
+    if source_index && matches!(pair.as_deref(), Some(PAIR | WIDE_PAIR)) {
         db.batch("DROP INDEX main.idx_relations_source")?;
     }
     Ok(())
@@ -477,6 +505,7 @@ fn prepare_projection(db: &Db<'_>) -> WriteResult<bool> {
                 OR NOT EXISTS (
                     SELECT 1 FROM lifecycle_evidence e JOIN lifecycle_sources s USING(source_id)
                     WHERE e.kind='entity' AND e.target_id=d.target_id AND e.active=1
+                    AND substr(CAST(e.target_id AS BLOB),-16)=substr(CAST(d.target_id AS BLOB),-16)
                     AND NOT EXISTS (SELECT 1 FROM lifecycle_changes c
                         WHERE c.target_kind='source' AND c.target_id=e.source_id AND c.active=1
                         AND c.action IN ('archive','exclude')))))
@@ -513,6 +542,7 @@ fn prepare_projection(db: &Db<'_>) -> WriteResult<bool> {
 
 pub(super) struct Initial<'a> {
     pub source: &'a str,
+    pub location: &'a str,
     pub entities: usize,
     pub relations: usize,
 }
@@ -551,19 +581,27 @@ impl Initial<'_> {
         let history = db.exec(
             "INSERT INTO entity_history (entity_id,type,name,properties,changed_at,change_type,version)
              SELECT id,type,name,properties,updated_at,'projected',version FROM entities ORDER BY rowid", ())?;
+        let mut defaults = json!({});
+        annotate(
+            &mut defaults,
+            vec![provenance(&Value::Null, self.source, 1, self.location)],
+            BTreeSet::from([self.location]),
+            false,
+        );
+        let defaults = encode(&defaults)?;
         // One statement maintains both endpoint indexes without repeated
         // statement journals or a tightly packed post-load index build.
         let edges = db.exec(
             "INSERT INTO relations (id,source_id,target_id,relation_type,properties,created_at,version,scope_id,source_channel)
              SELECT e.target_id,json_extract(e.payload,'$.source_id'),json_extract(e.payload,'$.target_id'),
                     json_extract(e.payload,'$.relation_type'),
-                    mnemosyne_project_properties(e.payload,e.source_id,e.revision,s.location),
+                    mnemosyne_project_relation(json_extract(e.payload,'$.properties'),?4),
                     ?2,?3,s.scope_id,s.source_channel
              FROM lifecycle_state g CROSS JOIN lifecycle_sources s
              CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
              WHERE g.id=1 AND g.writing=1 AND s.source_id=?1
                AND e.revision=1 AND e.kind='relation' AND e.active=1
-             ORDER BY e.target_id", (self.source, at, generation))?;
+             ORDER BY e.target_id", (self.source, at, generation, defaults.as_str()))?;
         if nodes != self.entities || history != nodes || edges != self.relations {
             return Err(invalid("incomplete lifecycle batch"));
         }
@@ -650,7 +688,8 @@ pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<
             "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
          FROM lifecycle_projection_dirty d CROSS JOIN lifecycle_evidence e USING(kind,target_id)
          JOIN lifecycle_sources s ON s.source_id=e.source_id
-         WHERE e.active=1 AND NOT EXISTS (
+         WHERE e.active=1 AND substr(CAST(e.target_id AS BLOB),-16)=substr(CAST(d.target_id AS BLOB),-16)
+         AND NOT EXISTS (
              SELECT 1 FROM lifecycle_changes c WHERE c.target_kind='source' AND c.target_id=e.source_id
              AND c.active=1 AND c.action IN ('archive','exclude'))"
         },
@@ -1088,20 +1127,19 @@ fn publish(
     // On an empty table, a sorted build packs endpoint indexes more tightly and
     // avoids journaling their random page splits for every batch. Only touch
     // the stock definitions, in the same transaction as the inserts.
-    let build_endpoints = full
-        && edges.is_empty()
-        && relation_rows.len() >= 1024
-        && db
-            .conn
+    let rebuild = if full && edges.is_empty() && relation_rows.len() >= 1024 {
+        db.conn
             .prepare_cached(
-                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM relations)
-             AND EXISTS (SELECT 1 FROM sqlite_master WHERE name='idx_relations_target'
-                 AND sql='CREATE INDEX idx_relations_target ON relations(target_id)')
-             AND EXISTS (SELECT 1 FROM sqlite_master WHERE name='lifecycle_project_pair'
-                 AND sql='CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)')",
+                "SELECT (SELECT sql=?1 FROM sqlite_master WHERE name='lifecycle_project_pair'
+                 AND sql IN (?1,?2) AND NOT EXISTS (SELECT 1 FROM relations)
+                 AND EXISTS (SELECT 1 FROM sqlite_master WHERE name='idx_relations_target'
+                     AND sql='CREATE INDEX idx_relations_target ON relations(target_id)'))",
             )?
-            .exists(())?;
-    if build_endpoints {
+            .query_row((PAIR, WIDE_PAIR), |r| r.get::<_, Option<bool>>(0))?
+    } else {
+        None
+    };
+    if rebuild.is_some() {
         db.batch("DROP INDEX main.idx_relations_target; DROP INDEX main.lifecycle_project_pair;")?;
     }
     upsert_graph(
@@ -1112,11 +1150,9 @@ fn publish(
          scope_id=excluded.scope_id,source_channel=excluded.source_channel",
         relation_rows,
     )?;
-    if build_endpoints {
-        db.batch(
-            "CREATE INDEX main.idx_relations_target ON relations(target_id);
-             CREATE INDEX main.lifecycle_project_pair ON relations(source_id,target_id);",
-        )?;
+    if let Some(compact) = rebuild {
+        db.batch("CREATE INDEX main.idx_relations_target ON relations(target_id)")?;
+        db.batch(if compact { PAIR } else { WIDE_PAIR })?;
     }
     Ok(())
 }

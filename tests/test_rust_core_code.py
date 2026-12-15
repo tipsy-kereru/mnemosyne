@@ -553,6 +553,31 @@ def test_bulk_projection_respects_bind_limit_and_rolls_back_skipped_edge(graph, 
     assert digest == hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def test_bulk_relation_annotations_match_incremental_projection(graph, tmp_path):
+    register(graph, tmp_path)
+    path = tmp_path / "예제.py"
+    text = "from 외부 import 실행\n" + "".join(f"def f{i}(): 실행()\n" for i in range(360))
+    path.write_text(text, encoding="utf-8")
+    assert project(graph, tmp_path)["relations"] > 720
+    conn = graph.conn
+    sid, location = conn.execute("SELECT source_id,location FROM lifecycle_sources").fetchone()
+    for raw, payload in conn.execute("""
+        SELECT r.properties,e.payload FROM relations r JOIN lifecycle_evidence e ON e.target_id=r.id
+        WHERE e.kind='relation' AND e.active=1
+    """):
+        expected = {
+            **json.loads(payload)["properties"],
+            "evidence": [{"location": location, "revision": 1, "source_id": sid}],
+            "review_required": False, "source_file": location, "source_files": [location],
+        }
+        assert raw == json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    path.write_text("\n" + text, encoding="utf-8")
+    project(graph, tmp_path)
+    updated = json.loads(conn.execute("SELECT properties FROM relations WHERE relation_type='imports'").fetchone()[0])
+    assert updated["evidence"] == [{"location": location, "revision": 2, "source_id": sid}]
+    assert updated["imported_names"] == ["실행"] and updated["line"] == 2
+
+
 def test_bulk_enrollment_rolls_back_missing_owner_and_rejects_existing_scope(graph, tmp_path):
     scope = register(graph, tmp_path)
     (tmp_path / "many.py").write_bytes(

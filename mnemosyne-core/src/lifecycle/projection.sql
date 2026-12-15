@@ -9,7 +9,6 @@ CREATE TABLE lifecycle_projection_review (
 ) WITHOUT ROWID;
 CREATE INDEX lifecycle_review_source ON lifecycle_projection_review(source_id);
 UPDATE lifecycle_sources SET state='applied' WHERE state='review';
-CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id);
 CREATE INDEX lifecycle_active_changes ON lifecycle_changes(target_kind,target_id) WHERE active=1;
 -- Local source IDs end in a digest. Store a short lookup key per active
 -- claim; every source probe also checks the exact ID, including on collisions.

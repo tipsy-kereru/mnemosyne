@@ -296,6 +296,10 @@ pub fn query_relations(db_path: String, query: &RelationQuery) -> PyResult<Vec<R
             params.push(value);
         }
     }
+    if let (Some(_), Some(target)) = (&query.source, &query.target) {
+        sql.push_str(crate::graph_common::PAIR_TARGET);
+        params.push(target);
+    }
     sql.push_str(&format!(" ORDER BY r.rowid LIMIT {}", query.limit));
 
     let mut stmt = conn.prepare(&sql).map_err(MnemosyneError::Db)?;

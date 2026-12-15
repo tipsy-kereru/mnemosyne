@@ -18,7 +18,8 @@ CREATE TABLE lifecycle_evidence (
     target_id TEXT NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL,
     PRIMARY KEY(source_id,revision,kind,target_id));
 
-CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1;
+-- The digest tail bounds the index entry; probes still compare the full ID.
+CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1;
 
 CREATE TABLE lifecycle_managed (
     kind TEXT NOT NULL, target_id TEXT NOT NULL, scope_id TEXT,

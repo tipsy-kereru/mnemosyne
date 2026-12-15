@@ -217,7 +217,7 @@ class KnowledgeGraph:
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_relations_type ON relations(relation_type)')
-        # The projection's (source_id, target_id) index also covers outgoing edges.
+        # The projection's pair index also covers outgoing edges.
         if not cursor.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name='lifecycle_project_pair' "
             "AND tbl_name='relations'"
@@ -430,6 +430,7 @@ class KnowledgeGraph:
                            r.scope_id,r.source_channel
                     FROM temp.lifecycle_projection_delta d LEFT JOIN relations r ON r.rowid=(
                         SELECT rowid FROM relations WHERE source_id=d.first AND target_id=d.second
+                        AND substr(CAST(target_id AS BLOB),-12)=substr(CAST(d.second AS BLOB),-12)
                         ORDER BY rowid DESC LIMIT 1)
                     WHERE d.kind='edge'"""):
                     if row["source_id"] is not None:
@@ -879,6 +880,8 @@ class KnowledgeGraph:
         condition = "r.id=?" if operation == "relation_id" else "r.relation_type=?"
         if len(args) == 3:
             condition += " AND r.source_id=? AND r.target_id=?"
+            condition += " AND substr(CAST(r.target_id AS BLOB),-12)=substr(CAST(? AS BLOB),-12)"
+            args = (*args, args[2])
         return self.conn.execute(
             "SELECT r.id,r.source_id,r.target_id,r.relation_type,r.properties,r.created_at,"
             f"r.version,r.scope_id,r.source_channel {visible} AND {condition} ORDER BY r.rowid",

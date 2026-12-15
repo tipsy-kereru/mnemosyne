@@ -487,7 +487,8 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         // have millions of active rows for a single source; both operands are text.
         if !retired.is_empty() {
             let mut deactivate = db.conn.prepare_cached(
-                "UPDATE lifecycle_evidence SET active=0 WHERE active=1 AND kind=? AND target_id=? AND +source_id=?",
+                "UPDATE lifecycle_evidence SET active=0 WHERE active=1 AND kind=?1 AND target_id=?2 AND +source_id=?3
+                 AND substr(CAST(target_id AS BLOB),-16)=substr(CAST(?2 AS BLOB),-16)",
             )?;
             for key in retired {
                 if deactivate.execute((key[0].as_str(), key[1].as_str(), sid))? != 1 {
@@ -498,7 +499,8 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
     }
     let retained = |kind: &str, id: &str| -> WriteResult<bool> {
         Ok(delta && db.conn.prepare_cached(
-            "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=? AND target_id=? AND +source_id=?",
+            "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=?1 AND target_id=?2 AND +source_id=?3
+             AND substr(CAST(target_id AS BLOB),-16)=substr(CAST(?2 AS BLOB),-16)",
         )?.exists((kind,id,sid))?)
     };
     let counts = match &mode {
@@ -506,23 +508,38 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         _ => ["entities", "relations"].map(|key| req[key].as_array().map_or(0, Vec::len)),
     };
     let [entities, relations] = counts;
-    let initial = (local && rev == 1 && !delta && entities + relations >= 1024).then_some(
-        projection::Initial {
+    let initial = if local && rev == 1 && !delta && entities + relations >= 1024 {
+        Some(projection::Initial {
             source: sid,
+            location: text(&row, "location")?,
             entities,
             relations,
-        },
-    );
-    // The immediate transaction keeps an empty graph exclusive. Only this case
-    // has neither existing scope ownership nor legacy records to reconcile.
-    let fresh = initial.is_some()
-        && db
-            .conn
-            .prepare_cached(
-                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM lifecycle_managed)
-          AND NOT EXISTS (SELECT 1 FROM entities) AND NOT EXISTS (SELECT 1 FROM relations)",
-            )?
-            .exists(())?;
+        })
+    } else {
+        None
+    };
+    // Keep this cursor on the gate, source, version and schema tail until the
+    // bulk writes finish. Spilling them before publication forces SQLite to
+    // recompute WAL checksums from the first overwritten frame onward.
+    let mut bootstrap;
+    let mut pages = if initial.is_some() {
+        bootstrap = db.conn.prepare_cached(
+            "SELECT g.writing,s.applied_revision,v.revision,m.rowid
+             FROM lifecycle_state g CROSS JOIN lifecycle_sources s
+             CROSS JOIN lifecycle_versions v ON v.source_id=s.source_id AND v.revision=s.revision
+             CROSS JOIN sqlite_master m
+             WHERE g.id=1 AND s.source_id=? AND m.rowid=(SELECT max(rowid) FROM sqlite_master)
+             AND NOT EXISTS (SELECT 1 FROM lifecycle_managed)
+             AND NOT EXISTS (SELECT 1 FROM entities) AND NOT EXISTS (SELECT 1 FROM relations)",
+        )?;
+        Some(bootstrap.query((sid,))?)
+    } else {
+        None
+    };
+    let fresh = match &mut pages {
+        Some(rows) => rows.next()?.is_some(),
+        None => false,
+    };
     // Enroll while each validated ID is hot, before writing the sorted evidence.
     // Scanning the evidence index afterwards rereads spilled WAL pages.
     let mut owners = if fresh {
@@ -667,6 +684,7 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             }
         }
     }
+    drop(pages);
     finish(
         db,
         sid,

@@ -288,10 +288,12 @@ class GraphStrategy:
             """
             SELECT COUNT(*) as count
             FROM relations
-            WHERE (source_id = ? AND target_id = ?)
-               OR (source_id = ? AND target_id = ?)
+            WHERE (source_id = ?1 AND target_id = ?2
+                   AND substr(CAST(target_id AS BLOB),-12)=substr(CAST(?2 AS BLOB),-12))
+               OR (source_id = ?2 AND target_id = ?1
+                   AND substr(CAST(target_id AS BLOB),-12)=substr(CAST(?1 AS BLOB),-12))
             """,
-            (entity_a, entity_b, entity_b, entity_a),
+            (entity_a, entity_b),
         ).fetchone()
 
         direct_relations = rows["count"]

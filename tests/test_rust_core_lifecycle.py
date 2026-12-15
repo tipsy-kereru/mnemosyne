@@ -656,6 +656,46 @@ def test_active_source_suffix_collision_never_retires_another_source(graph):
     assert graph.get_entity("right-node").properties["evidence"][0]["source_id"] == right
 
 
+def test_relation_pair_suffix_collision_keeps_exact_edges_and_last_label(graph, monkeypatch):
+    from mnemosyne_core import RelationQuery, query_relations
+
+    from mnemosyne.retrieval.strategies.graph import GraphStrategy
+
+    left, right = "앞:0123456789ab", "뒤:0123456789ab"
+    nodes = [entity(), entity(left), entity(right)]
+    edges = [relation("a", target=left), relation("b", target=right)]
+    edges[1]["relation_type"] = "other"
+    source(graph, token(), nodes, edges)
+    assert graph.nx_graph["project"][left]["relation_type"] == "depends_on"
+    query = RelationQuery(source="project", target=left)
+    assert [edge.id for edge in query_relations(str(graph.db_path), query)] == ["a"]
+    assert graph.query(f"path:project,{left}")["edges"][0]["relation"] == "depends_on"
+    assert graph.query(f"path:project,{right}")["edges"][0]["relation"] == "other"
+    with closing(GraphStrategy(graph.db_path)) as strategy:
+        assert strategy.get_connection_strength("project", left) == 0.7
+        assert strategy.get_connection_strength(right, "project") == 0.7
+    for read in (graph._read_graph, None):
+        monkeypatch.setattr(graph, "_read_graph", read)
+        assert graph.query(f"relation:depends_on(project,{left})")["count"] == 1
+        assert graph.query(f"relation:depends_on(project,{right})")["count"] == 0
+    source(graph, token(revision=2), nodes, edges[1:])
+    assert not graph.nx_graph.has_edge("project", left)
+    assert graph.nx_graph["project"][right]["relation_type"] == "other"
+
+
+def test_active_target_suffix_collision_keeps_other_endpoint_visible(graph):
+    left, right = "left:0123456789abcdef", "right:0123456789abcdef"
+    nodes = [entity(left), entity(right), entity("task"), entity("unrelated")]
+    source(graph, token(), nodes, [relation("first", left), relation("second", right)])
+    hidden = change(graph, "exclude", left)
+    assert graph.get_entity(left) is None and graph.get_relation("first") is None
+    assert graph.get_entity(right).name == right
+    assert graph.get_relation("second").source_id == right
+    change(graph, "restore", left, record_id=hidden["record_id"])
+    assert graph.get_relation("first").source_id == left
+    assert graph.get_relation("second").source_id == right
+
+
 def test_bulk_document_projection_preserves_escaped_provenance(graph, tmp_path):
     from mnemosyne.ingest.documents import index_documents
 
@@ -680,15 +720,18 @@ def test_bulk_document_projection_preserves_escaped_provenance(graph, tmp_path):
     assert raw == json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
+@pytest.mark.parametrize("old_target", ["(active,kind,target_id)", "(kind,target_id) WHERE active=1"])
+def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, old_target):
     source(graph, token("cold"), [entity("other")])
     source(graph, token(), [entity(status="priorword"), entity("task")], [relation(weight=1)])
     conn = graph.conn
-    conn.executescript("""
+    conn.executescript(f"""
         DROP INDEX lifecycle_evidence_active;
-        CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id);
+        CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence{old_target};
         DROP INDEX lifecycle_active_source;
         CREATE INDEX lifecycle_active_source ON lifecycle_evidence(source_id) WHERE active=1;
+        DROP INDEX lifecycle_project_pair;
+        CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id);
         CREATE INDEX idx_relations_source ON relations(source_id);
         CREATE TEMP TRIGGER reject_job BEFORE INSERT ON lifecycle_jobs
         BEGIN SELECT RAISE(ABORT,'interrupted'); END;
@@ -709,8 +752,8 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
     assert conn.execute("PRAGMA schema_version").fetchone()[0] == before
     evidence = conn.execute("SELECT * FROM lifecycle_evidence ORDER BY rowid").fetchall()
     assert any(not row["active"] for row in evidence)
-    partial = "SELECT partial FROM pragma_index_list('lifecycle_evidence') WHERE name='lifecycle_evidence_active'"
-    assert conn.execute(partial).fetchone()[0] == 0
+    target_key = "SELECT name FROM pragma_index_info('lifecycle_evidence_active') ORDER BY seqno DESC LIMIT 1"
+    assert conn.execute(target_key).fetchone()[0] == "target_id"
     conn.set_authorizer(lambda action, *args: sqlite3.SQLITE_DENY
                         if action == sqlite3.SQLITE_CREATE_INDEX else sqlite3.SQLITE_OK)
     try:
@@ -718,11 +761,16 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
             lifecycle._native.migrate_graph(conn)
     finally:
         conn.set_authorizer(None)
-    assert conn.execute(partial).fetchone()[0] == 0
+    assert conn.execute(target_key).fetchone()[0] == "target_id"
+    pair_key = "SELECT name FROM pragma_index_info('lifecycle_project_pair') WHERE seqno=1"
+    assert conn.execute(pair_key).fetchone()[0] == "target_id"
     active_key = "SELECT name FROM pragma_index_info('lifecycle_active_source')"
     assert conn.execute(active_key).fetchone()[0] == "source_id"
     assert lifecycle._native.migrate_graph(conn) is None
-    assert conn.execute(partial).fetchone()[0] == 1
+    assert conn.execute(target_key).fetchone()[0] is None
+    assert conn.execute(pair_key).fetchone()[0] is None
+    assert conn.execute("SELECT partial FROM pragma_index_list('lifecycle_evidence') "
+                        "WHERE name='lifecycle_evidence_active'").fetchone()[0] == 1
     assert conn.execute(active_key).fetchone()[0] is None
     assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'").fetchone()
     assert conn.execute("SELECT * FROM lifecycle_evidence ORDER BY rowid").fetchall() == evidence

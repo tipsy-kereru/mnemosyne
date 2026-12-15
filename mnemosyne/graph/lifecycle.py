@@ -128,7 +128,8 @@ def init_lifecycle_schema(conn, db_path):
                 target_id TEXT NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL,
                 PRIMARY KEY(source_id,revision,kind,target_id))""")
             conn.execute(
-                "CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1"
+                "CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence"
+                "(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1"
             )
             conn.execute("""CREATE TABLE lifecycle_managed (
                 kind TEXT NOT NULL, target_id TEXT NOT NULL, scope_id TEXT,

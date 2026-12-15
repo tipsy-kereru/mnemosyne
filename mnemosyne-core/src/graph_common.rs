@@ -25,6 +25,10 @@ pub(crate) fn resolved_name(
 // Lifecycle publishes current rows here; legacy tombstones remain queryable.
 // IS NOT keeps legacy NULL channels, unlike !=.
 pub(crate) const VISIBLE_ENTITY: &str = "e.source_channel IS NOT 'work-slack'";
+// Bind the requested ID directly: SQLite may evaluate a join-derived suffix
+// against the pair index before its cursor is positioned.
+pub(crate) const PAIR_TARGET: &str =
+    " AND substr(CAST(r.target_id AS BLOB),-12)=substr(CAST(? AS BLOB),-12)";
 pub(crate) const VISIBLE_RELATIONS: &str = "
     FROM relations r
     JOIN entities s ON s.id = r.source_id

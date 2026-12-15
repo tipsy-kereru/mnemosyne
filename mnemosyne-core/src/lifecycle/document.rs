@@ -218,9 +218,15 @@ impl Db<'_> {
             fields.insert("relations", Field::Claims(&groups[1]));
             digest(&fields)?
         };
-        // Random B-tree inserts otherwise spill the same dirty pages many times per bulk commit.
+        // A first projection writes evidence, graph, history and indexes together.
+        // Overwriting a spilled frame makes SQLite re-checksum the rest of the WAL.
         let claims = groups[0].len() + groups[1].len();
-        let cache_kib = (claims / 2).min(128 * 1024) as i64;
+        let cache_kib = if req["revision"] == 1 {
+            claims * 3
+        } else {
+            claims / 2
+        }
+        .min(128 * 1024) as i64;
         let bulk = cache_kib > 2000
             && self
                 .conn
