@@ -79,6 +79,7 @@ unsafe extern "C" fn sqlite3_extension_init(
         let installed =
             Connection::from_handle(handle).and_then(|conn| {
                 conn.set_prepared_statement_cache_capacity(64);
+                projection::register(&conn)?;
                 let cache = Arc::new(Mutex::new(conn));
                 let weak = Arc::downgrade(&cache);
                 cache

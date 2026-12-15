@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 fn lookup(db: &Db<'_>, id: &str) -> WriteResult<Option<Value>> {
@@ -182,11 +183,66 @@ fn payload(item: &Value, kind: &str) -> WriteResult<Box<RawValue>> {
     serde_json::value::to_raw_value(&result).map_err(|e| invalid(e.to_string()))
 }
 
-#[derive(PartialEq)]
+// Local scans can contain hundreds of thousands of claims. Keep the validated
+// bytes destined for SQLite, not the JSON object trees used to construct them.
+#[derive(Clone)]
+pub(super) struct Claim {
+    pub id: Box<str>,
+    data: Box<RawValue>,
+    original: Option<Box<RawValue>>,
+    endpoints: Option<Box<[Box<str>; 2]>>,
+}
+
+impl Claim {
+    pub fn entity(item: Value) -> WriteResult<Self> {
+        Self::new(item, "entity")
+    }
+
+    pub fn relation(item: Value) -> WriteResult<Self> {
+        Self::new(item, "relation")
+    }
+
+    fn new(mut item: Value, kind: &str) -> WriteResult<Self> {
+        let data = payload(&item, kind)?;
+        // The job digest distinguishes omitted properties from an explicit {}.
+        let original = if item.get("properties").is_none() {
+            Some(serde_json::value::to_raw_value(&item).map_err(|e| invalid(e.to_string()))?)
+        } else {
+            None
+        };
+        let mut take = |key: &str| match item[key].take() {
+            Value::String(s) => s.into_boxed_str(),
+            _ => unreachable!("validated evidence field"),
+        };
+        Ok(Self {
+            id: take("id"),
+            data,
+            original,
+            endpoints: (kind == "relation")
+                .then(|| Box::new([take("source_id"), take("target_id")])),
+        })
+    }
+}
+
+impl serde::Serialize for Claim {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.original
+            .as_ref()
+            .unwrap_or(&self.data)
+            .serialize(serializer)
+    }
+}
+
+impl PartialEq for Claim {
+    fn eq(&self, other: &Self) -> bool {
+        self.data.get() == other.data.get()
+    }
+}
+
 pub(super) enum Replacement {
     Full,
     ApprovedNote,
-    ProjectDelta,
+    Local([Vec<Claim>; 2]),
 }
 
 // Keep the sorted keys and ordered triples of the original applied digest. The JSON
@@ -197,18 +253,14 @@ struct Applied<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     base: Option<&'a Value>,
     note_text: Option<&'a str>,
-    payloads: Vec<(&'static str, &'a str, Box<RawValue>)>,
+    payloads: Vec<(&'static str, &'a str, Cow<'a, RawValue>)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retired: Option<&'a Value>,
 }
 
-pub(super) fn replace(
-    db: &Db<'_>,
-    mut req: Cow<'_, Value>,
-    mode: Replacement,
-) -> WriteResult<Value> {
-    let row = fence(db, &req)?;
-    let delta = mode == Replacement::ProjectDelta;
+pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResult<Value> {
+    let row = fence(db, req)?;
+    let delta = matches!(mode, Replacement::Local(_)) && req.get("retired").is_some();
     if !delta && req["complete"] != true {
         return Err(invalid(
             "only complete, validated extraction may replace evidence",
@@ -244,37 +296,25 @@ pub(super) fn replace(
             "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=? AND target_id=? AND +source_id=?",
         )?.exists((kind,id,sid))?)
     };
-    let mut claims = ["entities", "relations"].map(|key| match &mut req {
-        Cow::Owned(request) => Cow::Owned(request[key].take()),
-        Cow::Borrowed(request) => Cow::Borrowed(&request[key]),
-    });
+    let counts = match &mode {
+        Replacement::Local(groups) => [groups[0].len(), groups[1].len()],
+        _ => ["entities", "relations"].map(|key| req[key].as_array().map_or(0, Vec::len)),
+    };
     let mut entity_ids = HashSet::new();
-    let mut payloads = Vec::new();
-    for (kind, claim) in ["entity", "relation"].into_iter().zip(&mut claims) {
-        let count = claim
-            .as_array()
-            .ok_or_else(|| invalid(format!("{kind}s must be a complete array")))?
-            .len();
-        let mut seen = HashSet::with_capacity(count);
-        payloads.reserve(count);
-        let encode_item = |item: &Value| {
-            if !item.is_object() {
-                return Err(invalid("evidence item must be an object"));
-            }
-            let data = payload(item, kind)?;
-            if kind == "relation" {
-                for key in ["source_id", "target_id"] {
-                    let endpoint = text(item, key)?;
-                    if !entity_ids.contains(endpoint) && !retained("entity", endpoint)? {
-                        return Err(invalid(
-                            "relation endpoint missing from complete source evidence",
-                        ));
-                    }
+    let mut payloads = Vec::with_capacity(counts.iter().sum());
+    for (index, (kind, key)) in [("entity", "entities"), ("relation", "relations")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut seen = HashSet::with_capacity(counts[index]);
+        let mut add = |id, raw, endpoints: Option<[&str; 2]>| {
+            for endpoint in endpoints.into_iter().flatten() {
+                if !entity_ids.contains(endpoint) && !retained("entity", endpoint)? {
+                    return Err(invalid(
+                        "relation endpoint missing from complete source evidence",
+                    ));
                 }
             }
-            Ok(data)
-        };
-        let mut add = |id, raw| {
             if !seen.insert(id) {
                 return Err(invalid("duplicate target in evidence set"));
             }
@@ -285,19 +325,35 @@ pub(super) fn replace(
             payloads.push((kind, id, raw));
             Ok(())
         };
-        match claim {
-            Cow::Owned(values) => {
-                // Keep the ID for deduplication and the digest, not a second full object tree.
-                for item in values.as_array_mut().unwrap() {
-                    let raw = encode_item(item)?;
-                    *item = item["id"].take();
-                    add(item.as_str().unwrap(), raw)?;
+        match &mode {
+            Replacement::Local(groups) => {
+                for claim in &groups[index] {
+                    let endpoints = claim
+                        .endpoints
+                        .as_ref()
+                        .map(|ids| [ids[0].as_ref(), ids[1].as_ref()]);
+                    add(
+                        claim.id.as_ref(),
+                        Cow::Borrowed(claim.data.as_ref()),
+                        endpoints,
+                    )?;
                 }
             }
-            Cow::Borrowed(values) => {
-                for item in values.as_array().unwrap() {
-                    let raw = encode_item(item)?;
-                    add(item["id"].as_str().unwrap(), raw)?;
+            _ => {
+                let items = req[key]
+                    .as_array()
+                    .ok_or_else(|| invalid(format!("{kind}s must be a complete array")))?;
+                for item in items {
+                    if !item.is_object() {
+                        return Err(invalid("evidence item must be an object"));
+                    }
+                    let raw = payload(item, kind)?;
+                    let endpoints = if kind == "relation" {
+                        Some([text(item, "source_id")?, text(item, "target_id")?])
+                    } else {
+                        None
+                    };
+                    add(text(item, "id")?, Cow::Owned(raw), endpoints)?;
                 }
             }
         }
@@ -332,7 +388,8 @@ pub(super) fn replace(
         }
         return Ok(json!({"status":"duplicate", "source_id":sid}));
     }
-    if user_note && !row["applied_revision"].is_null() && mode != Replacement::ApprovedNote {
+    if user_note && !row["applied_revision"].is_null() && !matches!(mode, Replacement::ApprovedNote)
+    {
         return Err(invalid(
             "user-note revision requires a bound revise-note approval",
         ));
@@ -356,8 +413,17 @@ pub(super) fn replace(
             }
         }
     }
-    drop(claims);
-    let review = finish(
+    let initial = (matches!(mode, Replacement::Local(_))
+        && rev == 1
+        && !delta
+        && entities + relations >= 1024)
+        .then_some(projection::Initial {
+            source: sid,
+            entities,
+            relations,
+        });
+    drop(mode);
+    finish(
         db,
         sid,
         rev,
@@ -366,6 +432,7 @@ pub(super) fn replace(
         "applied",
         req["note_text"].as_str(),
     )?;
+    let review = projection::project(db, initial)?;
     Ok(json!({
         "status": if review { "review" } else { "applied" }, "source_id":sid,
         "entities":entities, "relations":relations
@@ -422,6 +489,7 @@ pub(super) fn delete(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
         (sid,),
     )?;
     finish(db, sid, rev, &hash, &req["checkpoint"], "deleted", None)?;
+    projection::project(db, None)?;
     Ok(json!({"status":"applied", "source_id":sid}))
 }
 
@@ -433,7 +501,7 @@ fn finish(
     checkpoint: &Value,
     state: &str,
     note: Option<&str>,
-) -> WriteResult<bool> {
+) -> WriteResult<()> {
     let timestamp = now();
     db.write_one(
         "UPDATE lifecycle_sources SET applied_revision=?,applied_digest=?,state=?,
@@ -455,5 +523,5 @@ fn finish(
         (state, timestamp, sid, sid, rev),
     )?;
     db.bump(true)?;
-    projection::project(db)
+    Ok(())
 }

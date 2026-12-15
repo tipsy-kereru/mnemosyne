@@ -143,10 +143,10 @@ fn evidence(
     path: &Path,
     text: &str,
     markdown: bool,
-) -> WriteResult<(Vec<Value>, Vec<Value>)> {
-    let mut entities = vec![
+) -> WriteResult<(Vec<source::Claim>, Vec<source::Claim>)> {
+    let mut entities = vec![source::Claim::entity(
         json!({"id":sid, "type":"document", "name":path.file_name().and_then(|s| s.to_str())}),
-    ];
+    )?];
     let mut edges = Vec::new();
     let mut occurrences = HashMap::new();
     for (ordinal, (title, mut body, level)) in sections(text, markdown).enumerate() {
@@ -160,13 +160,15 @@ fn evidence(
             }
             let end = body.char_indices().nth(1200).map_or(body.len(), |(i, _)| i);
             let id = format!("{prefix}:{part}");
-            entities.push(json!({"id":id, "type":"section", "name":title,
+            entities.push(source::Claim::entity(
+                json!({"id":id, "type":"section", "name":title,
                 "properties":{"ordinal":ordinal,"level":level,"part":part},
-                "locator":format!("section:{ordinal}:{part}"), "excerpt":&body[..end]}));
-            edges.push(
+                "locator":format!("section:{ordinal}:{part}"), "excerpt":&body[..end]}),
+            )?);
+            edges.push(source::Claim::relation(
                 json!({"id":format!("contains:{id}"), "source_id":sid, "target_id":id,
                               "relation_type":"contains"}),
-            );
+            )?);
             body = &body[end..];
             if body.is_empty() {
                 break;
@@ -195,15 +197,29 @@ impl Db<'_> {
     pub(super) fn commit_index(
         &self,
         req: Value,
+        groups: [Vec<source::Claim>; 2],
         validate: impl FnOnce() -> WriteResult<()>,
     ) -> WriteResult<()> {
-        let request_hash = digest(&req)?;
+        // Stream the same sorted request as before, without expanding the two arrays.
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Field<'a> {
+            Header(&'a Value),
+            Claims(&'a [source::Claim]),
+        }
+        let request_hash = {
+            let mut fields: std::collections::BTreeMap<_, _> = req
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (key.as_str(), Field::Header(value)))
+                .collect();
+            fields.insert("entities", Field::Claims(&groups[0]));
+            fields.insert("relations", Field::Claims(&groups[1]));
+            digest(&fields)?
+        };
         // Random B-tree inserts otherwise spill the same dirty pages many times per bulk commit.
-        let claims = ["entities", "relations"]
-            .iter()
-            .filter_map(|&key| req[key].as_array())
-            .map(Vec::len)
-            .sum::<usize>();
+        let claims = groups[0].len() + groups[1].len();
         let cache_kib = (claims / 2).min(128 * 1024) as i64;
         let bulk = cache_kib > 2000
             && self
@@ -219,14 +235,8 @@ impl Db<'_> {
             if source::observe(self, &req)?["status"] != "observed" {
                 return Err(invalid("concurrent document observation"));
             }
-            // Only a validated local scan may reuse evidence from a previous revision.
-            let mode = if req.get("retired").is_some() {
-                source::Replacement::ProjectDelta
-            } else {
-                source::Replacement::Full
-            };
-            if parse(&self.apply(Cow::Owned(req), || request_hash, mode)?)?["status"] == "duplicate"
-            {
+            let mode = source::Replacement::Local(groups);
+            if parse(&self.apply(&req, || request_hash, mode)?)?["status"] == "duplicate" {
                 return Err(invalid("document job already exists"));
             }
             Ok(())
@@ -354,13 +364,11 @@ impl Db<'_> {
             if dry_run {
                 continue;
             }
-            let mut req = json!({"action":"replace", "job_id":format!("{sid}:{revision}"), "source_id":sid,
+            let req = json!({"action":"replace", "job_id":format!("{sid}:{revision}"), "source_id":sid,
                 "revision":revision,"source_version":hash,"content_hash":hash,"extractor_version":extractor,
                 "ontology_version":ontology, "location":location, "kind":kind, "scope_id":scope,
                 "source_channel":channel,"checkpoint":{"content_hash":hash},"complete":true});
-            req["entities"] = Value::Array(entities);
-            req["relations"] = Value::Array(relations);
-            self.commit_index(req, || {
+            self.commit_index(req, [entities, relations], || {
                 if code {
                     self.check_index_mode(scope, "local-code-project")?;
                 }

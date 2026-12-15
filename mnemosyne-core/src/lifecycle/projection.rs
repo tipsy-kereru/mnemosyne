@@ -71,7 +71,7 @@ fn evidence_rows(db: &Db<'_>, sql: &str) -> WriteResult<Vec<(Evidence, String)>>
 
 struct Projected<'a> {
     origin: &'a Origin,
-    properties: String,
+    properties: Box<str>,
     identity: Identity,
 }
 
@@ -91,6 +91,64 @@ enum Identity {
 struct Reviews<'a> {
     sources: BTreeSet<(&'a str, &'a str, &'a str)>,
     details: Vec<(&'a str, &'a str, i64, String)>,
+}
+
+fn provenance(item: &Value, source: &str, revision: i64, location: &str) -> Value {
+    let mut record = json!({"source_id":source,"revision":revision,"location":location});
+    for field in ["locator", "excerpt"] {
+        if let Some(value) = item.get(field) {
+            record[field] = value.clone();
+        }
+    }
+    record
+}
+
+fn annotate(properties: &mut Value, evidence: Vec<Value>, locations: BTreeSet<&str>, review: bool) {
+    properties["evidence"] = Value::Array(evidence);
+    properties["source_files"] = json!(locations);
+    properties["source_file"] = json!(locations
+        .iter()
+        .next()
+        .copied()
+        .unwrap_or("graph://legacy-unattributed"));
+    properties["review_required"] = Value::Bool(review);
+}
+
+// One validated local claim has no competing properties or corrections. Render
+// it inside INSERT ... SELECT so SQLite can consume each result immediately.
+pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "mnemosyne_project_properties",
+        4,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DIRECTONLY
+            | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let field = |i| {
+                ctx.get_raw(i)
+                    .as_str()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)
+            };
+            let mut item: Value = serde_json::from_str(field(0)?)
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            let location = field(3)?;
+            let record = provenance(&item, field(1)?, ctx.get(2)?, location);
+            let mut properties = item
+                .get_mut("properties")
+                .filter(|p| p.is_object())
+                .ok_or(rusqlite::Error::InvalidQuery)?
+                .take();
+            annotate(
+                &mut properties,
+                vec![record],
+                BTreeSet::from([location]),
+                false,
+            );
+            serde_json::to_string(&properties)
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+        },
+    )
 }
 
 fn merge<'a>(
@@ -122,17 +180,12 @@ fn merge<'a>(
         if !location.is_empty() {
             locations.insert(location);
         }
-        let mut provenance = json!({
-            "source_id": meta.origin.source,
-            "revision": meta.revision,
-            "location": location,
-        });
-        for field in ["locator", "excerpt"] {
-            if let Some(value) = item.get(field) {
-                provenance[field] = value.clone();
-            }
-        }
-        evidence.push(provenance);
+        evidence.push(provenance(
+            item,
+            &meta.origin.source,
+            meta.revision,
+            location,
+        ));
         for (prop, value) in item["properties"]
             .as_object()
             .ok_or_else(|| invalid("invalid evidence properties"))?
@@ -198,14 +251,7 @@ fn merge<'a>(
     if !refs.is_empty() {
         properties["corrections"] = Value::Array(refs);
     }
-    properties["evidence"] = Value::Array(evidence);
-    properties["source_files"] = json!(locations);
-    properties["source_file"] = json!(locations
-        .iter()
-        .next()
-        .copied()
-        .unwrap_or("graph://legacy-unattributed"));
-    properties["review_required"] = Value::Bool(review);
+    annotate(&mut properties, evidence, locations, review);
     let origin = first.origin.as_ref();
     let mut take = |name: &str| match items[0].1.get_mut(name).map(Value::take) {
         Some(Value::String(s)) => Ok(s),
@@ -225,7 +271,7 @@ fn merge<'a>(
     };
     Ok(Projected {
         origin,
-        properties: encode(&properties)?,
+        properties: encode(&properties)?.into_boxed_str(),
         identity,
     })
 }
@@ -413,7 +459,72 @@ fn prepare_projection(db: &Db<'_>) -> WriteResult<bool> {
     Ok(false)
 }
 
-pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
+pub(super) struct Initial<'a> {
+    pub source: &'a str,
+    pub entities: usize,
+    pub relations: usize,
+}
+
+impl Initial<'_> {
+    fn publish(&self, db: &Db<'_>) -> WriteResult<()> {
+        let timestamp = now();
+        let generation = db.generation()?;
+        let at = timestamp.as_str();
+        let merge_search = self.entities >= 1024 && has_fts(db)?;
+        // The (source, revision, kind, target) key supplies the same history
+        // and parallel-edge order as the general merge, without a sorter.
+        let insert_nodes = |limit: i64, offset: i64| {
+            db.exec(
+            "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
+             SELECT e.target_id,json_extract(e.payload,'$.type'),json_extract(e.payload,'$.name'),
+                    mnemosyne_project_properties(e.payload,e.source_id,e.revision,s.location),
+                    ?2,?2,?3,s.scope_id,s.source_channel
+             FROM lifecycle_sources s CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
+             WHERE s.source_id=?1 AND e.revision=1 AND e.kind='entity' AND e.active=1
+             ORDER BY e.target_id LIMIT ?4 OFFSET ?5", (self.source, at, generation, limit, offset))
+        };
+        let nodes = if merge_search {
+            // FTS5 optimize leaves a lone level-zero segment for the next edit
+            // to merge. Feed it two segments so the bulk merge finishes here.
+            let count = insert_nodes(1, 0)? + insert_nodes(-1, 1)?;
+            db.exec("INSERT INTO entity_fts(entity_fts) VALUES('optimize')", ())?;
+            count
+        } else {
+            insert_nodes(-1, 0)?
+        };
+        let history = db.exec(
+            "INSERT INTO entity_history (entity_id,type,name,properties,changed_at,change_type,version)
+             SELECT id,type,name,properties,updated_at,'projected',version FROM entities ORDER BY rowid", ())?;
+        // One statement maintains both endpoint indexes without repeated
+        // statement journals or a tightly packed post-load index build.
+        let edges = db.exec(
+            "INSERT INTO relations (id,source_id,target_id,relation_type,properties,created_at,version,scope_id,source_channel)
+             SELECT e.target_id,json_extract(e.payload,'$.source_id'),json_extract(e.payload,'$.target_id'),
+                    json_extract(e.payload,'$.relation_type'),
+                    mnemosyne_project_properties(e.payload,e.source_id,e.revision,s.location),
+                    ?2,?3,s.scope_id,s.source_channel
+             FROM lifecycle_sources s CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
+             WHERE s.source_id=?1 AND e.revision=1 AND e.kind='relation' AND e.active=1
+             ORDER BY e.target_id", (self.source, at, generation))?;
+        if nodes != self.entities || history != nodes || edges != self.relations {
+            return Err(invalid("incomplete lifecycle batch"));
+        }
+        Ok(())
+    }
+}
+
+fn has_fts(db: &Db<'_>) -> WriteResult<bool> {
+    Ok(db
+        .conn
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_fts'
+         AND sql LIKE 'CREATE VIRTUAL TABLE entity_fts USING fts5(%'
+         AND NOT EXISTS (SELECT 1 FROM entities)",
+        )?
+        .exists(())?)
+}
+
+pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<bool> {
     let installed = install_projection(db)?;
     // Check the schema and pending work even when the edit itself changed no claims.
     if !installed
@@ -441,6 +552,22 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
          ON c.target_kind=d.kind AND c.target_id=d.target_id
          WHERE c.active=1 AND c.action IN ('archive','exclude','correct') ORDER BY c.generation,c.record_id"
     }, ())?;
+    if let Some(snapshot) = initial.filter(|_| full && !db.emit_delta && changes.is_empty()) {
+        if db
+            .conn
+            .prepare_cached(
+                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM lifecycle_sources LIMIT 1 OFFSET 1)
+             AND NOT EXISTS (SELECT 1 FROM lifecycle_legacy)
+             AND NOT EXISTS (SELECT 1 FROM entities)
+             AND NOT EXISTS (SELECT 1 FROM relations)",
+            )?
+            .exists(())?
+        {
+            snapshot.publish(db)?;
+            invalidate(db)?;
+            return Ok(false);
+        }
+    }
     let mut hidden = HashSet::new();
     let mut corrections: HashMap<Key, Vec<&Value>> = HashMap::new();
     for row in &changes {
@@ -582,6 +709,11 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
         reviews.details,
     )?;
     publish(db, &entities, &relations, &visible, full)?;
+    invalidate(db)?;
+    Ok(review)
+}
+
+fn invalidate(db: &Db<'_>) -> WriteResult<()> {
     for row in db.all(
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('search_cache','embeddings')",
         (),
@@ -597,7 +729,7 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
         }
     }
     db.exec("DELETE FROM lifecycle_projection_dirty", ())?;
-    Ok(review)
+    Ok(())
 }
 
 fn next_version(old: &Value) -> WriteResult<i64> {
@@ -630,7 +762,7 @@ fn changed<'a>(
                     && old["relation_type"] == *kind
             }
         };
-    if properties_only && old["properties"] == payload.properties {
+    if properties_only && old["properties"] == payload.properties.as_ref() {
         return Ok(None);
     }
     Ok(Some((
@@ -746,7 +878,7 @@ fn publish(
         let Identity::Entity { kind, name } = &data.identity else {
             unreachable!()
         };
-        let (kind, name, props) = (kind.as_str(), name.as_str(), data.properties.as_str());
+        let (kind, name, props) = (kind.as_str(), name.as_str(), data.properties.as_ref());
         history.push((id, kind, name, props, at, "projected", version));
         if properties_only {
             entity_updates.push((props, at, version, id));
@@ -780,7 +912,7 @@ fn publish(
         else {
             unreachable!()
         };
-        let (source, target, props) = (source.as_str(), target.as_str(), data.properties.as_str());
+        let (source, target, props) = (source.as_str(), target.as_str(), data.properties.as_ref());
         if db.emit_delta && !full {
             pairs.push(("edge", source, target));
             if let Some(edge) = old {
@@ -872,17 +1004,7 @@ fn publish(
     )?;
     // Finish the initial FTS merge before history and relations reuse its freed pages.
     // Never compact an existing graph as a side effect of an incremental save.
-    let merge_search = full
-        && nodes.is_empty()
-        && entity_rows.len() >= 1024
-        && db
-            .conn
-            .prepare_cached(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_fts'
-                 AND sql LIKE 'CREATE VIRTUAL TABLE entity_fts USING fts5(%'
-                 AND NOT EXISTS (SELECT 1 FROM entities)",
-            )?
-            .exists(())?;
+    let merge_search = full && nodes.is_empty() && entity_rows.len() >= 1024 && has_fts(db)?;
     upsert_graph(
         db,
         "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
@@ -904,6 +1026,25 @@ fn publish(
         "UPDATE relations SET properties=?,version=? WHERE id=?",
         relation_updates,
     )?;
+    // On an empty table, a sorted build packs endpoint indexes more tightly and
+    // avoids journaling their random page splits for every batch. Only touch
+    // the stock definitions, in the same transaction as the inserts.
+    let build_endpoints = full
+        && edges.is_empty()
+        && relation_rows.len() >= 1024
+        && db
+            .conn
+            .prepare_cached(
+                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM relations)
+             AND EXISTS (SELECT 1 FROM sqlite_master WHERE name='idx_relations_target'
+                 AND sql='CREATE INDEX idx_relations_target ON relations(target_id)')
+             AND EXISTS (SELECT 1 FROM sqlite_master WHERE name='lifecycle_project_pair'
+                 AND sql='CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)')",
+            )?
+            .exists(())?;
+    if build_endpoints {
+        db.batch("DROP INDEX main.idx_relations_target; DROP INDEX main.lifecycle_project_pair;")?;
+    }
     upsert_graph(
         db,
         "INSERT INTO relations (id,source_id,target_id,relation_type,properties,created_at,version,scope_id,source_channel)
@@ -912,5 +1053,11 @@ fn publish(
          scope_id=excluded.scope_id,source_channel=excluded.source_channel",
         relation_rows,
     )?;
+    if build_endpoints {
+        db.batch(
+            "CREATE INDEX main.idx_relations_target ON relations(target_id);
+             CREATE INDEX main.lifecycle_project_pair ON relations(source_id,target_id);",
+        )?;
+    }
     Ok(())
 }

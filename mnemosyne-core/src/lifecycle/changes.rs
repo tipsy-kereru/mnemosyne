@@ -209,7 +209,7 @@ pub(super) fn execute(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
     let projected = if action == "revise-note" {
         source::replace(
             db,
-            Cow::Borrowed(&change["replacement"]),
+            &change["replacement"],
             source::Replacement::ApprovedNote,
         )?["status"]
             != "duplicate"
@@ -239,7 +239,7 @@ pub(super) fn execute(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
         (aid,),
     )?;
     if !projected {
-        projection::project(db)?;
+        projection::project(db, None)?;
     }
     Ok(json!({"status": "applied", "record_id": record}))
 }

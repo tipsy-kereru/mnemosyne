@@ -603,6 +603,37 @@ def test_projection_preserves_target_order_and_source_precedence(graph):
     assert [v["revision"] for v in props["evidence"]] == [2, 1]
 
 
+def test_bulk_relations_restore_indexes_on_failure_and_preserve_custom_index(graph):
+    conn = graph.conn
+    t = token()
+    observe(graph, t)
+    nodes = [entity(), entity("task")]
+    edges = [relation(f"edge-{i}") for i in range(1100)]
+    conn.executescript("""
+        CREATE TEMP TRIGGER stop_insert BEFORE INSERT ON relations WHEN NEW.id='edge-999'
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        replace(graph, t, nodes, edges)
+    assert not conn.execute("SELECT 1 FROM relations").fetchone()
+    assert not conn.execute("SELECT 1 FROM lifecycle_evidence").fetchone()
+    assert conn.execute("SELECT count(*) FROM relations INDEXED BY idx_relations_target").fetchone()[0] == 0
+    conn.executescript("""
+        DROP TRIGGER stop_insert;
+        DROP INDEX idx_relations_target;
+        CREATE INDEX idx_relations_target ON relations(target_id, relation_type);
+    """)
+    replace(graph, t, nodes, edges)
+    assert [r[2] for r in conn.execute("PRAGMA index_info(idx_relations_target)")] == [
+        "target_id", "relation_type",
+    ]
+    assert conn.execute(
+        "SELECT count(*) FROM relations INDEXED BY lifecycle_project_pair WHERE source_id=? AND target_id=?",
+        ("project", "task"),
+    ).fetchone()[0] == len(edges)
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
 def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
     source(graph, token("cold"), [entity("other")])
     source(graph, token(), [entity(status="priorword"), entity("task")], [relation(weight=1)])

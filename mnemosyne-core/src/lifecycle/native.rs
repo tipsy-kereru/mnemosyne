@@ -17,6 +17,7 @@ pub(super) fn writer(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_secs(30))?;
     conn.set_prepared_statement_cache_capacity(64);
+    projection::register(&conn)?;
     // Match KnowledgeGraph: projection handles blocked relations during replacement.
     conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA synchronous=NORMAL")?;
     Ok(conn)

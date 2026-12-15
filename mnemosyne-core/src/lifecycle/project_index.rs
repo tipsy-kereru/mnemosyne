@@ -369,8 +369,8 @@ fn impact<'a>(
 
 #[derive(Default)]
 struct Slice {
-    entities: Vec<Value>,
-    relations: Vec<Value>,
+    entities: Vec<source::Claim>,
+    relations: Vec<source::Claim>,
     edges: Edges,
     calls: usize,
     linked: usize,
@@ -430,12 +430,10 @@ impl Slice {
                 &mut delta.relations,
             ),
         ] {
-            let mut prior: HashMap<_, _> = before
-                .iter()
-                .map(|item| (item["id"].as_str().unwrap(), item))
-                .collect();
-            let mut changed = |item: &Value| {
-                let id = item["id"].as_str().unwrap();
+            let mut prior: HashMap<_, _> =
+                before.iter().map(|item| (item.id.as_ref(), item)).collect();
+            let mut changed = |item: &source::Claim| {
+                let id = item.id.as_ref();
                 match prior.remove(id) {
                     Some(previous) if previous == item => false,
                     Some(_) => {
@@ -452,7 +450,7 @@ impl Slice {
                 *additions = std::mem::take(after);
             }
             for item in &before {
-                let id = item["id"].as_str().unwrap();
+                let id = item.id.as_ref();
                 if prior.contains_key(id) {
                     retired.push(json!([kind, id]));
                 }
@@ -971,14 +969,12 @@ impl Db<'_> {
             req["complete"] = false.into();
             req["retired"] = Value::Array(retired);
         }
-        req["entities"] = Value::Array(delta.entities);
-        req["relations"] = Value::Array(delta.relations);
         req["checkpoint"] = json!({
             "go_module":cache.manifest.go_module,
             "cross_file_calls":cache.cross_file_calls,
             "graph_digest":cache.digest_graph()?,
         });
-        self.commit_index(req, || {
+        self.commit_index(req, [delta.entities, delta.relations], || {
             validate(&cache.manifest)?;
             self.save_project_files(
                 &sid,

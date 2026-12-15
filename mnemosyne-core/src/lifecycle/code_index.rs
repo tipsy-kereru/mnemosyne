@@ -1,6 +1,7 @@
 //! A file owns its declarations and references. Never merge symbols on spelling alone.
 use super::*;
 use crate::code;
+use source::Claim;
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
@@ -64,36 +65,47 @@ fn symbol_id(module: &str, symbol: &code::Symbol, occurrence: usize) -> String {
 
 #[derive(Default)]
 struct Graph {
-    entities: Vec<Value>,
-    relations: Vec<Value>,
-    occurrences: HashMap<String, usize>,
+    entities: Vec<Claim>,
+    relations: Vec<Claim>,
+    occurrences: HashMap<(&'static str, [u8; 32]), usize>,
     references: HashMap<(&'static str, String), String>,
 }
 
 impl Graph {
-    fn next_id(&mut self, kind: &str, key: &str) -> String {
-        let prefix = format!("code:{kind}:{}", sha256(key));
-        let count = self.occurrences.entry(prefix.clone()).or_default();
+    fn edge(
+        &mut self,
+        kind: &'static str,
+        source: &str,
+        target: &str,
+        properties: Value,
+    ) -> WriteResult<()> {
+        let hash = Sha256::new()
+            .chain_update(source)
+            .chain_update([0])
+            .chain_update(target)
+            .finalize();
+        let count = self.occurrences.entry((kind, hash.into())).or_default();
         *count += 1;
-        format!("{prefix}:{count}")
+        let id = format!("code:{kind}:{hash:x}:{count}");
+        let mut item =
+            json!({"id":id, "source_id":source, "target_id":target,"relation_type":kind});
+        item["properties"] = properties;
+        self.relations.push(Claim::relation(item)?);
+        Ok(())
     }
 
-    fn edge(&mut self, kind: &str, source: &str, target: &str, properties: Value) {
-        let id = self.next_id(kind, &format!("{source}\0{target}"));
-        self.relations
-            .push(json!({"id":id, "source_id":source, "target_id":target,
-                                   "relation_type":kind, "properties":properties}));
-    }
-
-    fn reference(&mut self, sid: &str, kind: &'static str, name: &str) -> String {
-        self.references
-            .entry((kind, name.to_owned()))
-            .or_insert_with(|| {
+    fn reference(&mut self, sid: &str, kind: &'static str, name: &str) -> WriteResult<String> {
+        use std::collections::hash_map::Entry;
+        let id = match self.references.entry((kind, name.to_owned())) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
                 let id = format!("code:{kind}:{}", sha256(&format!("{sid}\0{name}")));
-                self.entities.push(json!({"id":id,"type":kind,"name":name}));
-                id
-            })
-            .clone()
+                self.entities
+                    .push(Claim::entity(json!({"id":id,"type":kind,"name":name}))?);
+                entry.insert(id)
+            }
+        };
+        Ok(id.clone())
     }
 }
 
@@ -101,7 +113,7 @@ pub(super) fn evidence(
     sid: &str,
     file: &Path,
     text: &str,
-) -> WriteResult<(Vec<Value>, Vec<Value>)> {
+) -> WriteResult<(Vec<Claim>, Vec<Claim>)> {
     let lang = language(file)?;
     let parsed = code::parse(lang, text.as_bytes(), true)
         .map_err(|error| invalid(format!("{}: {error}", file.display())))?;
@@ -111,8 +123,8 @@ pub(super) fn evidence(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| invalid("invalid code path"))?;
-    let ids = graph.declare(sid.to_owned(), name, lang, &parsed, false);
-    graph.connect(&ids, &parsed, None);
+    let ids = graph.declare(sid.to_owned(), name, lang, &parsed, false)?;
+    graph.connect(&ids, &parsed, None)?;
     Ok((graph.entities, graph.relations))
 }
 
@@ -138,7 +150,7 @@ pub(super) fn project_evidence(
     sid: &str,
     files: &Files,
     links: &[Option<code::resolve::Links>],
-) -> WriteResult<(Vec<Value>, Vec<Value>)> {
+) -> WriteResult<(Vec<Claim>, Vec<Claim>)> {
     let mut graph = Graph::default();
     let mut ids = ProjectIds::default();
     if links.iter().any(Option::is_none) {
@@ -173,7 +185,7 @@ pub(super) fn project_evidence(
                 language(Path::new(path))?,
                 parsed,
                 true,
-            );
+            )?;
             ids.selected.insert(index, file);
         } else if let Some(target) = ids.external.get_mut(&index) {
             target.module = module_id(path);
@@ -190,9 +202,9 @@ pub(super) fn project_evidence(
     for (index, ((parsed, _), resolved)) in files.values().zip(links).enumerate() {
         let Some(resolved) = resolved else { continue };
         let file = &ids.selected[&index];
-        graph.connect(file, parsed, Some((resolved, &ids)));
+        graph.connect(file, parsed, Some((resolved, &ids)))?;
         for &target in &resolved.dependencies {
-            graph.edge("depends_on", &file.module, ids.module(target), json!({}));
+            graph.edge("depends_on", &file.module, ids.module(target), json!({}))?;
         }
         for &(target, symbol) in &resolved.symbols {
             graph.edge(
@@ -200,7 +212,7 @@ pub(super) fn project_evidence(
                 &file.module,
                 ids.symbol(target, symbol),
                 json!({}),
-            );
+            )?;
         }
     }
     Ok((graph.entities, graph.relations))
@@ -214,10 +226,14 @@ impl Graph {
         language: &str,
         parsed: &code::Parsed,
         project: bool,
-    ) -> Ids {
-        self.entities
-            .push(json!({"id":sid, "type":"module", "name":name,
-        "properties":{"language":language, "extraction_method":"tree-sitter"}}));
+    ) -> WriteResult<Ids> {
+        // Only this module can emit edges from its own IDs. Definitions and
+        // references also use disjoint relation types, so counts are pass-local.
+        self.occurrences.clear();
+        self.entities.push(Claim::entity(
+            json!({"id":sid, "type":"module", "name":name,
+        "properties":{"language":language, "extraction_method":"tree-sitter"}}),
+        )?);
         let mut ids = Vec::with_capacity(parsed.entities.len());
         for (symbol, occurrence) in numbered_symbols(parsed) {
             let id = symbol_id(&sid, symbol, occurrence);
@@ -235,14 +251,14 @@ impl Graph {
             let mut entity = json!({"id":id, "type":symbol.kind, "name":symbol.name,
             "locator":format!("L{}-L{}", symbol.line_start, symbol.line_end)});
             entity["properties"] = props;
-            self.entities.push(entity);
-            self.edge("defines", &sid, &id, json!({}));
+            self.entities.push(Claim::entity(entity)?);
+            self.edge("defines", &sid, &id, json!({}))?;
             ids.push(id);
         }
-        Ids {
+        Ok(Ids {
             module: sid,
             symbols: ids,
-        }
+        })
     }
 
     fn connect(
@@ -250,7 +266,8 @@ impl Graph {
         file: &Ids,
         parsed: &code::Parsed,
         project: Option<(&code::resolve::Links, &ProjectIds)>,
-    ) {
+    ) -> WriteResult<()> {
+        self.occurrences.clear();
         let sid = file.module.as_str();
         let ids = &file.symbols;
         self.references.clear();
@@ -264,14 +281,14 @@ impl Graph {
                 continue;
             }
             let name = document::redact(path.into());
-            let id = self.reference(sid, "dependency", &name);
+            let id = self.reference(sid, "dependency", &name)?;
             self.edge(
                 "imports",
                 sid,
                 &id,
                 json!({"line":import.line_number, "is_local":import.is_local,
                     "imported_names":import.imported_names}),
-            );
+            )?;
         }
         let mut functions: HashMap<&str, Vec<usize>> = HashMap::new();
         for (index, symbol) in parsed.entities.iter().enumerate() {
@@ -316,10 +333,39 @@ impl Graph {
             let target = if let Some(id) = resolved {
                 id
             } else {
-                reference = self.reference(sid, "call_target", &call.callee_name);
+                reference = self.reference(sid, "call_target", &call.callee_name)?;
                 &reference
             };
-            self.edge("calls", caller, target, props);
+            self.edge("calls", caller, target, props)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn repeated_calls_keep_module_local_ordinals_and_request_shape() {
+    let files = Files::from(["a.py", "b.py"].map(|path| {
+        (
+            path.into(),
+            code::parse_project("python", b"f()\nf()\n").unwrap(),
+        )
+    }));
+    let links = code::resolve::link(&files, None, None);
+    let (entities, relations) = project_evidence("src", &files, &links).unwrap();
+    let targets = json!(entities);
+    let calls = json!(relations);
+    for (module, path) in ["a.py", "b.py"].into_iter().enumerate() {
+        let source = format!("code:module:{}", sha256(&format!("src\0{path}")));
+        let target = format!("code:call_target:{}", sha256(&format!("{source}\0f")));
+        assert_eq!(
+            targets[2 + module],
+            json!({"id":target,"name":"f","type":"call_target"})
+        );
+        let hash = sha256(&format!("{source}\0{target}"));
+        for occurrence in 1..=2 {
+            let edge = &calls[2 * module + occurrence - 1];
+            assert_eq!(edge["id"], format!("code:calls:{hash}:{occurrence}"));
+            assert_eq!(edge["target_id"], target);
         }
     }
 }
@@ -337,13 +383,14 @@ fn selected_import_preserves_external_overload_id() {
     links[0].as_mut().unwrap().symbols.insert((1, 1));
     let (entities, relations) = project_evidence("src", &files, &links).unwrap();
     assert_eq!(entities.len(), 1);
-    assert_eq!(entities[0]["name"], "a.py");
+    assert_eq!(json!(entities[0])["name"], "a.py");
     assert_eq!(relations.len(), 1);
     links[1] = Some(code::resolve::Links::default());
     let (full, _) = project_evidence("src", &files, &links).unwrap();
     let second = full
         .iter()
+        .map(|entity| json!(entity))
         .find(|entity| entity["properties"]["line_start"] == 2)
         .unwrap();
-    assert_eq!(relations[0]["target_id"], second["id"]);
+    assert_eq!(json!(relations[0])["target_id"], second["id"]);
 }

@@ -22,7 +22,7 @@ code = [
 ]
 host-sqlite = ["python", "rusqlite/loadable_extension", "rusqlite/functions", "dep:sha2", "dep:uuid", "dep:indexmap", "dep:tempfile", "dep:windows-sys", "dep:regex", "dep:notify", "code"]
 cli = [
-    "rusqlite/bundled", "dep:clap", "dep:sha2", "dep:chrono", "dep:uuid", "dep:thiserror",
+    "rusqlite/bundled", "rusqlite/functions", "dep:clap", "dep:sha2", "dep:chrono", "dep:uuid", "dep:thiserror",
     "dep:serde", "dep:indexmap", "dep:tempfile", "dep:walkdir", "dep:windows-sys", "dep:regex", "dep:notify", "code",
 ]
 

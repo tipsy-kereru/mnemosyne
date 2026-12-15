@@ -509,10 +509,11 @@ def test_project_large_legacy_parse_moves_once_and_recovers(graph, tmp_path):
     assert calls(graph) == {("use", "call_target", "f0", None)}
 
 
-def test_bulk_projection_respects_bind_limit_and_rolls_back_skipped_edge(graph, tmp_path):
+@pytest.mark.parametrize("count", [75, 1100])
+def test_bulk_projection_respects_bind_limit_and_rolls_back_skipped_edge(graph, tmp_path, count):
     register(graph, tmp_path)
     (tmp_path / "many.py").write_bytes(
-        b"".join(f"def f{i}(): pass\n".encode() for i in range(75))
+        b"".join(f"def f{i}(): pass\n".encode() for i in range(count))
     )
     conn = graph.conn
     conn.executescript("""
@@ -528,9 +529,15 @@ def test_bulk_projection_respects_bind_limit_and_rolls_back_skipped_edge(graph, 
         assert not conn.execute(f"SELECT 1 FROM {table}").fetchone()
     conn.execute("DROP TRIGGER skip_edge")
     stats = project(graph, tmp_path)
-    assert stats["entities"] == 76 and stats["relations"] == 75
-    assert graph.query("search:f74")["count"] == 1
-    assert conn.execute("SELECT count(*) FROM entity_history").fetchone()[0] == 76
+    assert stats["entities"] == count + 1 and stats["relations"] == count
+    assert graph.query(f"search:f{count - 1}")["count"] == 1
+    history = list(conn.execute("SELECT entity_id,properties FROM entity_history ORDER BY id"))
+    assert history == list(conn.execute("SELECT id AS entity_id,properties FROM entities ORDER BY id"))
+    assert len(history) == count + 1
+    props = json.loads(conn.execute("SELECT properties FROM entities WHERE name='f74'").fetchone()[0])
+    assert props["evidence"][0]["locator"] == "L75-L75"
+    assert props["source_files"] == [props["evidence"][0]["location"]]
+    assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
 
 def test_bulk_scan_reports_first_path_and_retries_without_partial_results(graph, tmp_path):
