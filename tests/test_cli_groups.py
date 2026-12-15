@@ -91,6 +91,7 @@ class TestGraphGroupDispatch:
         self, tmp_path, monkeypatch, capsys
     ):
         import json
+        import sqlite3
 
         from mnemosyne.cli import main
         from mnemosyne.graph.knowledge_graph import Entity, KnowledgeGraph
@@ -129,14 +130,34 @@ class TestGraphGroupDispatch:
         finally:
             custom_kg.close()
 
-        def run(query):
+        def run(query, *flags):
             capsys.readouterr()
-            main(["graph", "query", query, "--db-path", custom_db])
+            main(["graph", "query", query, "--db-path", custom_db, *flags])
             return json.loads(capsys.readouterr().out)
 
         assert run("path:entry,entry")["path"] == ["local"]
         # An explicit scope in any key case is not narrowed by the detected one.
         assert run("path:x,x@PROJECT:Beta")["path"] == ["beta_x"]
+        assert run("path:x,x")["error"] == "Entity not found"
+
+        # A registration without a usable scope stops instead of going global.
+        for missing in (None, ""):
+            conn = sqlite3.connect(custom_db)
+            conn.execute(
+                "UPDATE projects SET scope_id = ? WHERE project_hash = ?",
+                (missing, project_hash),
+            )
+            conn.commit()
+            conn.close()
+            with pytest.raises(SystemExit, match="registered without a scope"):
+                main(["graph", "query", "path:x,x", "--db-path", custom_db])
+            assert run("path:x,x", "--global")["path"] == ["beta_x"]
+
+        # A directory that is not registered at all stays unscoped.
+        unregistered = tmp_path / "unregistered"
+        (unregistered / ".git").mkdir(parents=True)
+        monkeypatch.chdir(unregistered)
+        assert run("path:x,x")["path"] == ["beta_x"]
 
     def test_graph_stats_verb(self):
         from mnemosyne.cli import build_parser

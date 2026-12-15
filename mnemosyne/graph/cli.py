@@ -14,7 +14,6 @@ Query Syntax:
   entity:TYPE[NAME]                Lookup entity by type and name (* wildcard)
   entity:TYPE[NAME]@session:SID    Scope query to a specific session
   entity:TYPE[NAME]@project:PID    Scope query to a specific project
-  entity:TYPE[NAME]@scope_id:ID    Scope query to one exact scope id
   relation:TYPE                    List all relations of a given type
   path:FROM,TO                     Shortest path between two entities (name or id)
 
@@ -51,6 +50,8 @@ def main(argv=None):
     parser.add_argument("--query", help="Query expression (see syntax below)")
     parser.add_argument("--stats", action="store_true", help="Show graph statistics as JSON")
     parser.add_argument("--db-path", help="Knowledge graph database path")
+    # Exact scope id resolved by `mnemosyne graph query` auto-detection.
+    parser.add_argument("--scope-id", help=argparse.SUPPRESS)
     parser.add_argument(
         "--examples", action="store_true",
         help="Show query syntax and examples",
@@ -70,7 +71,7 @@ def main(argv=None):
         if args.stats:
             print(json.dumps(kg.get_stats(), indent=2))
         elif args.query:
-            result = kg.query(args.query)
+            result = kg.query(args.query, scope_id=args.scope_id)
             print(json.dumps(result, indent=2, default=str))
             if result.get("error") == "slack_isolated":
                 return 2

@@ -32,7 +32,6 @@ Query Syntax:
   entity:TYPE[NAME]                Lookup entity by type and name (* wildcard)
   entity:TYPE[NAME]@session:SID    Scope query to a specific session
   entity:TYPE[NAME]@project:PID    Scope query to a specific project
-  entity:TYPE[NAME]@scope_id:ID    Scope query to one exact scope id
   relation:TYPE                    List all relations of a given type
   path:FROM,TO                     Shortest path between two entities (name or id)
 
@@ -1705,6 +1704,9 @@ def _build_query_argv(args):
     db_path = getattr(args, "db_path", None)
     if isinstance(db_path, str) and db_path:
         argv.extend(["--db-path", db_path])
+    scope_id = getattr(args, "scope_id", None)
+    if isinstance(scope_id, str) and scope_id:
+        argv.extend(["--scope-id", scope_id])
     query = _resolve_graph_query_string(args)
     if query:
         argv.extend(["--query", query])
@@ -1946,10 +1948,13 @@ def _inject_project_scope(args):
     """Scope the query string to --project or to the auto-detected project.
 
     Auto-detection looks the project up in the database being queried and
-    scopes the query to that project's exact scope id (project names are not
-    unique). It steps aside when the query already names a scope, so an
-    explicit scope is never narrowed by the implicit one. Modifiers are read
-    with the query parser itself, so any key case counts.
+    sets ``args.scope_id`` to that project's registered scope id; project
+    names are not unique, so the id never goes back through the query
+    language. A registration without a scope id stops with an error rather
+    than querying every project. Auto-detection steps aside when the query
+    already names a scope, so an explicit scope is never narrowed by the
+    implicit one. Modifiers are read with the query parser itself, so any
+    key case counts.
     """
     if getattr(args, "global_scope", False):
         return
@@ -1982,10 +1987,18 @@ def _inject_project_scope(args):
     kg = KnowledgeGraph(db_path=db_path if isinstance(db_path, str) and db_path else None)
     try:
         project = kg.get_project_by_hash(project_hash)
-        if project and project["scope_id"]:
-            args.query = f"{args.query}@scope_id:{project['scope_id']}"
     finally:
         kg.close()
+    if project is None:
+        return
+    if not project["scope_id"]:
+        raise SystemExit(
+            f"error: project '{project['project_name']}' ({project['project_path']}) is "
+            f"registered without a scope, so the query cannot be limited to it. Re-register "
+            f"it (`mnemosyne project unregister {project_hash}`, then `mnemosyne project "
+            f"register .`), or pass --project NAME or --global."
+        )
+    args.scope_id = project["scope_id"]
 
 
 def _run_project(args):

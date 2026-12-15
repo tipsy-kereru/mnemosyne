@@ -61,8 +61,8 @@ def _is_isolated_channel(source_channel: Optional[str]) -> bool:
     return source_channel in ISOLATED_SOURCE_CHANNELS
 
 
-# Modifiers that select a scope; @scope_id: names one scope by its exact id.
-SCOPE_MODIFIERS: Tuple[str, ...] = ('session', 'project', 'topic', 'scope_id')
+# Query-language modifiers that select a scope by name.
+SCOPE_MODIFIERS: Tuple[str, ...] = ('session', 'project', 'topic')
 _QUERY_MODIFIERS = frozenset({*SCOPE_MODIFIERS, 'channel', 'after', 'before'})
 
 
@@ -71,7 +71,7 @@ def parse_query_modifiers(query_str: str) -> Tuple[str, Dict[str, str]]:
 
     Modifier keys are case-insensitive and returned lowercased; values keep
     their case. Returns (base_query, modifiers) where modifiers holds any of
-    session, project, topic, scope_id, channel, after, before and siblings.
+    session, project, topic, channel, after, before and siblings.
     """
     modifiers: Dict[str, str] = {}
     parts = query_str.split('@')
@@ -669,9 +669,15 @@ class KnowledgeGraph:
             source_channel=row['source_channel'] if 'source_channel' in row.keys() else 'legacy'
         ) for row in rows]
 
-    def query(self, query_str: str) -> Dict[str, Any]:
+    def query(self, query_str: str, scope_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Query the knowledge graph using a simple query language.
+
+        ``scope_id`` anchors the query on one scope by its exact id, with that
+        scope's normal visibility (itself, ancestors, descendants and global),
+        intersected with any scope modifiers. It is how callers that already
+        resolved a scope (the CLI's auto-detected project) avoid a name lookup;
+        the query language itself has no id modifier.
 
         Query format:
           - entity:type[name] - Find entity by type and name (* is a wildcard)
@@ -683,7 +689,6 @@ class KnowledgeGraph:
           - @session:name - Filter to specific session scope
           - @project:name - Filter to specific project scope
           - @topic:name - Filter to specific topic scope
-          - @scope_id:id - Filter to one scope by its exact id
           - @channel:source - Filter by source_channel
           - @after:ISO_DATE - Filter entities created after date
           - @before:ISO_DATE - Filter entities created before date
@@ -696,6 +701,8 @@ class KnowledgeGraph:
 
         # Extract @ modifiers from the query
         base_query, modifiers = parse_query_modifiers(query_str)
+        if scope_id is not None:
+            modifiers['scope_id'] = scope_id  # never produced by the parser
 
         # Asking for an isolated channel by name is refused explicitly, so
         # the caller learns where the content actually lives. Queries that
@@ -742,16 +749,16 @@ class KnowledgeGraph:
         Returns None if no scope filtering is needed (return all).
         Returns a list of scope IDs (including None for global) to filter by.
 
-        Every scope modifier given narrows the result: the visible sets of
-        @session, @project, @topic and @scope_id are intersected, so combining
-        scopes from different projects leaves only global entities. Named
-        modifiers resolve by name; @scope_id by exact id. An unknown scope
+        Every scope given narrows the result: the visible sets of @session,
+        @project, @topic and the ``scope_id`` anchor are intersected, so
+        combining scopes from different projects leaves only global entities.
+        Modifiers resolve by name, the anchor by exact id. An unknown scope
         matches nothing. @siblings widens each set with its siblings' visible
         scopes before the intersection.
         """
         scope_filter: Optional[List[Optional[str]]] = None
 
-        for scope_type in SCOPE_MODIFIERS:
+        for scope_type in (*SCOPE_MODIFIERS, 'scope_id'):
             if scope_type not in modifiers:
                 continue
             if scope_type == 'scope_id':
