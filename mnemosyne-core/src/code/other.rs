@@ -34,9 +34,15 @@ fn legacy(root: Node<'_>, src: &[u8], language: &'static str, out: &mut Parsed) 
     };
     let params = |node| field(node, "parameters", src).unwrap_or("");
     walk(root, |node, _| {
-        let mut emit = |node: Node<'_>, kind, mut properties: Value| {
+        let mut emit = |node: Node<'_>, kind, fields: Value| {
             let name = field(node, "name", src).unwrap_or(fallback);
-            properties["extraction_method"] = json!("tree-sitter");
+            let Value::Object(extra) = fields else {
+                unreachable!()
+            };
+            let properties = Properties {
+                extra,
+                ..Properties::default()
+            };
             out.entities
                 .push(symbol(node, kind, name, lang, properties));
         };
@@ -94,7 +100,7 @@ fn legacy(root: Node<'_>, src: &[u8], language: &'static str, out: &mut Parsed) 
                                 "function",
                                 text(name, src),
                                 lang,
-                                json!({"extraction_method": "tree-sitter"}),
+                                Properties::default(),
                             ));
                         }
                     }
@@ -550,7 +556,7 @@ pub(super) fn extract(
                     scopes.push((depth, caller, Some(name)));
                     return true;
                 }
-                let mut props = json!({"extraction_method": "tree-sitter"});
+                let mut props = Properties::default();
                 let category = if matches!(kind, "method" | "function") {
                     let parent = if node.kind() == "method_declaration" {
                         node.child_by_field_name("receiver")
@@ -558,14 +564,12 @@ pub(super) fn extract(
                     } else {
                         owner
                     };
-                    if let Some(parent) = parent {
-                        props["parent"] = json!(parent);
-                    }
+                    props.parent = parent.map(Into::into);
                     scopes.push((depth, name, None));
                     "function"
                 } else {
                     scopes.push((depth, caller, Some(name)));
-                    props["kind"] = json!(kind);
+                    props.kind = Some(kind.into());
                     "class"
                 };
                 out.entities

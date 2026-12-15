@@ -73,7 +73,7 @@ fn names(
 ) -> (Names<'_, Symbol>, Names<'_, Symbol>) {
     let mut local = Names::new();
     for (i, entity) in parsed.entities.iter().enumerate() {
-        if entity.properties.get("parent").is_none() {
+        if entity.properties.parent.is_none() {
             let target = (!facts.shadowed.contains(&entity.name)).then_some((id, i));
             bind(&mut local, entity.name.as_str(), target);
         }

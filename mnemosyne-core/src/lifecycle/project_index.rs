@@ -430,10 +430,9 @@ impl Slice {
                 &mut delta.relations,
             ),
         ] {
-            let mut prior: HashMap<_, _> =
-                before.iter().map(|item| (item.id.as_ref(), item)).collect();
+            let mut prior: HashMap<_, _> = before.iter().map(|item| (item.id(), item)).collect();
             let mut changed = |item: &source::Claim| {
-                let id = item.id.as_ref();
+                let id = item.id();
                 match prior.remove(id) {
                     Some(previous) if previous == item => false,
                     Some(_) => {
@@ -450,7 +449,7 @@ impl Slice {
                 *additions = std::mem::take(after);
             }
             for item in &before {
-                let id = item.id.as_ref();
+                let id = item.id();
                 if prior.contains_key(id) {
                     retired.push(json!([kind, id]));
                 }

@@ -539,6 +539,19 @@ def test_bulk_projection_respects_bind_limit_and_rolls_back_skipped_edge(graph, 
     assert props["source_files"] == [props["evidence"][0]["location"]]
     assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
+    # A complete scan hashes the module and definitions in source order,
+    # even when evidence pages are laid out in hashed target order.
+    claims = [
+        (kind, key, json.loads(payload))
+        for kind, key, payload in conn.execute("SELECT kind,target_id,payload FROM lifecycle_evidence")
+    ]
+    lines = {key: data["properties"].get("line_start", 0) for kind, key, data in claims if kind == "entity"}
+    claims.sort(key=lambda row: (row[0], lines[row[2].get("target_id", row[1])]))
+    applied = {"action": "replace", "note_text": None, "payloads": claims}
+    encoded = json.dumps(applied, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    digest = conn.execute("SELECT applied_digest FROM lifecycle_sources").fetchone()[0]
+    assert digest == hashlib.sha256(encoded.encode()).hexdigest()
+
 
 def test_bulk_scan_reports_first_path_and_retries_without_partial_results(graph, tmp_path):
     register(graph, tmp_path)

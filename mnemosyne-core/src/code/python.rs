@@ -21,7 +21,7 @@ fn docstring<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
     (!value.is_empty()).then_some(value)
 }
 
-fn decorators(wrapper: Node<'_>, src: &[u8], extended: bool) -> Value {
+fn decorators(wrapper: Node<'_>, src: &[u8], extended: bool) -> Vec<String> {
     let mut names = Vec::new();
     let mut cursor = wrapper.walk();
     for child in wrapper.named_children(&mut cursor) {
@@ -45,16 +45,16 @@ fn decorators(wrapper: Node<'_>, src: &[u8], extended: bool) -> Value {
                 continue;
             };
             if !name.is_empty() {
-                names.push(Value::from(name));
+                names.push(name.to_owned());
             }
             break;
         }
     }
-    Value::Array(names)
+    names
 }
 
-fn properties(node: Node<'_>, src: &[u8], parent: Option<&str>, extended: bool) -> Value {
-    let mut props = json!({"extraction_method": "tree-sitter"});
+fn properties(node: Node<'_>, src: &[u8], parent: Option<&str>, extended: bool) -> Properties {
+    let mut props = Properties::default();
     let function = node.kind() == "function_definition";
     if function {
         let is_async = if extended {
@@ -65,18 +65,23 @@ fn properties(node: Node<'_>, src: &[u8], parent: Option<&str>, extended: bool) 
             let end = raw.char_indices().nth(30).map_or(raw.len(), |(i, _)| i);
             raw[..end].contains("async")
         };
-        props["is_async"] = is_async.into();
+        props.is_async = Some(is_async);
     }
     if function || extended {
         if let Some(name) = parent.filter(|name| !name.is_empty()) {
-            props["parent"] = name.into();
+            props.parent = Some(name.into());
         }
     }
     // The structural index must not persist literals in defaults, annotations or docs.
     if !extended {
         if function {
-            props["parameters"] = field(node, "parameters", src).unwrap_or_default().into();
-            props["return_type"] = field(node, "return_type", src).into();
+            props.extra.insert(
+                "parameters".into(),
+                field(node, "parameters", src).unwrap_or_default().into(),
+            );
+            props
+                .extra
+                .insert("return_type".into(), field(node, "return_type", src).into());
         } else {
             let mut bases = Vec::new();
             if let Some(args) = node.child_by_field_name("superclasses") {
@@ -87,10 +92,10 @@ fn properties(node: Node<'_>, src: &[u8], parent: Option<&str>, extended: bool) 
                     }
                 }
             }
-            props["bases"] = Value::Array(bases);
+            props.extra.insert("bases".into(), Value::Array(bases));
         }
         if let Some(doc) = docstring(node, src) {
-            props["docstring"] = doc.into();
+            props.extra.insert("docstring".into(), doc.into());
         }
     }
     props
@@ -258,7 +263,7 @@ pub(super) fn extract(
                 let name = field(node, "name", src);
                 let mut props = properties(node, src, parent, extended);
                 let decorated = if let Some(Frame::Decorated(wrapper)) = stack.last() {
-                    props["decorators"] = decorators(*wrapper, src, extended);
+                    props.decorators = Some(decorators(*wrapper, src, extended));
                     true
                 } else {
                     false
@@ -360,7 +365,7 @@ pub(super) fn extract(
                 // Prefix counts include nested branches without rescanning any function body.
                 let entity = &mut out.entities[index];
                 if entity.kind == "function" {
-                    entity.properties["complexity"] = (1 + branches - start).into();
+                    entity.properties.complexity = Some(1 + branches - start);
                 }
             }
         }

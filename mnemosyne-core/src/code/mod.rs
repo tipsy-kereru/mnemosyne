@@ -33,7 +33,33 @@ pub(crate) struct Symbol {
     pub language: StaticLabel,
     pub line_start: usize,
     pub line_end: usize,
-    pub properties: Value,
+    pub properties: Properties,
+}
+
+// Checkpoint keys stay in lexical order. Only standalone extraction needs
+// the open-ended map of signatures, docstrings and language-specific fields.
+#[derive(Default, Deserialize, Serialize, PartialEq)]
+pub(crate) struct Properties {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decorators: Option<Vec<String>>,
+    extraction_method: Method,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_async: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Box<str>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+#[derive(Default, Deserialize, Serialize, PartialEq)]
+enum Method {
+    #[default]
+    #[serde(rename = "tree-sitter")]
+    TreeSitter,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -90,7 +116,7 @@ fn symbol(
     kind: &'static str,
     name: &str,
     language: &'static str,
-    properties: Value,
+    properties: Properties,
 ) -> Symbol {
     Symbol {
         kind,
@@ -137,7 +163,13 @@ fn project_facts(
     tree: &Tree,
 ) -> Result<(Parsed, Bindings), &'static str> {
     let mut bindings = Bindings::default();
-    let parsed = extract_tree(language, src, tree, true, Some(&mut bindings))?;
+    let mut parsed = extract_tree(language, src, tree, true, Some(&mut bindings))?;
+    // Thousands of per-file vectors survive until the project has been linked.
+    parsed.entities.shrink_to_fit();
+    parsed.calls.shrink_to_fit();
+    parsed.imports.shrink_to_fit();
+    bindings.imports.shrink_to_fit();
+    bindings.exports.shrink_to_fit();
     Ok((parsed, bindings))
 }
 

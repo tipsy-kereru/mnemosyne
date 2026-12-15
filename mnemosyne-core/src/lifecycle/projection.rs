@@ -473,14 +473,18 @@ impl Initial<'_> {
         let merge_search = self.entities >= 1024 && has_fts(db)?;
         // The (source, revision, kind, target) key supplies the same history
         // and parallel-edge order as the general merge, without a sorter.
+        // Keep the writing gate open as the outer cursor: all three insert
+        // triggers probe that page per row, even as dirty pages spill.
         let insert_nodes = |limit: i64, offset: i64| {
             db.exec(
             "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
              SELECT e.target_id,json_extract(e.payload,'$.type'),json_extract(e.payload,'$.name'),
                     mnemosyne_project_properties(e.payload,e.source_id,e.revision,s.location),
                     ?2,?2,?3,s.scope_id,s.source_channel
-             FROM lifecycle_sources s CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
-             WHERE s.source_id=?1 AND e.revision=1 AND e.kind='entity' AND e.active=1
+             FROM lifecycle_state g CROSS JOIN lifecycle_sources s
+             CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
+             WHERE g.id=1 AND g.writing=1 AND s.source_id=?1
+               AND e.revision=1 AND e.kind='entity' AND e.active=1
              ORDER BY e.target_id LIMIT ?4 OFFSET ?5", (self.source, at, generation, limit, offset))
         };
         let nodes = if merge_search {
@@ -503,8 +507,10 @@ impl Initial<'_> {
                     json_extract(e.payload,'$.relation_type'),
                     mnemosyne_project_properties(e.payload,e.source_id,e.revision,s.location),
                     ?2,?3,s.scope_id,s.source_channel
-             FROM lifecycle_sources s CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
-             WHERE s.source_id=?1 AND e.revision=1 AND e.kind='relation' AND e.active=1
+             FROM lifecycle_state g CROSS JOIN lifecycle_sources s
+             CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
+             WHERE g.id=1 AND g.writing=1 AND s.source_id=?1
+               AND e.revision=1 AND e.kind='relation' AND e.active=1
              ORDER BY e.target_id", (self.source, at, generation))?;
         if nodes != self.entities || history != nodes || edges != self.relations {
             return Err(invalid("incomplete lifecycle batch"));

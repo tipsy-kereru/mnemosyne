@@ -1,6 +1,5 @@
 use super::*;
 use serde_json::value::RawValue;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 fn lookup(db: &Db<'_>, id: &str) -> WriteResult<Option<Value>> {
@@ -187,10 +186,10 @@ fn payload(item: &Value, kind: &str) -> WriteResult<Box<RawValue>> {
 // bytes destined for SQLite, not the JSON object trees used to construct them.
 #[derive(Clone)]
 pub(super) struct Claim {
-    pub id: Box<str>,
     data: Box<RawValue>,
     original: Option<Box<RawValue>>,
-    endpoints: Option<Box<[Box<str>; 2]>>,
+    id: std::ops::Range<usize>,
+    sort_key: u64,
 }
 
 impl Claim {
@@ -202,7 +201,7 @@ impl Claim {
         Self::new(item, "relation")
     }
 
-    fn new(mut item: Value, kind: &str) -> WriteResult<Self> {
+    fn new(item: Value, kind: &str) -> WriteResult<Self> {
         let data = payload(&item, kind)?;
         // The job digest distinguishes omitted properties from an explicit {}.
         let original = if item.get("properties").is_none() {
@@ -210,18 +209,143 @@ impl Claim {
         } else {
             None
         };
-        let mut take = |key: &str| match item[key].take() {
-            Value::String(s) => s.into_boxed_str(),
-            _ => unreachable!("validated evidence field"),
-        };
+        let id = item["id"].as_str().unwrap();
+        // Local IDs are generated ASCII, including for sections with an excerpt before the ID.
+        let start = data
+            .get()
+            .find(id)
+            .ok_or_else(|| invalid("invalid local evidence ID"))?;
         Ok(Self {
-            id: take("id"),
+            id: start..start + id.len(),
             data,
             original,
-            endpoints: (kind == "relation")
-                .then(|| Box::new([take("source_id"), take("target_id")])),
+            sort_key: Self::sort_key(id),
         })
     }
+
+    pub(super) fn generated(id: &str, item: &impl serde::Serialize) -> WriteResult<Self> {
+        let data = serde_json::value::to_raw_value(item).map_err(|e| invalid(e.to_string()))?;
+        // Generated code records always begin with the unescaped ASCII ID.
+        let start = r#"{"id":""#.len();
+        let range = start..start + id.len();
+        if data.get().get(range.clone()) != Some(id) {
+            return Err(invalid("invalid generated evidence ID"));
+        }
+        Ok(Self {
+            data,
+            id: range,
+            original: None,
+            sort_key: Self::sort_key(id),
+        })
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.data.get()[self.id.clone()]
+    }
+
+    pub(super) fn reference(id: &str, kind: &str, name: &str) -> WriteResult<Self> {
+        #[derive(serde::Serialize)]
+        struct Reference<'a> {
+            id: &'a str,
+            name: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            properties: Option<Empty>,
+            #[serde(rename = "type")]
+            kind: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct Empty {}
+        if name.trim().is_empty() {
+            return Err(invalid("name must be a nonempty string"));
+        }
+        let mut item = Reference {
+            id,
+            name,
+            kind,
+            properties: Some(Empty {}),
+        };
+        let mut claim = Self::generated(id, &item)?;
+        item.properties = None;
+        claim.original =
+            Some(serde_json::value::to_raw_value(&item).map_err(|e| invalid(e.to_string()))?);
+        Ok(claim)
+    }
+
+    fn sort_key(id: &str) -> u64 {
+        // Collapse common prefixes to one ordered byte, then compare seven hash
+        // bytes inline. Unknown IDs sort after the preceding bucket; ties use the full ID.
+        const PREFIXES: &[&str] = &[
+            "code:call_target:",
+            "code:calls:",
+            "code:class:",
+            "code:defines:",
+            "code:dependency:",
+            "code:depends_on:",
+            "code:function:",
+            "code:imports:",
+            "code:imports_symbol:",
+            "code:module:",
+        ];
+        let bucket = PREFIXES.partition_point(|&prefix| prefix <= id);
+        let mut key = [u8::MAX; 8];
+        if bucket != 0 {
+            if let Some(tail) = id.strip_prefix(PREFIXES[bucket - 1]) {
+                key.fill(0);
+                let len = tail.len().min(7);
+                key[1..1 + len].copy_from_slice(&tail.as_bytes()[..len]);
+            }
+        }
+        key[0] = bucket as u8;
+        u64::from_be_bytes(key)
+    }
+
+    fn sort(claims: &mut [Self]) {
+        claims
+            .sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.id().cmp(b.id())));
+    }
+
+    // Generated endpoint IDs are ASCII. Borrow them from the validated bytes
+    // for membership checks instead of retaining two more strings per edge.
+    fn endpoints(&self) -> WriteResult<[&str; 2]> {
+        #[derive(serde::Deserialize)]
+        struct Endpoints<'a> {
+            source_id: &'a str,
+            target_id: &'a str,
+        }
+        let ids: Endpoints =
+            serde_json::from_str(self.data.get()).map_err(|e| invalid(e.to_string()))?;
+        Ok([ids.source_id, ids.target_id])
+    }
+}
+
+#[test]
+fn clustered_claims_preserve_lexical_order_across_prefixes_and_collisions() {
+    let mut ids = [
+        "code:imports_symbol:fff",
+        "code:imports:fff",
+        "code:depends_on:123",
+        "code:dependency:fff",
+        "code:calls:abc1234f:1",
+        "code:calls:abc1234a:2",
+        "code:calls:abc1234a:10",
+        "code:call_target:1",
+        "code:call_target_new:1",
+        "code:class:",
+        "code:class:0",
+        "code:module:1",
+        "code:unknown:2",
+        "doc:2",
+        "a",
+    ];
+    let mut claims: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            Claim::entity(json!({"id":id,"type":"section","name":"test","excerpt":"한글"})).unwrap()
+        })
+        .collect();
+    ids.sort_unstable();
+    Claim::sort(&mut claims);
+    assert!(claims.iter().map(Claim::id).eq(ids));
 }
 
 impl serde::Serialize for Claim {
@@ -245,6 +369,28 @@ pub(super) enum Replacement {
     Local([Vec<Claim>; 2]),
 }
 
+enum Payloads<'a> {
+    Local([Vec<Claim>; 2]),
+    External(Vec<(&'static str, &'a str, Box<RawValue>)>),
+}
+
+impl serde::Serialize for Payloads<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Local(groups) => {
+                serializer.collect_seq(["entity", "relation"].into_iter().zip(groups).flat_map(
+                    |(kind, claims)| {
+                        claims
+                            .iter()
+                            .map(move |claim| (kind, claim.id(), &claim.data))
+                    },
+                ))
+            }
+            Self::External(items) => items.serialize(serializer),
+        }
+    }
+}
+
 // Keep the sorted keys and ordered triples of the original applied digest. The JSON
 // stored in SQLite is also the raw third element, not a second in-memory object tree.
 #[derive(serde::Serialize)]
@@ -253,14 +399,16 @@ struct Applied<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     base: Option<&'a Value>,
     note_text: Option<&'a str>,
-    payloads: Vec<(&'static str, &'a str, Cow<'a, RawValue>)>,
+    payloads: Payloads<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retired: Option<&'a Value>,
 }
 
-pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResult<Value> {
+pub(super) fn replace(db: &Db<'_>, req: &Value, mut mode: Replacement) -> WriteResult<Value> {
     let row = fence(db, req)?;
-    let delta = matches!(mode, Replacement::Local(_)) && req.get("retired").is_some();
+    let local = matches!(mode, Replacement::Local(_));
+    let approved_note = matches!(mode, Replacement::ApprovedNote);
+    let delta = local && req.get("retired").is_some();
     if !delta && req["complete"] != true {
         return Err(invalid(
             "only complete, validated extraction may replace evidence",
@@ -296,18 +444,25 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=? AND target_id=? AND +source_id=?",
         )?.exists((kind,id,sid))?)
     };
-    let counts = match &mode {
-        Replacement::Local(groups) => [groups[0].len(), groups[1].len()],
+    let counts = match &mut mode {
+        Replacement::Local(groups) => {
+            // Only the job digest needs the pre-normalization representation.
+            for claim in groups.iter_mut().flatten() {
+                claim.original = None;
+            }
+            [groups[0].len(), groups[1].len()]
+        }
         _ => ["entities", "relations"].map(|key| req[key].as_array().map_or(0, Vec::len)),
     };
+    let [entities, relations] = counts;
     let mut entity_ids = HashSet::new();
-    let mut payloads = Vec::with_capacity(counts.iter().sum());
+    let mut external = Vec::with_capacity(if local { 0 } else { entities + relations });
     for (index, (kind, key)) in [("entity", "entities"), ("relation", "relations")]
         .into_iter()
         .enumerate()
     {
         let mut seen = HashSet::with_capacity(counts[index]);
-        let mut add = |id, raw, endpoints: Option<[&str; 2]>| {
+        let mut add = |id, endpoints: Option<[&str; 2]>| {
             for endpoint in endpoints.into_iter().flatten() {
                 if !entity_ids.contains(endpoint) && !retained("entity", endpoint)? {
                     return Err(invalid(
@@ -321,22 +476,15 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             if retained(kind, id)? {
                 return Err(invalid("project evidence already active"));
             }
-            db.enroll(kind, id, scope)?;
-            payloads.push((kind, id, raw));
-            Ok(())
+            db.enroll(kind, id, scope)
         };
         match &mode {
             Replacement::Local(groups) => {
                 for claim in &groups[index] {
-                    let endpoints = claim
-                        .endpoints
-                        .as_ref()
-                        .map(|ids| [ids[0].as_ref(), ids[1].as_ref()]);
-                    add(
-                        claim.id.as_ref(),
-                        Cow::Borrowed(claim.data.as_ref()),
-                        endpoints,
-                    )?;
+                    let endpoints = (kind == "relation")
+                        .then(|| claim.endpoints())
+                        .transpose()?;
+                    add(claim.id(), endpoints)?;
                 }
             }
             _ => {
@@ -353,7 +501,9 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
                     } else {
                         None
                     };
-                    add(text(item, "id")?, Cow::Owned(raw), endpoints)?;
+                    let id = text(item, "id")?;
+                    add(id, endpoints)?;
+                    external.push((kind, id, raw));
                 }
             }
         }
@@ -361,6 +511,11 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             entity_ids = seen;
         }
     }
+    drop(entity_ids);
+    let payloads = match mode {
+        Replacement::Local(groups) => Payloads::Local(groups),
+        _ => Payloads::External(external),
+    };
     let note = req["note_text"].as_str();
     let user_note = row["kind"] == "user-note";
     if user_note {
@@ -388,8 +543,7 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         }
         return Ok(json!({"status":"duplicate", "source_id":sid}));
     }
-    if user_note && !row["applied_revision"].is_null() && !matches!(mode, Replacement::ApprovedNote)
-    {
+    if user_note && !row["applied_revision"].is_null() && !approved_note {
         return Err(invalid(
             "user-note revision requires a bound revise-note approval",
         ));
@@ -400,29 +554,43 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             (sid,),
         )?;
     }
-    let entities = entity_ids.len();
-    let relations = input.payloads.len() - entities;
-    drop(entity_ids);
-    if !input.payloads.is_empty() {
-        let mut stmt = db
-            .conn
-            .prepare_cached("INSERT INTO lifecycle_evidence VALUES (?,?,?,?,?,1)")?;
-        for (kind, id, data) in input.payloads {
-            if stmt.execute((sid, rev, kind, id, data.get()))? != 1 {
-                return Err(invalid("incomplete lifecycle batch"));
-            }
-        }
-    }
-    let initial = (matches!(mode, Replacement::Local(_))
-        && rev == 1
-        && !delta
-        && entities + relations >= 1024)
-        .then_some(projection::Initial {
+    let initial = (local && rev == 1 && !delta && entities + relations >= 1024).then_some(
+        projection::Initial {
             source: sid,
             entities,
             relations,
-        });
-    drop(mode);
+        },
+    );
+    if entities + relations != 0 {
+        let mut stmt = db
+            .conn
+            .prepare_cached("INSERT INTO lifecycle_evidence VALUES (?,?,?,?,?,1)")?;
+        let mut insert = |kind: &str, id: &str, data: &RawValue| -> WriteResult<()> {
+            if stmt.execute((sid, rev, kind, id, data.get()))? != 1 {
+                return Err(invalid("incomplete lifecycle batch"));
+            }
+            Ok(())
+        };
+        match input.payloads {
+            Payloads::Local(groups) => {
+                // Hash in extraction order first. Cluster initial writes by target
+                // so projection reads adjacent payload pages in the WAL.
+                for (kind, mut claims) in ["entity", "relation"].into_iter().zip(groups) {
+                    if initial.is_some() {
+                        Claim::sort(&mut claims);
+                    }
+                    for claim in claims {
+                        insert(kind, claim.id(), &claim.data)?;
+                    }
+                }
+            }
+            Payloads::External(items) => {
+                for (kind, id, data) in items {
+                    insert(kind, id, &data)?;
+                }
+            }
+        }
+    }
     finish(
         db,
         sid,

@@ -1,6 +1,7 @@
 //! A file owns its declarations and references. Never merge symbols on spelling alone.
 use super::*;
 use crate::code;
+use serde::Serialize;
 use source::Claim;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -49,7 +50,7 @@ fn numbered_symbols(parsed: &code::Parsed) -> impl Iterator<Item = (&code::Symbo
         let key = (
             symbol.kind,
             &symbol.name,
-            symbol.properties["parent"].as_str().unwrap_or_default(),
+            symbol.properties.parent.as_deref().unwrap_or_default(),
         );
         let count = counts.entry(key).or_insert(0);
         *count += 1;
@@ -58,9 +59,64 @@ fn numbered_symbols(parsed: &code::Parsed) -> impl Iterator<Item = (&code::Symbo
 }
 
 fn symbol_id(module: &str, symbol: &code::Symbol, occurrence: usize) -> String {
-    let parent = symbol.properties["parent"].as_str().unwrap_or_default();
-    let hash = sha256(&format!("{module}\0{parent}\0{}", symbol.name));
-    format!("code:{}:{hash}:{occurrence}", symbol.kind)
+    let parent = symbol.properties.parent.as_deref().unwrap_or_default();
+    let hash = Sha256::new()
+        .chain_update(module)
+        .chain_update([0])
+        .chain_update(parent)
+        .chain_update([0])
+        .chain_update(&symbol.name)
+        .finalize();
+    format!("code:{}:{hash:x}:{occurrence}", symbol.kind)
+}
+
+// Field order is part of both evidence digests. Emit the same lexical order
+// as a JSON map without allocating keys or cloning names and endpoints.
+#[derive(Serialize)]
+struct Entity<'a, P> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locator: Option<String>,
+    name: &'a str,
+    properties: P,
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+#[derive(Serialize)]
+struct SymbolProperties<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complexity: Option<usize>,
+    extraction_method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_async: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'a str>,
+    language: &'a str,
+    line_end: usize,
+    line_start: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Empty {}
+
+#[derive(Serialize)]
+struct ImportProperties<'a> {
+    imported_names: &'a [String],
+    is_local: bool,
+    line: usize,
+}
+
+#[derive(Serialize)]
+struct CallProperties<'a> {
+    call_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callee: Option<&'a str>,
+    line: usize,
 }
 
 #[derive(Default)]
@@ -77,20 +133,40 @@ impl Graph {
         kind: &'static str,
         source: &str,
         target: &str,
-        properties: Value,
+        properties: impl Serialize,
     ) -> WriteResult<()> {
+        #[derive(Serialize)]
+        struct Relation<'a, P> {
+            id: &'a str,
+            properties: P,
+            relation_type: &'a str,
+            source_id: &'a str,
+            target_id: &'a str,
+        }
         let hash = Sha256::new()
             .chain_update(source)
             .chain_update([0])
             .chain_update(target)
             .finalize();
-        let count = self.occurrences.entry((kind, hash.into())).or_default();
-        *count += 1;
+        // Each definition already has a unique ordinal in its target ID.
+        let count = if kind == "defines" {
+            1
+        } else {
+            let count = self.occurrences.entry((kind, hash.into())).or_default();
+            *count += 1;
+            *count
+        };
         let id = format!("code:{kind}:{hash:x}:{count}");
-        let mut item =
-            json!({"id":id, "source_id":source, "target_id":target,"relation_type":kind});
-        item["properties"] = properties;
-        self.relations.push(Claim::relation(item)?);
+        self.relations.push(Claim::generated(
+            &id,
+            &Relation {
+                id: &id,
+                properties,
+                relation_type: kind,
+                source_id: source,
+                target_id: target,
+            },
+        )?);
         Ok(())
     }
 
@@ -99,9 +175,13 @@ impl Graph {
         let id = match self.references.entry((kind, name.to_owned())) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let id = format!("code:{kind}:{}", sha256(&format!("{sid}\0{name}")));
-                self.entities
-                    .push(Claim::entity(json!({"id":id,"type":kind,"name":name}))?);
+                let hash = Sha256::new()
+                    .chain_update(sid)
+                    .chain_update([0])
+                    .chain_update(name)
+                    .finalize();
+                let id = format!("code:{kind}:{hash:x}");
+                self.entities.push(Claim::reference(&id, kind, name)?);
                 entry.insert(id)
             }
         };
@@ -204,14 +284,14 @@ pub(super) fn project_evidence(
         let file = &ids.selected[&index];
         graph.connect(file, parsed, Some((resolved, &ids)))?;
         for &target in &resolved.dependencies {
-            graph.edge("depends_on", &file.module, ids.module(target), json!({}))?;
+            graph.edge("depends_on", &file.module, ids.module(target), Empty {})?;
         }
         for &(target, symbol) in &resolved.symbols {
             graph.edge(
                 "imports_symbol",
                 &file.module,
                 ids.symbol(target, symbol),
-                json!({}),
+                Empty {},
             )?;
         }
     }
@@ -227,32 +307,55 @@ impl Graph {
         parsed: &code::Parsed,
         project: bool,
     ) -> WriteResult<Ids> {
-        // Only this module can emit edges from its own IDs. Definitions and
-        // references also use disjoint relation types, so counts are pass-local.
-        self.occurrences.clear();
-        self.entities.push(Claim::entity(
-            json!({"id":sid, "type":"module", "name":name,
-        "properties":{"language":language, "extraction_method":"tree-sitter"}}),
+        #[derive(Serialize)]
+        struct ModuleProperties<'a> {
+            extraction_method: &'static str,
+            language: &'a str,
+        }
+        if name.trim().is_empty() {
+            return Err(invalid("name must be a nonempty string"));
+        }
+        self.entities.push(Claim::generated(
+            &sid,
+            &Entity {
+                id: &sid,
+                locator: None,
+                name,
+                kind: "module",
+                properties: ModuleProperties {
+                    extraction_method: "tree-sitter",
+                    language,
+                },
+            },
         )?);
         let mut ids = Vec::with_capacity(parsed.entities.len());
         for (symbol, occurrence) in numbered_symbols(parsed) {
             let id = symbol_id(&sid, symbol, occurrence);
-            // The extraction API also exposes docstrings and signatures. The index only stores structure.
-            let mut props = json!({"language":language, "line_start":symbol.line_start, "line_end":symbol.line_end,
-                                "extraction_method":"tree-sitter"});
-            for key in ["kind", "parent", "is_async", "complexity"] {
-                if let Some(value) = symbol.properties.get(key) {
-                    props[key] = value.clone();
-                }
+            if symbol.name.trim().is_empty() {
+                return Err(invalid("name must be a nonempty string"));
             }
-            if project {
-                props["file_path"] = name.into();
-            }
-            let mut entity = json!({"id":id, "type":symbol.kind, "name":symbol.name,
-            "locator":format!("L{}-L{}", symbol.line_start, symbol.line_end)});
-            entity["properties"] = props;
-            self.entities.push(Claim::entity(entity)?);
-            self.edge("defines", &sid, &id, json!({}))?;
+            let props = &symbol.properties;
+            self.entities.push(Claim::generated(
+                &id,
+                &Entity {
+                    id: &id,
+                    locator: Some(format!("L{}-L{}", symbol.line_start, symbol.line_end)),
+                    name: &symbol.name,
+                    kind: symbol.kind,
+                    properties: SymbolProperties {
+                        complexity: props.complexity,
+                        extraction_method: "tree-sitter",
+                        file_path: project.then_some(name),
+                        is_async: props.is_async,
+                        kind: props.kind.as_deref(),
+                        language,
+                        line_end: symbol.line_end,
+                        line_start: symbol.line_start,
+                        parent: props.parent.as_deref(),
+                    },
+                },
+            )?);
+            self.edge("defines", &sid, &id, Empty {})?;
             ids.push(id);
         }
         Ok(Ids {
@@ -286,8 +389,11 @@ impl Graph {
                 "imports",
                 sid,
                 &id,
-                json!({"line":import.line_number, "is_local":import.is_local,
-                    "imported_names":import.imported_names}),
+                ImportProperties {
+                    imported_names: &import.imported_names,
+                    is_local: import.is_local,
+                    line: import.line_number,
+                },
             )?;
         }
         let mut functions: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -312,17 +418,21 @@ impl Graph {
                         })
                 })
                 .map_or(sid, |i| ids[i].as_str());
-            let mut props = json!({"line":call.callee_line, "call_type":call.call_type});
+            let mut props = CallProperties {
+                call_type: call.call_type,
+                callee: None,
+                line: call.callee_line,
+            };
             let resolved = if let Some((links, all)) = project {
                 links.calls[index].map(|(module, symbol)| {
-                    props["callee"] = call.callee_name.as_str().into();
+                    props.callee = Some(&call.callee_name);
                     all.symbol(module, symbol)
                 })
             } else {
                 match functions.get(call.callee_name.as_str()).map(Vec::as_slice) {
                     Some([i])
                         if call.call_type == "function_call"
-                            && parsed.entities[*i].properties.get("parent").is_none() =>
+                            && parsed.entities[*i].properties.parent.is_none() =>
                     {
                         Some(ids[*i].as_str())
                     }
@@ -367,6 +477,28 @@ fn repeated_calls_keep_module_local_ordinals_and_request_shape() {
             assert_eq!(edge["id"], format!("code:calls:{hash}:{occurrence}"));
             assert_eq!(edge["target_id"], target);
         }
+    }
+}
+
+#[test]
+fn generated_claims_match_canonical_json_and_checkpoint_bytes() {
+    let src = "class 예제:\n    @dec\n    async def run(self):\n        return 외부()\n";
+    let facts = code::parse_project("python", src.as_bytes()).unwrap();
+    let raw = serde_json::to_string(&facts).unwrap();
+    let loaded: (code::Parsed, code::Bindings) = serde_json::from_str(&raw).unwrap();
+    assert!(facts == loaded);
+    let props = &loaded.0.entities[1].properties;
+    assert_eq!(
+        serde_json::to_string(props).unwrap(),
+        r#"{"complexity":1,"decorators":["dec"],"extraction_method":"tree-sitter","is_async":true,"parent":"예제"}"#
+    );
+    let files = Files::from([("a\"b.py".into(), loaded)]);
+    let links = code::resolve::link(&files, None, None);
+    let (entities, relations) = project_evidence("src", &files, &links).unwrap();
+    for claim in entities.iter().chain(&relations) {
+        let data = json!(claim);
+        assert_eq!(serde_json::to_string(claim).unwrap(), data.to_string());
+        assert_eq!(data["id"], claim.id());
     }
 }
 
