@@ -29,11 +29,11 @@ from mnemosyne import __version__
 QUERY_SYNTAX = """
 Query Syntax:
   search:TERM                      Fuzzy search across all entities
-  entity:TYPE[NAME]                Lookup entity by type and name (supports regex)
+  entity:TYPE[NAME]                Lookup entity by type and name (* wildcard)
   entity:TYPE[NAME]@session:SID    Scope query to a specific session
   entity:TYPE[NAME]@project:PID    Scope query to a specific project
   relation:TYPE                    List all relations of a given type
-  path:FROM,TO                     Find shortest path between two entities
+  path:FROM,TO                     Shortest path between two entities (name or id)
 
 Entity types: function, class, module, api, bug, feature, test, dependency,
               task, person, place, event, habit, preference, note,
@@ -43,7 +43,7 @@ Examples:
   mnemosyne graph query --stats
   mnemosyne graph query "search:authenticate"
   mnemosyne graph query "entity:function[parse_config]"
-  mnemosyne graph query "entity:function[.*]@session:impl-session"
+  mnemosyne graph query "entity:function[*]@session:impl-session"
   mnemosyne graph query "relation:calls"
   mnemosyne graph query "path:get_user,authenticate"
 
@@ -1704,6 +1704,9 @@ def _build_query_argv(args):
     db_path = getattr(args, "db_path", None)
     if isinstance(db_path, str) and db_path:
         argv.extend(["--db-path", db_path])
+    scope_id = getattr(args, "scope_id", None)
+    if isinstance(scope_id, str) and scope_id:
+        argv.extend(["--scope-id", scope_id])
     query = _resolve_graph_query_string(args)
     if query:
         argv.extend(["--query", query])
@@ -1942,34 +1945,62 @@ def _run_hook(args):
 
 
 def _inject_project_scope(args):
-    """Inject @project: modifier into the query string based on --project or auto-detection."""
+    """Scope the query string to --project or to the auto-detected project.
+
+    Auto-detection looks the project up in the database being queried and
+    sets ``args.scope_id`` to that project's registered scope id; project
+    names are not unique, so the id never goes back through the query
+    language. A registration without a scope id stops with an error rather
+    than querying every project. Auto-detection steps aside when the query
+    already names a scope, so an explicit scope is never narrowed by the
+    implicit one. Modifiers are read with the query parser itself, so any
+    key case counts.
+    """
     if getattr(args, "global_scope", False):
         return
     if not hasattr(args, "query") or not args.query:
         return
 
+    from mnemosyne.graph.knowledge_graph import (
+        SCOPE_MODIFIERS, KnowledgeGraph, parse_query_modifiers,
+    )
+
+    _, modifiers = parse_query_modifiers(args.query)
     project_name = getattr(args, "project", None)
     if project_name:
-        if "@project:" not in args.query:
+        if "project" not in modifiers:
             args.query = f"{args.query}@project:{project_name}"
+        return
+
+    if any(scope in modifiers for scope in SCOPE_MODIFIERS):
         return
 
     # Auto-detect current project
     from mnemosyne.graph.project import detect_project
-    from mnemosyne.graph.knowledge_graph import KnowledgeGraph
 
     result = detect_project()
     if result is None:
         return
 
     _, project_hash = result
-    kg = KnowledgeGraph()
+    db_path = getattr(args, "db_path", None)
+    kg = KnowledgeGraph(db_path=db_path if isinstance(db_path, str) and db_path else None)
     try:
         project = kg.get_project_by_hash(project_hash)
-        if project and "@project:" not in args.query:
-            args.query = f"{args.query}@project:{project['project_name']}"
     finally:
         kg.close()
+    if project is None:
+        return
+    if not project["scope_id"]:
+        # Name no repair commands: `project` verbs always open the default
+        # database and register the current directory, not this root.
+        raise SystemExit(
+            f"error: project '{project['project_name']}' ({project['project_path']}) is "
+            f"registered without a scope in {kg.db_path}, so the query cannot be limited "
+            f"to it. Pass --project NAME to choose a named scope, or --global to search "
+            f"all projects."
+        )
+    args.scope_id = project["scope_id"]
 
 
 def _run_project(args):

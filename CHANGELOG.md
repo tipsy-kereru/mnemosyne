@@ -5,6 +5,14 @@ All notable changes to the Mnemosyne Knowledge Graph project will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `graph query "path:FROM,TO"` honours `--project`, the auto-detected project and `@project:`/`@session:`/`@topic:`/`@channel:`/`@after:`/`@before:` modifiers. The path runs only over what `entity:` and `relation:` queries with the same modifiers return, so it no longer follows a relation from another project or an isolated `work-slack` relation, and a same-named entity in another project no longer turns a real path into `No path found`. When a name matches several entities, the closest one is used. `FROM`/`TO` may also be an entity id, which wins over an entity whose name is that text. Names ending in `)` (for example `RETRY_NOT_PERMITTED (422)`) are no longer cut short. Inside a registered project a scoped path stays in that project; use `--global` for paths across projects. The `graph path FROM TO` shortcut is unscoped, as before.
+- Combining scope modifiers (for example `@project:A@session:S`) now narrows to what every one of them can see, for `entity:`, `relation:`, `search:` and `path:`; before, only the first of `@session:`, `@project:` and `@topic:` applied.
+- `graph query` auto-detects the current project in the database given by `--db-path` instead of the default one, and scopes to that project's registered scope rather than looking its name up again, so two projects registered under the same name no longer collide. A project registered without a scope now stops with an error that names the database and points to `--project NAME` or `--global`, instead of querying every project. It no longer adds the detected project when the query already names `@project:`, `@session:` or `@topic:` in any letter case (for example `@PROJECT:Beta`); an explicit `--project` is likewise not added over an `@project:` of any case.
+- `entity:TYPE[NAME]` treats only `*` as a wildcard; `_` and `%` in `NAME` now match literally. The query help no longer claims regex support (`[.*]` never matched anything); use `[*]` or `[prefix*]`.
+
 ## [0.15.0] - 2026-12-12
 
 ### Added

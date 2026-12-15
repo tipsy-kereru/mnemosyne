@@ -135,6 +135,25 @@ def test_path_query_routes_around_isolated_nodes(db_path):
     kg.close()
 
 
+def test_path_query_ignores_isolated_relations(db_path):
+    """T-ISO-4: an isolated relation between visible entities is not an edge."""
+    from mnemosyne.graph.knowledge_graph import Relation
+
+    kg = KnowledgeGraph(str(db_path))
+    make_entity(kg, "alpha", "manual")
+    make_entity(kg, "omega", "manual")
+    kg.add_relation(
+        Relation(
+            id="r-iso", source_id="e-alpha", target_id="e-omega",
+            relation_type="links", properties={}, created_at="",
+        ),
+        source_channel=SOURCE_CHANNEL,
+    )
+
+    assert kg.query("path:alpha,omega")["error"] == "No path found"
+    kg.close()
+
+
 def test_stats_do_not_count_isolated_entities(db_path):
     """T-ISO-5: not even as a separate figure — a count discloses existence."""
     kg = KnowledgeGraph(str(db_path))
@@ -158,8 +177,8 @@ def test_direct_accessors_exclude_isolated_entities(db_path):
     assert kg.get_entity("e-visible") is not None
     assert [e.name for e in kg.get_entities_by_type("note")] == ["visible"]
     assert [e.name for e in kg.get_active_entities()] == ["visible"]
-    assert kg._find_entity_id_by_name("secret") is None
-    assert kg._find_entity_id_by_name("visible") == "e-visible"
+    assert kg.query("path:secret,visible")["error"] == "Entity not found"
+    assert kg.query("path:visible,visible")["path"] == ["e-visible"]
     kg.close()
 
 

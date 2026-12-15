@@ -319,7 +319,7 @@ class TestGraphCLIQuery:
         captured = capsys.readouterr()
         assert "parse_config" in captured.out
         assert "function" in captured.out
-        mock_kg.query.assert_called_once_with("entity:function[parse_config]")
+        mock_kg.query.assert_called_once_with("entity:function[parse_config]", scope_id=None)
         mock_kg.close.assert_called_once()
 
     @patch("mnemosyne.graph.knowledge_graph.KnowledgeGraph")
@@ -333,7 +333,7 @@ class TestGraphCLIQuery:
 
         main(["--query", "entity:task[*]@session:impl-session"])
 
-        mock_kg.query.assert_called_once_with("entity:task[*]@session:impl-session")
+        mock_kg.query.assert_called_once_with("entity:task[*]@session:impl-session", scope_id=None)
         mock_kg.close.assert_called_once()
 
     @patch("mnemosyne.graph.knowledge_graph.KnowledgeGraph")
@@ -347,7 +347,7 @@ class TestGraphCLIQuery:
 
         main(["--query", "entity:task[*]@project:snake-game"])
 
-        mock_kg.query.assert_called_once_with("entity:task[*]@project:snake-game")
+        mock_kg.query.assert_called_once_with("entity:task[*]@project:snake-game", scope_id=None)
         mock_kg.close.assert_called_once()
 
     @patch("mnemosyne.graph.knowledge_graph.KnowledgeGraph")
@@ -361,7 +361,9 @@ class TestGraphCLIQuery:
 
         main(["--query", "relation:calls@session:s1@channel:code"])
 
-        mock_kg.query.assert_called_once_with("relation:calls@session:s1@channel:code")
+        mock_kg.query.assert_called_once_with(
+            "relation:calls@session:s1@channel:code", scope_id=None
+        )
 
     @patch("mnemosyne.graph.knowledge_graph.KnowledgeGraph")
     def test_query_result_is_valid_json(self, mock_kg_class, capsys):

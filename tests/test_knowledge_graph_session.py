@@ -412,6 +412,14 @@ class TestBackwardCompatibility:
         assert result['type'] == 'path'
         assert result['length'] == 1
 
+    def test_wildcard_treats_like_metacharacters_literally(self, kg):
+        for i, name in enumerate(('a_b', 'axb', 'p%q', 'pzq')):
+            kg.add_entity(Entity(id=f'lk{i}', type='task', name=name, properties={},
+                                 created_at='', updated_at=''))
+
+        assert [r['name'] for r in kg.query('entity:task[a_*]')['results']] == ['a_b']
+        assert [r['name'] for r in kg.query('entity:task[p%*]')['results']] == ['p%q']
+
     def test_add_entity_without_new_params(self, kg):
         """Old calling convention still works."""
         e = Entity(id='bc9', type='task', name='Old Style', properties={},
@@ -419,6 +427,155 @@ class TestBackwardCompatibility:
         result = kg.add_entity(e)
         assert result.scope_id is None
         assert result.source_channel == 'legacy'
+
+
+# -- Path Queries --
+
+
+def _add(kg, entity_id, name, scope=None):
+    kg.add_entity(Entity(id=entity_id, type='api', name=name, properties={},
+                         created_at='', updated_at=''),
+                  scope_id=scope.id if scope else None)
+
+
+def _link(kg, source_id, target_id, scope=None, relation_type='calls', rel_id=None):
+    kg.add_relation(Relation(id=rel_id or f'{source_id}->{target_id}', source_id=source_id,
+                             target_id=target_id, relation_type=relation_type,
+                             properties={}, created_at=''),
+                    scope_id=scope.id if scope else None)
+
+
+class TestPathQuery:
+    @pytest.fixture
+    def projects(self, kg):
+        return kg.create_scope('project', 'Alpha'), kg.create_scope('project', 'Beta')
+
+    def test_duplicate_name_in_other_project_does_not_hide_path(self, kg, projects):
+        alpha, beta = projects
+        # Beta's same-named entity sorts and inserts first.
+        _add(kg, 'a_beta_endpoint', 'POST /retry', beta)
+        _add(kg, 'z_alpha_caller', 'retryDocument', alpha)
+        _add(kg, 'z_alpha_endpoint', 'POST /retry', alpha)
+        _link(kg, 'z_alpha_caller', 'z_alpha_endpoint')
+
+        expected = ['z_alpha_caller', 'z_alpha_endpoint']
+        assert kg.query('path:retryDocument,POST /retry@project:Alpha')['path'] == expected
+        assert kg.query('path:retryDocument,POST /retry')['path'] == expected
+        assert kg.query('path:retryDocument,POST /retry@project:Beta')['error'] == (
+            'Entity not found'
+        )
+
+    def test_shortest_path_over_duplicate_names(self, kg):
+        _add(kg, 's', 'start')
+        _add(kg, 'm', 'middle')
+        _add(kg, 'far', 'goal')
+        _add(kg, 'near', 'goal')
+        _link(kg, 's', 'm')
+        _link(kg, 'm', 'far')
+        _link(kg, 's', 'near')
+
+        assert kg.query('path:start,goal')['path'] == ['s', 'near']
+
+    def test_scoped_path_does_not_cross_projects(self, kg, projects):
+        alpha, beta = projects
+        _add(kg, 'a1', 'from', alpha)
+        _add(kg, 'b1', 'bridge', beta)
+        _add(kg, 'a2', 'to', alpha)
+        _link(kg, 'a1', 'b1')
+        _link(kg, 'b1', 'a2')
+
+        assert kg.query('path:from,to@project:Alpha')['error'] == 'No path found'
+        assert kg.query('path:from,to')['path'] == ['a1', 'b1', 'a2']
+
+    def test_relation_in_other_scope_is_not_traversed(self, kg, projects):
+        alpha, beta = projects
+        _add(kg, 'e', 'e', alpha)
+        _add(kg, 'f', 'f', alpha)
+        _link(kg, 'e', 'f', beta)
+
+        assert kg.query('relation:calls@project:Alpha')['count'] == 0
+        assert kg.query('path:e,f@project:Alpha')['error'] == 'No path found'
+        assert kg.query('path:e,f')['path'] == ['e', 'f']
+
+    def test_hidden_parallel_relation_does_not_relabel_edge(self, kg, projects):
+        alpha, beta = projects
+        _add(kg, 'e', 'e', alpha)
+        _add(kg, 'f', 'f', alpha)
+        _link(kg, 'e', 'f', alpha, relation_type='calls', rel_id='r2-visible')
+        _link(kg, 'e', 'f', beta, relation_type='secret', rel_id='r1-hidden')
+
+        edges = kg.query('path:e,f@project:Alpha')['edges']
+        assert [edge['relation'] for edge in edges] == ['calls']
+
+    def test_combined_scope_modifiers_intersect(self, kg, projects):
+        alpha, beta = projects
+        alpha_topic = kg.create_scope('topic', 'AlphaTopic', parent_id=alpha.id)
+        beta_topic = kg.create_scope('topic', 'BetaTopic', parent_id=beta.id)
+        alpha_session = kg.create_scope('session', 'AlphaSession', parent_id=alpha_topic.id)
+        beta_session = kg.create_scope('session', 'BetaSession', parent_id=beta_topic.id)
+        _add(kg, 'u', 'u', beta_session)
+        _add(kg, 'w', 'w', alpha_session)
+
+        assert kg.query('entity:api@session:BetaSession@project:Alpha')['count'] == 0
+        assert kg.query('path:u,u@session:BetaSession@project:Alpha')['error'] == (
+            'Entity not found'
+        )
+        assert kg.query('path:u,u@session:BetaSession')['path'] == ['u']
+        assert [r['id'] for r in kg.query('entity:api@project:Alpha@session:AlphaSession')[
+            'results']] == ['w']
+
+    def test_commit_during_path_read_is_not_mixed_in(self, kg, db_path):
+        _add(kg, 'a', 'a')
+        _add(kg, 'b', 'b')
+        for i in range(50):
+            _add(kg, f'pad{i}', f'pad{i}')
+        calls = []
+
+        def commit_from_another_connection():
+            calls.append(None)
+            if len(calls) == 2:  # the read is under way
+                other = sqlite3.connect(db_path)
+                try:
+                    other.execute(
+                        "INSERT INTO relations (id, source_id, target_id, relation_type, "
+                        "created_at) VALUES ('a->b', 'a', 'b', 'calls', '')"
+                    )
+                    other.commit()
+                finally:
+                    other.close()
+            return 0
+
+        kg.conn.set_progress_handler(commit_from_another_connection, 10)
+        try:
+            in_flight = kg.query('path:a,b')
+        finally:
+            kg.conn.set_progress_handler(None, 0)
+
+        assert len(calls) >= 2
+        assert in_flight['error'] == 'No path found'
+        assert kg.query('path:a,b')['path'] == ['a', 'b']
+
+    def test_visible_id_takes_precedence_over_same_name(self, kg):
+        _add(kg, 'caller', 'caller')
+        _add(kg, 'impostor', 'target')
+        _add(kg, 'p', 'p')
+        _add(kg, 'target', 'Target node')
+        _link(kg, 'caller', 'impostor')
+        _link(kg, 'caller', 'p')
+        _link(kg, 'p', 'target')
+
+        assert kg.query('path:caller,target')['path'] == ['caller', 'p', 'target']
+
+    def test_endpoints_by_id_and_names_ending_in_paren(self, kg):
+        _add(kg, 'ui_retry', 'retryDocument')
+        _add(kg, 'err_422', 'RETRY_NOT_PERMITTED (422)')
+        _link(kg, 'ui_retry', 'err_422')
+
+        assert kg.query('path:retryDocument,RETRY_NOT_PERMITTED (422)')['path'] == [
+            'ui_retry', 'err_422'
+        ]
+        assert kg.query('path:ui_retry,err_422')['length'] == 1
+        assert kg.query('path:(retryDocument,RETRY_NOT_PERMITTED (422))')['length'] == 1
 
 
 # -- Database Migration --

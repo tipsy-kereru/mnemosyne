@@ -6,6 +6,7 @@ SQLite + NetworkX for temporal knowledge graph storage and querying
 import json
 import logging
 import sqlite3
+from collections import deque
 from pathlib import Path
 from mnemosyne.timestamps import utc_now_iso
 from typing import Dict, List, Any, Optional, Tuple
@@ -58,6 +59,35 @@ def _isolation_clause(table_alias: str = '') -> str:
 
 def _is_isolated_channel(source_channel: Optional[str]) -> bool:
     return source_channel in ISOLATED_SOURCE_CHANNELS
+
+
+# Query-language modifiers that select a scope by name.
+SCOPE_MODIFIERS: Tuple[str, ...] = ('session', 'project', 'topic')
+_QUERY_MODIFIERS = frozenset({*SCOPE_MODIFIERS, 'channel', 'after', 'before'})
+
+
+def parse_query_modifiers(query_str: str) -> Tuple[str, Dict[str, str]]:
+    """Split a query into its base and its @ modifiers.
+
+    Modifier keys are case-insensitive and returned lowercased; values keep
+    their case. Returns (base_query, modifiers) where modifiers holds any of
+    session, project, topic, channel, after, before and siblings.
+    """
+    modifiers: Dict[str, str] = {}
+    parts = query_str.split('@')
+    base_query = parts[0].strip()
+
+    for part in parts[1:]:
+        part = part.strip()
+        if ':' in part:
+            key, value = part.split(':', 1)
+            key = key.lower()
+            if key in _QUERY_MODIFIERS:
+                modifiers[key] = value
+        elif part.lower() == 'siblings':
+            modifiers['siblings'] = 'true'
+
+    return base_query, modifiers
 
 
 @dataclass
@@ -639,14 +669,20 @@ class KnowledgeGraph:
             source_channel=row['source_channel'] if 'source_channel' in row.keys() else 'legacy'
         ) for row in rows]
 
-    def query(self, query_str: str) -> Dict[str, Any]:
+    def query(self, query_str: str, scope_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Query the knowledge graph using a simple query language.
 
+        ``scope_id`` anchors the query on one scope by its exact id, with that
+        scope's normal visibility (itself, ancestors, descendants and global),
+        intersected with any scope modifiers. It is how callers that already
+        resolved a scope (the CLI's auto-detected project) avoid a name lookup;
+        the query language itself has no id modifier.
+
         Query format:
-          - entity:type[name] - Find entity by type and name
+          - entity:type[name] - Find entity by type and name (* is a wildcard)
           - relation:type(source, target) - Find relation by type
-          - path(source, target) - Find shortest path between entities
+          - path:source,target - Find shortest path between entities (name or id)
           - search:term - Search by name or properties
 
         Modifiers (appended with @):
@@ -664,7 +700,9 @@ class KnowledgeGraph:
         logger.info("Executing query: %s", query_str)
 
         # Extract @ modifiers from the query
-        base_query, modifiers = self._parse_modifiers(query_str)
+        base_query, modifiers = parse_query_modifiers(query_str)
+        if scope_id is not None:
+            modifiers['scope_id'] = scope_id  # never produced by the parser
 
         # Asking for an isolated channel by name is refused explicitly, so
         # the caller learns where the content actually lives. Queries that
@@ -692,39 +730,15 @@ class KnowledgeGraph:
         elif base_query.startswith('relation:'):
             return self._query_relation(base_query, modifiers)
 
-        # Path query: path(source, target)
+        # Path query: path:source,target
         elif base_query.startswith('path:'):
-            return self._query_path(base_query)
+            return self._query_path(base_query, modifiers)
 
         # Search query: search:term
         elif base_query.startswith('search:'):
             return self._query_search(base_query, modifiers)
 
         return {'error': 'Unknown query format'}
-
-    def _parse_modifiers(self, query_str: str) -> Tuple[str, Dict[str, str]]:
-        """
-        Parse @ modifiers from a query string.
-
-        Returns (base_query, modifiers_dict) where modifiers_dict keys are
-        modifier types (session, project, topic, channel, after, before, siblings).
-        """
-        modifiers: Dict[str, str] = {}
-        # Split on @ but preserve the base query (first segment)
-        parts = query_str.split('@')
-        base_query = parts[0].strip()
-
-        for part in parts[1:]:
-            part = part.strip()
-            if ':' in part:
-                key, value = part.split(':', 1)
-                key = key.lower()
-                if key in ('session', 'project', 'topic', 'channel', 'after', 'before'):
-                    modifiers[key] = value
-            elif part.lower() == 'siblings':
-                modifiers['siblings'] = 'true'
-
-        return base_query, modifiers
 
     def _resolve_scope_filter(
         self, modifiers: Dict[str, str]
@@ -734,45 +748,37 @@ class KnowledgeGraph:
 
         Returns None if no scope filtering is needed (return all).
         Returns a list of scope IDs (including None for global) to filter by.
+
+        Every scope given narrows the result: the visible sets of @session,
+        @project, @topic and the ``scope_id`` anchor are intersected, so
+        combining scopes from different projects leaves only global entities.
+        Modifiers resolve by name, the anchor by exact id. An unknown scope
+        matches nothing. @siblings widens each set with its siblings' visible
+        scopes before the intersection.
         """
         scope_filter: Optional[List[Optional[str]]] = None
 
-        # Check for scope-type modifiers
-        for scope_type in ('session', 'project', 'topic'):
-            if scope_type in modifiers:
+        for scope_type in (*SCOPE_MODIFIERS, 'scope_id'):
+            if scope_type not in modifiers:
+                continue
+            if scope_type == 'scope_id':
+                scope = self.scope_manager.get_scope(modifiers[scope_type])
+            else:
                 scope = self.scope_manager.find_scope_by_name(
                     modifiers[scope_type], scope_type=scope_type
                 )
-                if scope is None:
-                    # Scope not found; return empty filter
-                    return []
-                visible_ids = self.scope_manager.resolve_visible_scope_ids(scope.id)
-                if scope_filter is None:
-                    scope_filter = visible_ids
-                else:
-                    # Intersect with existing filter
-                    scope_filter = [s for s in scope_filter if s in visible_ids]
-                break
-
-        # Expand to include siblings if requested
-        if 'siblings' in modifiers:
-            for scope_type in ('session', 'project', 'topic'):
-                if scope_type in modifiers:
-                    scope = self.scope_manager.find_scope_by_name(
-                        modifiers[scope_type], scope_type=scope_type
-                    )
-                    if scope is not None:
-                        siblings = self.scope_manager.get_siblings(scope.id)
-                        for sibling in siblings:
-                            sibling_ids = self.scope_manager.resolve_visible_scope_ids(
-                                sibling.id
-                            )
-                            for sid in sibling_ids:
-                                if scope_filter is None:
-                                    scope_filter = [sid]
-                                elif sid not in scope_filter:
-                                    scope_filter.append(sid)
-                    break
+            if scope is None:
+                return []
+            visible_ids = self.scope_manager.resolve_visible_scope_ids(scope.id)
+            if 'siblings' in modifiers:
+                for sibling in self.scope_manager.get_siblings(scope.id):
+                    for sid in self.scope_manager.resolve_visible_scope_ids(sibling.id):
+                        if sid not in visible_ids:
+                            visible_ids.append(sid)
+            if scope_filter is None:
+                scope_filter = visible_ids
+            else:
+                scope_filter = [s for s in scope_filter if s in visible_ids]
 
         return scope_filter
 
@@ -887,9 +893,12 @@ class KnowledgeGraph:
 
         if name_part:
             if '*' in name_part:
-                pattern = name_part.replace('*', '%')
-                conditions.append('e.name LIKE ?')
-                params.append(pattern)
+                # Only '*' is a wildcard; LIKE's own '%' and '_' match literally.
+                escaped = (
+                    name_part.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                )
+                conditions.append("e.name LIKE ? ESCAPE '\\'")
+                params.append(escaped.replace('*', '%'))
             else:
                 conditions.append('e.name = ?')
                 params.append(name_part)
@@ -964,51 +973,95 @@ class KnowledgeGraph:
         logger.info("Relation query returned %d results", len(relations))
         return {'type': 'relation_query', 'results': relations, 'count': len(relations)}
 
-    def _query_path(self, query_str: str) -> Dict[str, Any]:
-        """Find path between two entities"""
-        # Lifecycle commits can originate in another process/connection.
-        # Do not traverse an obsolete in-memory projection after visibility changes.
-        self.nx_graph = self._build_networkx()
-        # Parse path(source_name, target_name)
-        parts = query_str.replace('path:', '').strip().lstrip('(').rstrip(')').split(',')
-        source_name, target_name = parts[0].strip(), parts[1].strip()
+    def _query_path(
+        self, query_str: str, modifiers: Optional[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
+        """Find the shortest directed path between two entities.
 
-        # Find entity IDs
-        source_id = self._find_entity_id_by_name(source_name)
-        target_id = self._find_entity_id_by_name(target_name)
+        The path runs over what ``entity:`` and ``relation:`` queries with the
+        same modifiers return: visible entities, joined by visible relations
+        whose endpoints are both visible. Hidden content (isolated channels,
+        other scopes) is routed around, never through: a path that merely
+        passed through it would still leak that it exists. Entities and
+        relations are read in one statement, so the endpoints and the graph
+        always come from the same snapshot, even with concurrent writers.
 
-        if not source_id or not target_id:
-            return {'error': 'Entity not found', 'source': source_name, 'target': target_name}
+        FROM/TO is an entity id when one is visible, otherwise an entity
+        name; a name shared by several entities resolves to the closest pair.
+        Among parallel relations the edge reports the lowest relation id.
+        """
+        if modifiers is None:
+            modifiers = {}
 
-        # Route around isolated nodes rather than filtering the result:
-        # a path that merely passes through isolated content would still
-        # leak that the content exists.
-        graph = nx.subgraph_view(
-            self.nx_graph,
-            filter_node=lambda n: not _is_isolated_channel(
-                self.nx_graph.nodes[n].get('source_channel')
-            ),
-        )
+        # Parse path:source,target (legacy path:(source,target) is accepted).
+        # Only a wrapping pair is stripped: names may end in ')'.
+        args = query_str[len('path:'):].strip()
+        if args.startswith('(') and args.endswith(')'):
+            args = args[1:-1]
+        source_ref, _, target_ref = args.partition(',')
+        source_ref, target_ref = source_ref.strip(), target_ref.strip()
 
-        try:
-            path = nx.shortest_path(graph, source_id, target_id)
-            edges = []
-            for i in range(len(path) - 1):
-                edge_data = graph.get_edge_data(path[i], path[i+1])
-                edges.append({
-                    'from': path[i],
-                    'to': path[i+1],
-                    'relation': edge_data.get('relation_type', 'connected_to')
-                })
+        # One clause set serves both tables: entities and relations share the
+        # scope_id, source_channel and created_at columns it filters on.
+        clauses, params = self._build_where_clauses(modifiers, table_alias='x')
+        where = ' AND '.join(clauses)
+        rows = self.conn.execute(
+            f"SELECT 'e', x.id, x.name, NULL, NULL FROM entities x WHERE {where} "
+            f"UNION ALL SELECT 'r', x.id, x.source_id, x.target_id, x.relation_type "
+            f"FROM relations x WHERE {where} ORDER BY 1, 2",
+            (*params, *params),
+        ).fetchall()
 
-            return {
-                'type': 'path',
-                'path': path,
-                'edges': edges,
-                'length': len(path) - 1
-            }
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
-            return {'error': 'No path found', 'source': source_name, 'target': target_name}
+        visible: set = set()
+        ids_by_name: Dict[str, List[str]] = {}
+        adjacency: Dict[str, Dict[str, str]] = {}
+        for kind, row_id, name_or_source, target, relation_type in rows:
+            if kind == 'e':  # 'e' rows sort first: `visible` is complete before any 'r'
+                visible.add(row_id)
+                ids_by_name.setdefault(name_or_source, []).append(row_id)
+            elif name_or_source in visible and target in visible:
+                adjacency.setdefault(name_or_source, {}).setdefault(target, relation_type)
+
+        def resolve(ref: str) -> List[str]:
+            return [ref] if ref in visible else ids_by_name.get(ref, [])
+
+        sources = resolve(source_ref)
+        targets = set(resolve(target_ref))
+        if not sources or not targets:
+            return {'error': 'Entity not found', 'source': source_ref, 'target': target_ref}
+
+        # Multi-source BFS: the first target dequeued is the closest one.
+        parent: Dict[str, Optional[str]] = dict.fromkeys(sources)
+        queue = deque(sources)
+        found: Optional[str] = None
+        while queue:
+            node = queue.popleft()
+            if node in targets:
+                found = node
+                break
+            for neighbour in adjacency.get(node, ()):
+                if neighbour not in parent:
+                    parent[neighbour] = node
+                    queue.append(neighbour)
+
+        if found is None:
+            return {'error': 'No path found', 'source': source_ref, 'target': target_ref}
+
+        path = [found]
+        while parent[path[-1]] is not None:
+            path.append(parent[path[-1]])
+        path.reverse()
+        edges = [
+            {'from': u, 'to': v, 'relation': adjacency[u][v]}
+            for u, v in zip(path, path[1:])
+        ]
+
+        return {
+            'type': 'path',
+            'path': path,
+            'edges': edges,
+            'length': len(path) - 1
+        }
 
     def _query_search(
         self, query_str: str, modifiers: Optional[Dict[str, str]] = None
@@ -1077,15 +1130,6 @@ class KnowledgeGraph:
 
         logger.info("Search query '%s' returned %d results", term, len(entities))
         return {'type': 'search', 'term': term, 'results': entities, 'count': len(entities)}
-
-    def _find_entity_id_by_name(self, name: str) -> Optional[str]:
-        """Find entity ID by name (isolated channels are invisible here)"""
-        cursor = self.conn.cursor()
-        row = cursor.execute(
-            f'SELECT id FROM entities WHERE name = ? AND {_isolation_clause()}',
-            (name, *_ISOLATION_PARAMS),
-        ).fetchone()
-        return row['id'] if row else None
 
     def get_entity_history(self, entity_id: str) -> List[Dict[str, Any]]:
         """Get temporal history of an entity"""
