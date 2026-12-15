@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -114,6 +115,45 @@ fn annotate(properties: &mut Value, evidence: Vec<Value>, locations: BTreeSet<&s
     properties["review_required"] = Value::Bool(review);
 }
 
+// A single local claim needs only its properties and optional provenance.
+// Borrow the original JSON values so the SQL projection never builds an object tree.
+#[derive(serde::Deserialize)]
+struct LocalClaim<'a> {
+    #[serde(borrow)]
+    properties: BTreeMap<&'a str, LocalProperty<'a>>,
+    #[serde(borrow)]
+    excerpt: Option<&'a RawValue>,
+    #[serde(borrow)]
+    locator: Option<&'a RawValue>,
+}
+
+#[derive(serde::Serialize)]
+struct LocalEvidence<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excerpt: Option<&'a RawValue>,
+    location: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locator: Option<&'a RawValue>,
+    revision: i64,
+    source_id: &'a str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum LocalProperty<'a> {
+    Raw(&'a RawValue),
+    Evidence([&'a LocalEvidence<'a>; 1]),
+    File(&'a str),
+    Files([&'a str; 1]),
+    Review(bool),
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for LocalProperty<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde::Deserialize::deserialize(d).map(Self::Raw)
+    }
+}
+
 // One validated local claim has no competing properties or corrections. Render
 // it inside INSERT ... SELECT so SQLite can consume each result immediately.
 pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
@@ -130,21 +170,24 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
                     .as_str()
                     .map_err(|_| rusqlite::Error::InvalidQuery)
             };
-            let mut item: Value = serde_json::from_str(field(0)?)
+            let LocalClaim {
+                mut properties,
+                excerpt,
+                locator,
+            } = serde_json::from_str(field(0)?)
                 .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
             let location = field(3)?;
-            let record = provenance(&item, field(1)?, ctx.get(2)?, location);
-            let mut properties = item
-                .get_mut("properties")
-                .filter(|p| p.is_object())
-                .ok_or(rusqlite::Error::InvalidQuery)?
-                .take();
-            annotate(
-                &mut properties,
-                vec![record],
-                BTreeSet::from([location]),
-                false,
-            );
+            let record = LocalEvidence {
+                excerpt,
+                location,
+                locator,
+                revision: ctx.get(2)?,
+                source_id: field(1)?,
+            };
+            properties.insert("evidence", LocalProperty::Evidence([&record]));
+            properties.insert("review_required", LocalProperty::Review(false));
+            properties.insert("source_file", LocalProperty::File(location));
+            properties.insert("source_files", LocalProperty::Files([location]));
             serde_json::to_string(&properties)
                 .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
         },
@@ -364,18 +407,26 @@ fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
 
 // Rebuilding an existing full index scans all history. Reserve that for explicit migration.
 pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
-    let (historical, redundant): (bool, bool) = db.conn.prepare_cached(
+    let (historical, redundant, wide_source): (bool, bool, bool) = db.conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_evidence_active'
             AND sql='CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)'),
          EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'
             AND sql='CREATE INDEX idx_relations_source ON relations(source_id)')
          AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_project_pair'
-            AND sql='CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)')"
-    )?.query_row((), |row| Ok((row.get(0)?, row.get(1)?)))?;
+            AND sql='CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)'),
+         EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_active_source'
+            AND sql='CREATE INDEX lifecycle_active_source ON lifecycle_evidence(source_id) WHERE active=1')"
+    )?.query_row((), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
     if migrate && historical {
         db.batch(
             "DROP INDEX main.lifecycle_evidence_active;
              CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1;",
+        )?;
+    }
+    if migrate && wide_source {
+        db.batch(
+            "DROP INDEX main.lifecycle_active_source;
+             CREATE INDEX main.lifecycle_active_source ON lifecycle_evidence(substr(source_id,-12)) WHERE active=1;",
         )?;
     }
     if redundant {
@@ -390,6 +441,7 @@ fn prepare_projection(db: &Db<'_>) -> WriteResult<bool> {
         "INSERT OR IGNORE INTO lifecycle_projection_dirty
          SELECT e.kind,e.target_id FROM lifecycle_projection_dirty d
          CROSS JOIN lifecycle_evidence e ON e.source_id=d.target_id
+             AND substr(e.source_id,-12)=substr(d.target_id,-12)
          WHERE d.kind='source' AND e.active=1",
         (),
     )?;
@@ -590,6 +642,7 @@ pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<
         if full {
             "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
          FROM lifecycle_sources s CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
+             AND substr(e.source_id,-12)=substr(s.source_id,-12)
          WHERE e.active=1 AND NOT EXISTS (
              SELECT 1 FROM lifecycle_changes c WHERE c.target_kind='source' AND c.target_id=s.source_id
              AND c.active=1 AND c.action IN ('archive','exclude'))"

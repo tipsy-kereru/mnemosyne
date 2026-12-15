@@ -553,6 +553,36 @@ def test_bulk_projection_respects_bind_limit_and_rolls_back_skipped_edge(graph, 
     assert digest == hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def test_bulk_enrollment_rolls_back_missing_owner_and_rejects_existing_scope(graph, tmp_path):
+    scope = register(graph, tmp_path)
+    (tmp_path / "many.py").write_bytes(
+        b"".join(f"def f{i}(): pass\n".encode() for i in range(520))
+    )
+    conn = graph.conn
+    skipped = []
+    conn.create_function("remember_target", 1, skipped.append)
+    conn.executescript("""
+        CREATE TRIGGER skip_owner BEFORE INSERT ON lifecycle_managed WHEN NEW.kind='relation'
+        BEGIN SELECT remember_target(NEW.target_id); SELECT RAISE(IGNORE); END;
+    """)
+    with pytest.raises(ValueError, match="incomplete lifecycle batch"):
+        project(graph, tmp_path)
+    for table in ("lifecycle_managed", "lifecycle_sources", "lifecycle_evidence", "entities"):
+        assert not conn.execute(f"SELECT 1 FROM {table}").fetchone()
+    conn.execute("DROP TRIGGER skip_owner")
+    conn.execute("INSERT INTO lifecycle_managed VALUES ('relation', ?, 'other')", (skipped[0],))
+    conn.commit()
+    with pytest.raises(ValueError, match="target_id collision across scopes"):
+        project(graph, tmp_path)
+    assert not conn.execute("SELECT 1 FROM lifecycle_sources").fetchone()
+    conn.execute("DELETE FROM lifecycle_managed WHERE scope_id='other'")
+    conn.commit()
+    result = project(graph, tmp_path)
+    assert conn.execute("SELECT count(*) FROM lifecycle_managed WHERE scope_id=?", (scope,)).fetchone()[0] == (
+        result["entities"] + result["relations"]
+    )
+
+
 def test_bulk_scan_reports_first_path_and_retries_without_partial_results(graph, tmp_path):
     register(graph, tmp_path)
     paths = [tmp_path / f"part{i:03}.py" for i in range(80)]

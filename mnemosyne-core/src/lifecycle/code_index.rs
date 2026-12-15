@@ -257,8 +257,13 @@ pub(super) fn project_evidence(
         }
     }
     let module_id = |path: &str| format!("code:module:{}", sha256(&format!("{sid}\0{path}")));
+    let mut connections = 0;
     for (index, (path, (parsed, _))) in files.iter().enumerate() {
-        if links[index].is_some() {
+        if let Some(resolved) = &links[index] {
+            connections += parsed.calls.len()
+                + parsed.imports.len()
+                + resolved.dependencies.len()
+                + resolved.symbols.len();
             let file = graph.declare(
                 module_id(path),
                 path,
@@ -279,6 +284,8 @@ pub(super) fn project_evidence(
             }
         }
     }
+    // Definition edges already exist. Only filtered import paths can overestimate the rest.
+    graph.relations.reserve_exact(connections);
     for (index, ((parsed, _), resolved)) in files.values().zip(links).enumerate() {
         let Some(resolved) = resolved else { continue };
         let file = &ids.selected[&index];

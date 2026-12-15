@@ -187,9 +187,26 @@ fn payload(item: &Value, kind: &str) -> WriteResult<Box<RawValue>> {
 #[derive(Clone)]
 pub(super) struct Claim {
     data: Box<RawValue>,
-    original: Option<Box<RawValue>>,
+    request: RequestShape,
     id: std::ops::Range<usize>,
     sort_key: u64,
+}
+
+// The job digest distinguishes omitted properties from an explicit {}.
+// Keep the shape, not a second copy of every unresolved reference.
+#[derive(Clone, Copy)]
+enum RequestShape {
+    Complete,
+    BareEntity,
+    BareRelation,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct BareRelation<'a> {
+    id: &'a str,
+    relation_type: &'a str,
+    source_id: &'a str,
+    target_id: &'a str,
 }
 
 impl Claim {
@@ -203,11 +220,10 @@ impl Claim {
 
     fn new(item: Value, kind: &str) -> WriteResult<Self> {
         let data = payload(&item, kind)?;
-        // The job digest distinguishes omitted properties from an explicit {}.
-        let original = if item.get("properties").is_none() {
-            Some(serde_json::value::to_raw_value(&item).map_err(|e| invalid(e.to_string()))?)
-        } else {
-            None
+        let request = match (item.get("properties"), kind) {
+            (Some(_), _) => RequestShape::Complete,
+            (None, "entity") => RequestShape::BareEntity,
+            (None, _) => RequestShape::BareRelation,
         };
         let id = item["id"].as_str().unwrap();
         // Local IDs are generated ASCII, including for sections with an excerpt before the ID.
@@ -218,7 +234,7 @@ impl Claim {
         Ok(Self {
             id: start..start + id.len(),
             data,
-            original,
+            request,
             sort_key: Self::sort_key(id),
         })
     }
@@ -234,7 +250,7 @@ impl Claim {
         Ok(Self {
             data,
             id: range,
-            original: None,
+            request: RequestShape::Complete,
             sort_key: Self::sort_key(id),
         })
     }
@@ -248,8 +264,7 @@ impl Claim {
         struct Reference<'a> {
             id: &'a str,
             name: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            properties: Option<Empty>,
+            properties: Empty,
             #[serde(rename = "type")]
             kind: &'a str,
         }
@@ -258,16 +273,16 @@ impl Claim {
         if name.trim().is_empty() {
             return Err(invalid("name must be a nonempty string"));
         }
-        let mut item = Reference {
+        let mut claim = Self::generated(
             id,
-            name,
-            kind,
-            properties: Some(Empty {}),
-        };
-        let mut claim = Self::generated(id, &item)?;
-        item.properties = None;
-        claim.original =
-            Some(serde_json::value::to_raw_value(&item).map_err(|e| invalid(e.to_string()))?);
+            &Reference {
+                id,
+                name,
+                kind,
+                properties: Empty {},
+            },
+        )?;
+        claim.request = RequestShape::BareEntity;
         Ok(claim)
     }
 
@@ -304,18 +319,47 @@ impl Claim {
             .sort_unstable_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.id().cmp(b.id())));
     }
 
-    // Generated endpoint IDs are ASCII. Borrow them from the validated bytes
-    // for membership checks instead of retaining two more strings per edge.
+    // Both local relation encoders end with these two generated ASCII IDs.
+    // Read from the end so even nested properties cannot supply an endpoint.
     fn endpoints(&self) -> WriteResult<[&str; 2]> {
-        #[derive(serde::Deserialize)]
-        struct Endpoints<'a> {
-            source_id: &'a str,
-            target_id: &'a str,
-        }
-        let ids: Endpoints =
-            serde_json::from_str(self.data.get()).map_err(|e| invalid(e.to_string()))?;
-        Ok([ids.source_id, ids.target_id])
+        let missing = || invalid("invalid local relation endpoints");
+        let (head, target) = self
+            .data
+            .get()
+            .strip_suffix("\"}")
+            .and_then(|s| s.rsplit_once("\",\"target_id\":\""))
+            .ok_or_else(missing)?;
+        let (_, source) = head.rsplit_once(",\"source_id\":\"").ok_or_else(missing)?;
+        Ok([source, target])
     }
+}
+
+#[test]
+fn local_requests_keep_omitted_properties_and_use_only_top_level_endpoints() {
+    let name = "한글 \"quoted\"\\path\n";
+    let reference = Claim::reference("code:dependency:a", "dependency", name).unwrap();
+    let document = Claim::entity(json!({"id":"doc","name":name,"type":"document"})).unwrap();
+    let edge = json!({"id":"edge","relation_type":"contains","source_id":"doc","target_id":"part"});
+    let bare = Claim::relation(edge.clone()).unwrap();
+    for (claim, expected) in [
+        (
+            reference,
+            json!({"id":"code:dependency:a","name":name,"type":"dependency"}),
+        ),
+        (document, json!({"id":"doc","name":name,"type":"document"})),
+        (bare, edge.clone()),
+    ] {
+        assert_eq!(serde_json::to_string(&claim).unwrap(), expected.to_string());
+        assert_eq!(parse(claim.data.get()).unwrap()["properties"], json!({}));
+    }
+    let mut nested = edge;
+    nested["properties"] = json!({"source_id":"false","target_id":"false","name":name});
+    let relation = Claim::relation(nested.clone()).unwrap();
+    assert_eq!(relation.endpoints().unwrap(), ["doc", "part"]);
+    assert_eq!(
+        serde_json::to_string(&relation).unwrap(),
+        nested.to_string()
+    );
 }
 
 #[test]
@@ -350,10 +394,23 @@ fn clustered_claims_preserve_lexical_order_across_prefixes_and_collisions() {
 
 impl serde::Serialize for Claim {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.original
-            .as_ref()
-            .unwrap_or(&self.data)
-            .serialize(serializer)
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct BareEntity<'a> {
+            id: &'a str,
+            #[serde(borrow)]
+            name: &'a RawValue,
+            #[serde(rename = "type")]
+            kind: &'a str,
+        }
+        match self.request {
+            RequestShape::Complete => self.data.serialize(serializer),
+            RequestShape::BareEntity => serde_json::from_str::<BareEntity>(self.data.get())
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
+            RequestShape::BareRelation => serde_json::from_str::<BareRelation>(self.data.get())
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
+        }
     }
 }
 
@@ -404,7 +461,7 @@ struct Applied<'a> {
     retired: Option<&'a Value>,
 }
 
-pub(super) fn replace(db: &Db<'_>, req: &Value, mut mode: Replacement) -> WriteResult<Value> {
+pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResult<Value> {
     let row = fence(db, req)?;
     let local = matches!(mode, Replacement::Local(_));
     let approved_note = matches!(mode, Replacement::ApprovedNote);
@@ -444,17 +501,38 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mut mode: Replacement) -> WriteR
             "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=? AND target_id=? AND +source_id=?",
         )?.exists((kind,id,sid))?)
     };
-    let counts = match &mut mode {
-        Replacement::Local(groups) => {
-            // Only the job digest needs the pre-normalization representation.
-            for claim in groups.iter_mut().flatten() {
-                claim.original = None;
-            }
-            [groups[0].len(), groups[1].len()]
-        }
+    let counts = match &mode {
+        Replacement::Local(groups) => [groups[0].len(), groups[1].len()],
         _ => ["entities", "relations"].map(|key| req[key].as_array().map_or(0, Vec::len)),
     };
     let [entities, relations] = counts;
+    let initial = (local && rev == 1 && !delta && entities + relations >= 1024).then_some(
+        projection::Initial {
+            source: sid,
+            entities,
+            relations,
+        },
+    );
+    // The immediate transaction keeps an empty graph exclusive. Only this case
+    // has neither existing scope ownership nor legacy records to reconcile.
+    let fresh = initial.is_some()
+        && db
+            .conn
+            .prepare_cached(
+                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM lifecycle_managed)
+          AND NOT EXISTS (SELECT 1 FROM entities) AND NOT EXISTS (SELECT 1 FROM relations)",
+            )?
+            .exists(())?;
+    // Enroll while each validated ID is hot, before writing the sorted evidence.
+    // Scanning the evidence index afterwards rereads spilled WAL pages.
+    let mut owners = if fresh {
+        Some(
+            db.conn
+                .prepare_cached("INSERT INTO lifecycle_managed VALUES (?,?,?)")?,
+        )
+    } else {
+        None
+    };
     let mut entity_ids = HashSet::new();
     let mut external = Vec::with_capacity(if local { 0 } else { entities + relations });
     for (index, (kind, key)) in [("entity", "entities"), ("relation", "relations")]
@@ -476,7 +554,14 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mut mode: Replacement) -> WriteR
             if retained(kind, id)? {
                 return Err(invalid("project evidence already active"));
             }
-            db.enroll(kind, id, scope)
+            if let Some(stmt) = &mut owners {
+                if stmt.execute((kind, id, scope))? != 1 {
+                    return Err(invalid("incomplete lifecycle batch"));
+                }
+                Ok(())
+            } else {
+                db.enroll(kind, id, scope)
+            }
         };
         match &mode {
             Replacement::Local(groups) => {
@@ -512,6 +597,7 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mut mode: Replacement) -> WriteR
         }
     }
     drop(entity_ids);
+    drop(owners);
     let payloads = match mode {
         Replacement::Local(groups) => Payloads::Local(groups),
         _ => Payloads::External(external),
@@ -549,18 +635,8 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mut mode: Replacement) -> WriteR
         ));
     }
     if !delta {
-        db.exec(
-            "UPDATE lifecycle_evidence SET active=0 WHERE source_id=? AND active=1",
-            (sid,),
-        )?;
+        deactivate_source(db, sid)?;
     }
-    let initial = (local && rev == 1 && !delta && entities + relations >= 1024).then_some(
-        projection::Initial {
-            source: sid,
-            entities,
-            relations,
-        },
-    );
     if entities + relations != 0 {
         let mut stmt = db
             .conn
@@ -605,6 +681,15 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mut mode: Replacement) -> WriteR
         "status": if review { "review" } else { "applied" }, "source_id":sid,
         "entities":entities, "relations":relations
     }))
+}
+
+fn deactivate_source(db: &Db<'_>, sid: &str) -> WriteResult<()> {
+    db.exec(
+        "UPDATE lifecycle_evidence SET active=0 WHERE source_id=?1 AND active=1
+         AND substr(source_id,-12)=substr(?1,-12)",
+        (sid,),
+    )?;
+    Ok(())
 }
 
 fn truthy(value: &Value) -> bool {
@@ -652,10 +737,7 @@ pub(super) fn delete(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
         }
         return Ok(json!({"status":"duplicate", "source_id":sid}));
     }
-    db.exec(
-        "UPDATE lifecycle_evidence SET active=0 WHERE source_id=? AND active=1",
-        (sid,),
-    )?;
+    deactivate_source(db, sid)?;
     finish(db, sid, rev, &hash, &req["checkpoint"], "deleted", None)?;
     projection::project(db, None)?;
     Ok(json!({"status":"applied", "source_id":sid}))

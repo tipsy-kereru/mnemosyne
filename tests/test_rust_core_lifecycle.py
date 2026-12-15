@@ -634,6 +634,52 @@ def test_bulk_relations_restore_indexes_on_failure_and_preserve_custom_index(gra
     assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
+def test_active_source_suffix_collision_never_retires_another_source(graph):
+    left, right = "left:0123456789ab", "right:0123456789ab"
+    source(graph, token(left), [entity("left-node")])
+    source(graph, token(right), [entity("right-node")])
+    source(graph, token(left, 2), [entity("replacement")])
+    assert graph.get_entity("left-node") is None
+    assert graph.get_entity("right-node").properties["evidence"][0]["source_id"] == right
+    hidden = change(graph, "exclude", left, kind="source")
+    assert graph.get_entity("replacement") is None
+    assert graph.get_entity("right-node") is not None
+    change(graph, "restore", left, kind="source", record_id=hidden["record_id"])
+    assert graph.get_entity("replacement") is not None
+    deleted = token(left, 3, "deleted")
+    observe(graph, deleted)
+    LifecycleStore(graph).apply({
+        "action": "delete", **deleted, "job_id": "delete-left", "checkpoint": {},
+        "deletion": {"kind": "explicit"},
+    })
+    assert graph.get_entity("replacement") is None
+    assert graph.get_entity("right-node").properties["evidence"][0]["source_id"] == right
+
+
+def test_bulk_document_projection_preserves_escaped_provenance(graph, tmp_path):
+    from mnemosyne.ingest.documents import index_documents
+
+    path = tmp_path / "한글.md"
+    text = '내용 "인용" \\ 경로'
+    path.write_text("".join(f"# Chapter {i}\n{text}\n" for i in range(515)), encoding="utf-8")
+    result = index_documents(graph, path)
+    assert result["entities"] == 516 and result["relations"] == 515
+    raw, payload, sid, location = graph.conn.execute("""
+        SELECT n.properties,e.payload,s.source_id,s.location
+        FROM entities n JOIN lifecycle_evidence e ON e.target_id=n.id
+        JOIN lifecycle_sources s ON s.source_id=e.source_id WHERE n.name='Chapter 10'
+    """).fetchone()
+    item = json.loads(payload)
+    assert text in item["excerpt"]
+    expected = {
+        **item["properties"],
+        "evidence": [{"source_id": sid, "revision": 1, "location": location,
+                      "locator": item["locator"], "excerpt": item["excerpt"]}],
+        "source_file": location, "source_files": [location], "review_required": False,
+    }
+    assert raw == json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
     source(graph, token("cold"), [entity("other")])
     source(graph, token(), [entity(status="priorword"), entity("task")], [relation(weight=1)])
@@ -641,6 +687,8 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
     conn.executescript("""
         DROP INDEX lifecycle_evidence_active;
         CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id);
+        DROP INDEX lifecycle_active_source;
+        CREATE INDEX lifecycle_active_source ON lifecycle_evidence(source_id) WHERE active=1;
         CREATE INDEX idx_relations_source ON relations(source_id);
         CREATE TEMP TRIGGER reject_job BEFORE INSERT ON lifecycle_jobs
         BEGIN SELECT RAISE(ABORT,'interrupted'); END;
@@ -671,8 +719,11 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
     finally:
         conn.set_authorizer(None)
     assert conn.execute(partial).fetchone()[0] == 0
+    active_key = "SELECT name FROM pragma_index_info('lifecycle_active_source')"
+    assert conn.execute(active_key).fetchone()[0] == "source_id"
     assert lifecycle._native.migrate_graph(conn) is None
     assert conn.execute(partial).fetchone()[0] == 1
+    assert conn.execute(active_key).fetchone()[0] is None
     assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'").fetchone()
     assert conn.execute("SELECT * FROM lifecycle_evidence ORDER BY rowid").fetchall() == evidence
     edge = graph.get_relation("depends")
