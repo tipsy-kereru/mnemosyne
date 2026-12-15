@@ -1,5 +1,6 @@
 use super::*;
-use std::collections::HashSet;
+use serde_json::value::RawValue;
+use std::collections::{BTreeMap, HashSet};
 
 fn lookup(db: &Db<'_>, id: &str) -> WriteResult<Option<Value>> {
     db.one(
@@ -146,23 +147,27 @@ pub(super) fn fence(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
     Ok(row)
 }
 
-fn payload(item: &Value, id: &str, kind: &str) -> WriteResult<Value> {
+fn payload(item: &Value, kind: &str) -> WriteResult<Box<RawValue>> {
     let keys: &[&str] = if kind == "entity" {
-        &["type", "name"]
+        &["id", "type", "name"]
     } else {
-        &["source_id", "target_id", "relation_type"]
+        &["id", "source_id", "target_id", "relation_type"]
     };
-    let mut result = json!({"id":id});
+    // Canonical key order without cloning nested JSON from the request.
+    let mut result = BTreeMap::new();
     for &key in keys {
-        result[key] = Value::from(text(item, key)?);
+        text(item, key)?;
+        result.insert(key, &item[key]);
     }
-    result["properties"] = match item.get("properties") {
-        None => json!({}),
-        Some(Value::Object(props)) if !RESERVED.iter().any(|&k| props.contains_key(k)) => {
-            Value::Object(props.clone())
-        }
-        _ => return Err(invalid("invalid properties or reserved provenance field")),
-    };
+    let empty = json!({});
+    let properties = item.get("properties").unwrap_or(&empty);
+    if !properties
+        .as_object()
+        .is_some_and(|props| !RESERVED.iter().any(|&k| props.contains_key(k)))
+    {
+        return Err(invalid("invalid properties or reserved provenance field"));
+    }
+    result.insert("properties", properties);
     for (key, limit) in [("locator", 512), ("excerpt", 1200)] {
         if let Some(value) = item.get(key) {
             if !value
@@ -171,10 +176,10 @@ fn payload(item: &Value, id: &str, kind: &str) -> WriteResult<Value> {
             {
                 return Err(invalid(format!("{key} exceeds evidence limit")));
             }
-            result[key] = value.clone();
+            result.insert(key, value);
         }
     }
-    Ok(result)
+    serde_json::value::to_raw_value(&result).map_err(|e| invalid(e.to_string()))
 }
 
 #[derive(PartialEq)]
@@ -184,8 +189,25 @@ pub(super) enum Replacement {
     ProjectDelta,
 }
 
-pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResult<Value> {
-    let row = fence(db, req)?;
+// Keep the sorted keys and ordered triples of the original applied digest. The JSON
+// stored in SQLite is also the raw third element, not a second in-memory object tree.
+#[derive(serde::Serialize)]
+struct Applied<'a> {
+    action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<&'a Value>,
+    note_text: Option<&'a str>,
+    payloads: Vec<(&'static str, &'a str, Box<RawValue>)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired: Option<&'a Value>,
+}
+
+pub(super) fn replace(
+    db: &Db<'_>,
+    mut req: Cow<'_, Value>,
+    mode: Replacement,
+) -> WriteResult<Value> {
+    let row = fence(db, &req)?;
     let delta = mode == Replacement::ProjectDelta;
     if !delta && req["complete"] != true {
         return Err(invalid(
@@ -222,50 +244,65 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=? AND target_id=? AND +source_id=?",
         )?.exists((kind,id,sid))?)
     };
+    let mut claims = ["entities", "relations"].map(|key| match &mut req {
+        Cow::Owned(request) => Cow::Owned(request[key].take()),
+        Cow::Borrowed(request) => Cow::Borrowed(&request[key]),
+    });
     let mut entity_ids = HashSet::new();
-    let mut relation_ids = HashSet::new();
     let mut payloads = Vec::new();
-    let mut rows = Vec::new();
-    for (plural, kind, seen) in [
-        ("entities", "entity", &mut entity_ids),
-        ("relations", "relation", &mut relation_ids),
-    ] {
-        let items = req[plural]
+    for (kind, claim) in ["entity", "relation"].into_iter().zip(&mut claims) {
+        let count = claim
             .as_array()
-            .ok_or_else(|| invalid(format!("{plural} must be a complete array")))?;
-        seen.reserve(items.len());
-        payloads.reserve(items.len());
-        if !applied {
-            rows.reserve(items.len());
-        }
-        for item in items {
+            .ok_or_else(|| invalid(format!("{kind}s must be a complete array")))?
+            .len();
+        let mut seen = HashSet::with_capacity(count);
+        payloads.reserve(count);
+        let encode_item = |item: &Value| {
             if !item.is_object() {
                 return Err(invalid("evidence item must be an object"));
             }
-            let id = text(item, "id")?;
+            let data = payload(item, kind)?;
+            if kind == "relation" {
+                for key in ["source_id", "target_id"] {
+                    let endpoint = text(item, key)?;
+                    if !entity_ids.contains(endpoint) && !retained("entity", endpoint)? {
+                        return Err(invalid(
+                            "relation endpoint missing from complete source evidence",
+                        ));
+                    }
+                }
+            }
+            Ok(data)
+        };
+        let mut add = |id, raw| {
             if !seen.insert(id) {
                 return Err(invalid("duplicate target in evidence set"));
             }
-            let data = payload(item, id, kind)?;
             if retained(kind, id)? {
                 return Err(invalid("project evidence already active"));
             }
             db.enroll(kind, id, scope)?;
-            if !applied {
-                rows.push((sid, rev, kind, id, encode(&data)?));
+            payloads.push((kind, id, raw));
+            Ok(())
+        };
+        match claim {
+            Cow::Owned(values) => {
+                // Keep the ID for deduplication and the digest, not a second full object tree.
+                for item in values.as_array_mut().unwrap() {
+                    let raw = encode_item(item)?;
+                    *item = item["id"].take();
+                    add(item.as_str().unwrap(), raw)?;
+                }
             }
-            // Prior databases hash ordered triples, not a map keyed by target ID.
-            payloads.push(Value::Array(vec![Value::from(kind), Value::from(id), data]));
+            Cow::Borrowed(values) => {
+                for item in values.as_array().unwrap() {
+                    let raw = encode_item(item)?;
+                    add(item["id"].as_str().unwrap(), raw)?;
+                }
+            }
         }
-    }
-    for triple in &payloads[entity_ids.len()..] {
-        for key in ["source_id", "target_id"] {
-            let endpoint = text(&triple[2], key)?;
-            if !entity_ids.contains(endpoint) && !retained("entity", endpoint)? {
-                return Err(invalid(
-                    "relation endpoint missing from complete source evidence",
-                ));
-            }
+        if kind == "entity" {
+            entity_ids = seen;
         }
     }
     let note = req["note_text"].as_str();
@@ -279,14 +316,14 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             "external source full text is not stored as a user note",
         ));
     }
-    let mut input = json!({"action":"replace", "note_text":note});
-    input["payloads"] = Value::Array(payloads);
-    if delta {
-        input["base"] = row["applied_digest"].clone();
-        input["retired"] = req["retired"].clone();
-    }
+    let input = Applied {
+        action: "replace",
+        base: delta.then(|| &row["applied_digest"]),
+        note_text: note,
+        payloads,
+        retired: delta.then(|| &req["retired"]),
+    };
     let hash = digest(&input)?;
-    drop(input);
     if applied {
         if row["applied_digest"] != hash {
             return Err(invalid(
@@ -306,11 +343,32 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             (sid,),
         )?;
     }
-    db.many("INSERT INTO lifecycle_evidence VALUES (?,?,?,?,?,1)", rows)?;
-    let review = finish(db, sid, rev, &hash, &req["checkpoint"], "applied", note)?;
+    let entities = entity_ids.len();
+    let relations = input.payloads.len() - entities;
+    drop(entity_ids);
+    if !input.payloads.is_empty() {
+        let mut stmt = db
+            .conn
+            .prepare_cached("INSERT INTO lifecycle_evidence VALUES (?,?,?,?,?,1)")?;
+        for (kind, id, data) in input.payloads {
+            if stmt.execute((sid, rev, kind, id, data.get()))? != 1 {
+                return Err(invalid("incomplete lifecycle batch"));
+            }
+        }
+    }
+    drop(claims);
+    let review = finish(
+        db,
+        sid,
+        rev,
+        &hash,
+        &req["checkpoint"],
+        "applied",
+        req["note_text"].as_str(),
+    )?;
     Ok(json!({
         "status": if review { "review" } else { "applied" }, "source_id":sid,
-        "entities":entity_ids.len(), "relations":relation_ids.len()
+        "entities":entities, "relations":relations
     }))
 }
 

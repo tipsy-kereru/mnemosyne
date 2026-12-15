@@ -8,7 +8,7 @@ pub(crate) use bindings::{Binding, Bindings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use tree_sitter::{Node, Parser};
+use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 
 pub(crate) const EXTENSIONS: [&str; 7] = [".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs"];
 pub(crate) const MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -119,24 +119,92 @@ pub(crate) fn parse(
     src: &[u8],
     extended: bool,
 ) -> Result<Parsed, &'static str> {
-    parse_inner(language, src, extended, None)
+    let tree = syntax_tree(language, src, None)?;
+    extract_tree(language, src, &tree, extended, None)
 }
 
 pub(crate) fn parse_project(
     language: &'static str,
     src: &[u8],
 ) -> Result<(Parsed, Bindings), &'static str> {
+    let tree = syntax_tree(language, src, None)?;
+    project_facts(language, src, &tree)
+}
+
+fn project_facts(
+    language: &'static str,
+    src: &[u8],
+    tree: &Tree,
+) -> Result<(Parsed, Bindings), &'static str> {
     let mut bindings = Bindings::default();
-    let parsed = parse_inner(language, src, true, Some(&mut bindings))?;
+    let parsed = extract_tree(language, src, tree, true, Some(&mut bindings))?;
     Ok((parsed, bindings))
 }
 
-fn parse_inner(
+// One watch subscription owns at most one editor buffer. Never serialize it.
+pub(crate) struct ProjectTree {
+    path: String,
+    source: Vec<u8>,
+    tree: Tree,
+}
+
+fn point(bytes: &[u8]) -> Point {
+    Point::new(
+        bytes.iter().filter(|&&b| b == b'\n').count(),
+        bytes.rsplit(|&b| b == b'\n').next().unwrap().len(),
+    )
+}
+
+fn edit_range(old: &[u8], new: &[u8]) -> InputEdit {
+    // One enclosing edit is valid even for coalesced, disjoint changes.
+    let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    InputEdit {
+        start_byte: start,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_position: point(&old[..start]),
+        old_end_position: point(&old[..old_end]),
+        new_end_position: point(&new[..new_end]),
+    }
+}
+
+pub(crate) fn parse_edit(
+    cache: &mut Option<ProjectTree>,
+    path: &str,
+    language: &'static str,
+    source: Vec<u8>,
+) -> Result<(Parsed, Bindings), &'static str> {
+    let previous = cache.take();
+    if source.len() > 256 * 1024 {
+        return parse_project(language, &source);
+    }
+    let mut old = previous.filter(|entry| entry.path == path);
+    if let Some(entry) = &mut old {
+        entry.tree.edit(&edit_range(&entry.source, &source));
+    }
+    let tree = syntax_tree(language, &source, old.as_ref().map(|entry| &entry.tree))?;
+    let facts = project_facts(language, &source, &tree)?;
+    *cache = Some(ProjectTree {
+        path: path.to_owned(),
+        source,
+        tree,
+    });
+    Ok(facts)
+}
+
+fn syntax_tree(
     language: &'static str,
     src: &[u8],
-    extended: bool,
-    bindings: Option<&mut Bindings>,
-) -> Result<Parsed, &'static str> {
+    previous: Option<&Tree>,
+) -> Result<Tree, &'static str> {
     let grammar = match language {
         "python" => tree_sitter_python::LANGUAGE,
         "javascript" => tree_sitter_javascript::LANGUAGE,
@@ -146,14 +214,24 @@ fn parse_inner(
         "rust" => tree_sitter_rust::LANGUAGE,
         _ => return Err("unsupported code language"),
     };
-    // Reuse parser scratch space, never a previous file's syntax tree.
     thread_local! { static PARSER: RefCell<Parser> = RefCell::new(Parser::new()); }
-    let tree = PARSER.with_borrow_mut(|parser| {
+    PARSER.with_borrow_mut(|parser| {
         parser
             .set_language(&grammar.into())
             .map_err(|_| "incompatible Tree-sitter grammar")?;
-        parser.parse(src, None).ok_or("Tree-sitter parse failed")
-    })?;
+        parser
+            .parse(src, previous)
+            .ok_or("Tree-sitter parse failed")
+    })
+}
+
+fn extract_tree(
+    language: &'static str,
+    src: &[u8],
+    tree: &Tree,
+    extended: bool,
+    bindings: Option<&mut Bindings>,
+) -> Result<Parsed, &'static str> {
     let root = tree.root_node();
     if extended && root.has_error() {
         return Err("Tree-sitter syntax error; not replacing indexed evidence");
@@ -165,6 +243,33 @@ fn parse_inner(
         other::extract(root, src, language, extended, &mut out, bindings);
     }
     Ok(out)
+}
+
+#[test]
+fn watch_edits_match_clean_parses() {
+    let mut cache = None;
+    for (path, lang, source) in [
+        ("a.py", "python", "def 한글():\r\n    return foo()\r\n"),
+        ("a.py", "python", "def 한국():\r\n    return foo()\r\n"),
+        (
+            "a.py",
+            "python",
+            "from m import foo\r\ndef 한국():\r\n    return bar()\r\n",
+        ),
+        (
+            "a.py",
+            "python",
+            "from m import foo\r\ndef 한국():\r\n    return foo()",
+        ),
+        ("a.py", "python", ""),
+        ("a.py", "python", "def broken(:\n"),
+        ("a.py", "python", "def ok(): pass\n"),
+        ("b.js", "javascript", "function ok() { return f(); }"),
+        ("b.js", "javascript", "function ok() { return g(); }"),
+    ] {
+        let src = source.as_bytes();
+        assert!(parse_edit(&mut cache, path, lang, src.to_vec()) == parse_project(lang, src));
+    }
 }
 
 #[cfg(feature = "host-sqlite")]

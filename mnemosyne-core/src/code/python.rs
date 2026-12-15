@@ -100,6 +100,7 @@ fn imports<'a>(
     node: Node<'_>,
     src: &'a [u8],
     extended: bool,
+    top_level: bool,
     seen: &mut HashSet<(&'a str, &'a str)>,
     out: &mut Vec<Import>,
     mut bindings: Option<&mut Bindings>,
@@ -158,7 +159,7 @@ fn imports<'a>(
                 if name == "*" {
                     b.import(node, path, None, "");
                 } else {
-                    if !node.parent().is_some_and(|p| p.kind() == "module") {
+                    if !top_level {
                         b.shadow(alias.split('.').next().unwrap_or(alias));
                     }
                     b.import(node, path, from.map(|_| name), alias);
@@ -211,6 +212,8 @@ fn callee(
 
 enum Frame<'tree, 'src> {
     Other,
+    Module,
+    ClassBody,
     Decorated(Node<'tree>),
     Call,
     Definition {
@@ -239,6 +242,14 @@ pub(super) fn extract(
         let node = cursor.node();
         let mut frame = Frame::Other;
         match node.kind() {
+            "module" => frame = Frame::Module,
+            "block" => {
+                if let Some(Frame::Definition { index, .. }) = stack.last() {
+                    if out.entities[*index].kind == "class" {
+                        frame = Frame::ClassBody;
+                    }
+                }
+            }
             "decorated_definition" => frame = Frame::Decorated(node),
             "decorator" => calls_from = node.end_byte(),
             "function_definition" | "class_definition" => {
@@ -260,7 +271,16 @@ pub(super) fn extract(
                 };
                 let entity_name = name.unwrap_or("<unknown>");
                 if let Some(b) = bindings.as_deref_mut() {
-                    b.definition(node, entity_name, "python");
+                    // The cursor already knows the lexical parent. Node::parent walks from the root.
+                    match stack
+                        .iter()
+                        .rev()
+                        .find(|f| !matches!(f, Frame::Decorated(_)))
+                    {
+                        Some(Frame::Module) => b.export(entity_name, entity_name),
+                        Some(Frame::ClassBody) => {}
+                        _ => b.shadow(entity_name),
+                    }
                 }
                 out.entities
                     .push(symbol(node, kind, entity_name, "python", props));
@@ -287,6 +307,7 @@ pub(super) fn extract(
                     node,
                     src,
                     extended,
+                    matches!(stack.last(), Some(Frame::Module)),
                     &mut seen,
                     &mut out.imports,
                     bindings.as_deref_mut(),

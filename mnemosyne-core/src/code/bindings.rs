@@ -61,8 +61,7 @@ impl Bindings {
         let mut outer = node;
         while let Some(parent) = outer.parent() {
             match parent.kind() {
-                "decorated_definition"
-                | "lexical_declaration"
+                "lexical_declaration"
                 | "variable_declaration"
                 | "export_statement"
                 | "type_declaration"
@@ -76,13 +75,6 @@ impl Bindings {
                 {
                     return
                 }
-                "block"
-                    if parent
-                        .parent()
-                        .is_some_and(|p| p.kind() == "class_definition") =>
-                {
-                    return
-                }
                 _ => {
                     self.shadow(name);
                     return;
@@ -90,7 +82,6 @@ impl Bindings {
             }
         }
         match language {
-            "python" => self.export(name, name),
             "go" if name.starts_with(char::is_uppercase) => self.export(name, name),
             "rust"
                 if node
@@ -224,47 +215,30 @@ impl Bindings {
     }
 
     // Descend binding patterns, not the expressions in defaults, annotations or computed keys.
-    fn pattern(&mut self, root: Node<'_>, src: &[u8]) {
-        other::walk(root, |node, depth| {
-            if depth > 0 {
-                let parent = node.parent().unwrap();
-                let key = match parent.kind() {
-                    "default_parameter" | "typed_default_parameter" => "name",
-                    "required_parameter" | "optional_parameter" | "parameter" => {
-                        if parent.child_by_field_name("pattern").is_some() {
-                            "pattern"
-                        } else {
-                            "name"
-                        }
-                    }
-                    "assignment_pattern" | "object_assignment_pattern" => "left",
-                    "pair_pattern" => "value",
-                    "attribute" | "member_expression" | "subscript_expression" => "object",
-                    "subscript" | "field_expression" => "value",
-                    _ => "",
-                };
-                if !key.is_empty() && parent.child_by_field_name(key) != Some(node) {
-                    return false;
-                }
-            }
-            match node.kind() {
+    fn pattern(&mut self, mut node: Node<'_>, src: &[u8]) {
+        let mut pending = Vec::new();
+        loop {
+            let child = match node.kind() {
                 "identifier"
                 | "shorthand_property_identifier_pattern"
-                | "shorthand_field_identifier" => self.shadow(text(node, src)),
-                "default_parameter"
-                | "typed_default_parameter"
-                | "required_parameter"
-                | "optional_parameter"
-                | "parameter"
-                | "assignment_pattern"
-                | "object_assignment_pattern"
-                | "pair_pattern"
-                | "attribute"
-                | "member_expression"
-                | "subscript_expression"
-                | "subscript"
-                | "field_expression"
-                | "parameters"
+                | "shorthand_field_identifier" => {
+                    self.shadow(text(node, src));
+                    None
+                }
+                "default_parameter" | "typed_default_parameter" => node.child_by_field_name("name"),
+                "required_parameter" | "optional_parameter" | "parameter" => node
+                    .child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name")),
+                "assignment_pattern" | "object_assignment_pattern" => {
+                    node.child_by_field_name("left")
+                }
+                "pair_pattern" | "subscript" | "field_expression" => {
+                    node.child_by_field_name("value")
+                }
+                "attribute" | "member_expression" | "subscript_expression" => {
+                    node.child_by_field_name("object")
+                }
+                "parameters"
                 | "lambda_parameters"
                 | "closure_parameters"
                 | "formal_parameters"
@@ -290,11 +264,17 @@ impl Bindings {
                 | "field_pattern"
                 | "match_pattern"
                 | "or_pattern"
-                | "captured_pattern" => return true,
-                _ => {}
-            }
-            false
-        });
+                | "captured_pattern" => {
+                    pending.extend(node.named_children(&mut node.walk()));
+                    None
+                }
+                _ => None,
+            };
+            let Some(next) = child.or_else(|| pending.pop()) else {
+                break;
+            };
+            node = next;
+        }
     }
 }
 
@@ -367,6 +347,28 @@ def entry(stop: int = "private-default"):
         assert_eq!(loaded.0.entities[0].language, "python");
         assert_eq!(loaded.0.calls[0].call_type, "method_call");
         assert_eq!(loaded.1.imports[1].alias, "start");
+    }
+
+    #[test]
+    fn decorated_methods_and_nested_bindings_do_not_export_or_shadow_defaults() {
+        let (_, bindings) = parse_project(
+            "python",
+            br#"@decorate
+class Api:
+    @decorate
+    def run(self, arg: Hint = default()):
+        import pkg as local
+        def inner(): pass
+        self.attr[index] = value
+        return inner()
+"#,
+        )
+        .unwrap();
+        assert_eq!(bindings.exports, [("Api".into(), "Api".into())]);
+        assert_eq!(
+            bindings.shadowed,
+            ["arg", "inner", "local", "self"].map(String::from).into()
+        );
     }
 
     #[test]

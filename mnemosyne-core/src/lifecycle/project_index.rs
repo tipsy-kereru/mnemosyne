@@ -74,21 +74,11 @@ pub(super) struct Resident {
     checkpoint: Checkpoint,
     reverse: ReverseIndex,
     hot: code_index::Files,
+    syntax: Option<code::ProjectTree>,
+    linked: Option<(String, Slice)>,
 }
 
-impl Resident {
-    fn remember_files(&mut self) {
-        // Bound retained parses even after a full build or a whole-language relink.
-        const MAX_FILES: usize = 256;
-        let files = std::mem::take(&mut self.checkpoint.files);
-        if self.hot.len() + files.len() > MAX_FILES {
-            self.hot.clear();
-        }
-        if files.len() <= MAX_FILES {
-            self.hot.extend(files);
-        }
-    }
-}
+const MAX_HOT_FILES: usize = 256;
 
 struct Scan {
     // A direct scan returns only notified names, not a copy of the full manifest.
@@ -191,6 +181,7 @@ fn scan(
     full: bool,
     events: bool,
     mut updates: Option<&mut code_index::Files>,
+    syntax: Option<&mut Option<code::ProjectTree>>,
 ) -> WriteResult<Scan> {
     let subset = if events && !full {
         event_files(root, excluded, forced, previous)?
@@ -223,7 +214,9 @@ fn scan(
         true
     });
     let parse = updates.is_some();
-    let read = |file: &PathBuf| -> WriteResult<ScannedFile> {
+    let read = |file: &PathBuf,
+                syntax: Option<&mut Option<code::ProjectTree>>|
+     -> WriteResult<ScannedFile> {
         let name = file
             .strip_prefix(root)
             .map_err(|_| invalid("file outside project"))?
@@ -250,7 +243,7 @@ fn scan(
                 return Err(invalid(format!("file changed while reading: {name}")));
             }
             let facts = (parse && previous_hash != Some(&hash))
-                .then(|| parse_file(&name, &bytes))
+                .then(|| parse_file(&name, bytes, syntax))
                 .transpose()?;
             (hash, facts)
         };
@@ -277,7 +270,10 @@ fn scan(
             let mut workers = Vec::new();
             for chunk in files.chunks(files.len().div_ceil(8)) {
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                    chunk.iter().map(read).collect::<WriteResult<Vec<_>>>()
+                    chunk
+                        .iter()
+                        .map(|file| read(file, None))
+                        .collect::<WriteResult<Vec<_>>>()
                 })?);
             }
             for worker in workers {
@@ -288,9 +284,11 @@ fn scan(
             }
             Ok(())
         })?;
+    } else if let ([file], true) = (files.as_slice(), direct) {
+        record(read(file, syntax)?);
     } else {
         for file in &files {
-            record(read(file)?);
+            record(read(file, None)?);
         }
     }
     if let Some(file) = go_mod.filter(|_| has_go) {
@@ -318,11 +316,23 @@ fn scan(
     })
 }
 
-fn parse_file(path: &str, bytes: &[u8]) -> WriteResult<(code::Parsed, code::Bindings)> {
-    let src = document::source_text(bytes, path)?;
+fn parse_file(
+    path: &str,
+    mut bytes: Vec<u8>,
+    syntax: Option<&mut Option<code::ProjectTree>>,
+) -> WriteResult<(code::Parsed, code::Bindings)> {
+    let src = document::source_text(&bytes, path)?;
     let language = code_index::language(Path::new(path))?;
-    let (mut parsed, mut bindings) = code::parse_project(language, src.as_bytes())
-        .map_err(|e| invalid(format!("{path}: {e}")))?;
+    let (mut parsed, mut bindings) = if let Some(cache) = syntax {
+        let bom = bytes.len() - src.len();
+        if bom != 0 {
+            bytes.drain(..bom);
+        }
+        code::parse_edit(cache, path, language, bytes)
+    } else {
+        code::parse_project(language, src.as_bytes())
+    }
+    .map_err(|e| invalid(format!("{path}: {e}")))?;
     code_index::check_size(&parsed)?;
     // The checkpoint, not just the published graph, is persistent.
     for name in parsed
@@ -403,17 +413,28 @@ impl Slice {
     }
 
     // Stable IDs survive declaration moves. Compare payloads too, including line locations.
-    fn diff(&mut self, old: Self) -> Vec<Value> {
+    fn diff(&mut self, old: Self, keep: bool) -> (Vec<Value>, Self) {
         let mut retired = Vec::new();
-        for (kind, before, after) in [
-            ("entity", old.entities, &mut self.entities),
-            ("relation", old.relations, &mut self.relations),
+        let mut delta = Self::default();
+        for (kind, before, after, additions) in [
+            (
+                "entity",
+                old.entities,
+                &mut self.entities,
+                &mut delta.entities,
+            ),
+            (
+                "relation",
+                old.relations,
+                &mut self.relations,
+                &mut delta.relations,
+            ),
         ] {
             let mut prior: HashMap<_, _> = before
                 .iter()
                 .map(|item| (item["id"].as_str().unwrap(), item))
                 .collect();
-            after.retain(|item| {
+            let mut changed = |item: &Value| {
                 let id = item["id"].as_str().unwrap();
                 match prior.remove(id) {
                     Some(previous) if previous == item => false,
@@ -423,7 +444,13 @@ impl Slice {
                     }
                     None => true,
                 }
-            });
+            };
+            if keep {
+                additions.extend(after.iter().filter(|item| changed(item)).cloned());
+            } else {
+                after.retain(changed);
+                *additions = std::mem::take(after);
+            }
             for item in &before {
                 let id = item["id"].as_str().unwrap();
                 if prior.contains_key(id) {
@@ -431,7 +458,7 @@ impl Slice {
                 }
             }
         }
-        retired
+        (retired, delta)
     }
 }
 
@@ -586,7 +613,7 @@ impl Db<'_> {
         let forced = file_changes::hints(root, &options.changed, options.git_changes)?;
         let mut updates = code_index::Files::new();
         let empty = Manifest::default();
-        let read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
+        let mut read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
             scan(
                 root,
                 &skip,
@@ -596,6 +623,7 @@ impl Db<'_> {
                 options.full_scan || !reuse,
                 events,
                 Some(updates),
+                Some(&mut state.syntax),
             )
         };
         let mut cache_reads = cache.files.len();
@@ -628,27 +656,44 @@ impl Db<'_> {
             state.reverse = ReverseIndex::from_edges(&cache.edges);
         }
         if incremental && !inline && changed {
-            let mut paths = code::resolve::cache_paths(
-                &cache.manifest.hashes,
-                &updates,
-                &removed,
-                &cache.edges,
-                &state.reverse,
-                !scanned.direct && cache.manifest.go_module != scanned.manifest.go_module,
-            );
-            if !state.hot.is_empty() {
+            let mut load = |files: &mut code_index::Files, mut paths: BTreeSet<String>| {
                 paths.retain(|path| {
-                    if let Some((key, data)) = state.hot.remove_entry(path) {
-                        cache.files.insert(key, data);
-                        false
-                    } else {
-                        true
+                    if files.contains_key(path) {
+                        return false;
                     }
+                    if let Some((key, data)) = state.hot.remove_entry(path) {
+                        cache_hits += 1;
+                        files.insert(key, data);
+                        return false;
+                    }
+                    true
                 });
-                cache_hits = cache.files.len();
+                if paths.is_empty() {
+                    return Ok(true);
+                }
+                self.project_facts(&sid, &cache.manifest, files, paths)
+            };
+            // Compare the edited files before expanding to importers or whole packages.
+            let module_changed =
+                !scanned.direct && cache.manifest.go_module != scanned.manifest.go_module;
+            let edited = updates
+                .keys()
+                .filter(|p| cache.manifest.hashes.contains_key(*p))
+                .cloned()
+                .collect();
+            let mut intact = load(&mut cache.files, edited)?;
+            if intact && (module_changed || !removed.is_empty() || updates != cache.files) {
+                let paths = code::resolve::cache_paths(
+                    &cache.manifest.hashes,
+                    &cache.files,
+                    &updates,
+                    &removed,
+                    &cache.edges,
+                    &state.reverse,
+                    module_changed,
+                );
+                intact = load(&mut cache.files, paths)?;
             }
-            let intact = paths.is_empty()
-                || self.project_facts(&sid, &cache.manifest, &mut cache.files, paths)?;
             cache_reads = cache.files.len() - cache_hits;
             if !intact {
                 // A missing or damaged derived cache cannot authorize a partial replacement.
@@ -664,6 +709,8 @@ impl Db<'_> {
             cache.cross_file_calls = 0;
             state.reverse = ReverseIndex::default();
             state.hot.clear();
+            state.syntax = None;
+            state.linked = None;
             cache_hits = 0;
         }
         let Scan {
@@ -736,6 +783,7 @@ impl Db<'_> {
                 (watching && !direct) || options.full_scan,
                 direct,
                 None,
+                None,
             )?;
             let matches = if verified.direct {
                 forced
@@ -799,9 +847,18 @@ impl Db<'_> {
                 module_changed,
             )
         });
-        // File positions are snapshot-local. Never reuse numeric indices after adding or removing paths.
-        let before = if incremental {
-            Slice::build(&sid, cache, selected.as_ref())?
+        // Only stable IDs and paths survive a batch, never snapshot-local link indices.
+        let single = selected
+            .as_ref()
+            .filter(|paths| {
+                watching && direct && paths.len() == 1 && removed.is_empty() && new_files == 0
+            })
+            .and_then(BTreeSet::first);
+        let before = if let Some(paths) = selected.as_ref().filter(|paths| !paths.is_empty()) {
+            match state.linked.take() {
+                Some((path, slice)) if Some(&path) == single => slice,
+                _ => Slice::build(&sid, cache, Some(paths))?,
+            }
         } else {
             Slice::default()
         };
@@ -859,15 +916,20 @@ impl Db<'_> {
                 }
             }
         }
-        for edge in std::mem::take(&mut after.edges) {
-            if !before.edges.contains(&edge) {
+        if incremental {
+            for edge in after.edges.difference(&before.edges) {
                 if !reset && !upgrade {
                     rewired.insert(edge.0.clone());
                 }
                 if watching {
                     state.reverse.insert(&edge.0, &edge.1);
                 }
-                cache.edges.insert(edge);
+                cache.edges.insert(edge.clone());
+            }
+        } else {
+            cache.edges = std::mem::take(&mut after.edges);
+            if watching {
+                state.reverse = ReverseIndex::from_edges(&cache.edges);
             }
         }
         if reset || !rewired.is_empty() || !removed.is_empty() {
@@ -878,16 +940,21 @@ impl Db<'_> {
             .checked_sub(before.calls)
             .ok_or_else(|| invalid("inconsistent project call count"))?
             + after.calls;
-        let retired = if incremental {
-            after.diff(before)
+        stats["relinked_files"] = after.linked.into();
+        let (retired, delta) = if incremental {
+            let keep = single.filter(|_| after.entities.len() + after.relations.len() <= 4096);
+            let changes = after.diff(before, keep.is_some());
+            if let Some(path) = keep {
+                state.linked = Some((path.clone(), after));
+            }
+            changes
         } else {
-            Vec::new()
+            (Vec::new(), after)
         };
         stats["dependencies"] = cache.edges.len().into();
         stats["cross_file_calls"] = cache.cross_file_calls.into();
-        stats["entities"] = after.entities.len().into();
-        stats["relations"] = after.relations.len().into();
-        stats["relinked_files"] = after.linked.into();
+        stats["entities"] = delta.entities.len().into();
+        stats["relations"] = delta.relations.len().into();
         stats["retired"] = retired.len().into();
         if dry_run {
             return Ok(stats);
@@ -904,14 +971,14 @@ impl Db<'_> {
             req["complete"] = false.into();
             req["retired"] = Value::Array(retired);
         }
-        req["entities"] = Value::Array(after.entities);
-        req["relations"] = Value::Array(after.relations);
+        req["entities"] = Value::Array(delta.entities);
+        req["relations"] = Value::Array(delta.relations);
         req["checkpoint"] = json!({
             "go_module":cache.manifest.go_module,
             "cross_file_calls":cache.cross_file_calls,
             "graph_digest":cache.digest_graph()?,
         });
-        self.commit_index(&req, || {
+        self.commit_index(req, || {
             validate(&cache.manifest)?;
             self.save_project_files(
                 &sid,
@@ -923,6 +990,13 @@ impl Db<'_> {
                 upgrade,
                 rewired,
             )?;
+            // Release full-build parses before evidence normalization and projection.
+            if !watching || state.hot.len() + cache.files.len() > MAX_HOT_FILES {
+                state.hot.clear();
+            }
+            if !watching || cache.files.len() > MAX_HOT_FILES {
+                cache.files.clear();
+            }
             if !reset {
                 refresh()?;
             }
@@ -930,7 +1004,7 @@ impl Db<'_> {
         })?;
         if watching {
             state.source_id = sid;
-            state.remember_files();
+            state.hot.extend(std::mem::take(&mut cache.files));
         }
         Ok(stats)
     }

@@ -194,10 +194,10 @@ impl Db<'_> {
 
     pub(super) fn commit_index(
         &self,
-        req: &Value,
+        req: Value,
         validate: impl FnOnce() -> WriteResult<()>,
     ) -> WriteResult<()> {
-        let request_hash = digest(req)?;
+        let request_hash = digest(&req)?;
         // Random B-tree inserts otherwise spill the same dirty pages many times per bulk commit.
         let claims = ["entities", "relations"]
             .iter()
@@ -216,7 +216,7 @@ impl Db<'_> {
         let result = self.transaction(true, || {
             self.document_scope(req["scope_id"].as_str())?;
             validate()?;
-            if source::observe(self, req)?["status"] != "observed" {
+            if source::observe(self, &req)?["status"] != "observed" {
                 return Err(invalid("concurrent document observation"));
             }
             // Only a validated local scan may reuse evidence from a previous revision.
@@ -225,7 +225,8 @@ impl Db<'_> {
             } else {
                 source::Replacement::Full
             };
-            if parse(&self.apply(req, || request_hash, mode)?)?["status"] == "duplicate" {
+            if parse(&self.apply(Cow::Owned(req), || request_hash, mode)?)?["status"] == "duplicate"
+            {
                 return Err(invalid("document job already exists"));
             }
             Ok(())
@@ -359,7 +360,7 @@ impl Db<'_> {
                 "source_channel":channel,"checkpoint":{"content_hash":hash},"complete":true});
             req["entities"] = Value::Array(entities);
             req["relations"] = Value::Array(relations);
-            self.commit_index(&req, || {
+            self.commit_index(req, || {
                 if code {
                     self.check_index_mode(scope, "local-code-project")?;
                 }

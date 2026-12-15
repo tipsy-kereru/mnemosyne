@@ -699,6 +699,7 @@ def test_project_delta_preserves_untouched_history_and_provenance(graph, tmp_pat
     body = project(graph, tmp_path)
     assert body["affected"] == ["app.py", "provider.py", "worker.py"]
     assert body["parsed_files"] == 1 and body["relinked_files"] == 0
+    assert body["cache_reads"] == 1
     assert body["entities"] == body["relations"] == body["retired"] == 0
     assert body["cache_writes"] == 1 and body["fact_writes"] == 0
     assert history() == initial
@@ -1038,7 +1039,7 @@ def test_watch_rewire_rollback_and_rebuild(graph, tmp_path):
         assert receive("ready")["stats"]["unchanged"] == 4
         worker.write_bytes(use_b)
         rewire = receive()["stats"]
-        assert rewire["graph_cache_hit"] and rewire["cache_reads"] == 4
+        assert rewire["graph_cache_hit"] and rewire["cache_reads"] == 3
         assert rewire["affected"] == ["view.py", "worker.py"]
         assert ("work", "function", "run", "b.py") in calls(graph)
         left.write_bytes(b"def run(): return 3\n")
@@ -1046,7 +1047,7 @@ def test_watch_rewire_rollback_and_rebuild(graph, tmp_path):
         right.write_bytes(b"def run(): return 4\n")
         warm = receive()["stats"]
         assert warm["affected"] == ["b.py", "view.py", "worker.py"]
-        assert warm["cache_reads"] == 0 and warm["cache_hits"] == 2
+        assert warm["cache_reads"] == 0 and warm["relinked_files"] == 0
         worker.write_bytes(use_a)
         assert "denied" in receive("error")["message"]
         assert ("work", "function", "run", "b.py") in calls(graph)
@@ -1058,6 +1059,20 @@ def test_watch_rewire_rollback_and_rebuild(graph, tmp_path):
         assert ("work", "function", "run", "a.py") in calls(graph)
         right.write_bytes(b"def run(): return 6\n")
         assert receive()["stats"]["affected"] == ["b.py"]
+
+        # Reuse a linked slice across a body edit, but not a provider rename.
+        worker.write_bytes(b"\xef\xbb\xbf" + use_b.replace(b"\n", b"\r\n"))
+        assert receive()["stats"]["cross_file_calls"] == 2
+        worker.write_bytes(use_b + b"# body\n")
+        assert receive()["stats"]["relinked_files"] == 0
+        worker.write_bytes(use_a)
+        assert receive()["stats"]["cross_file_calls"] == 2
+        left.write_bytes(b"def renamed(): pass\n")
+        assert receive()["stats"]["cross_file_calls"] == 1
+        assert ("work", "call_target", "run", None) in calls(graph)
+        worker.write_bytes(use_b)
+        assert receive()["stats"]["cross_file_calls"] == 2
+        assert ("work", "function", "run", "b.py") in calls(graph)
 
     index_path(tmp_path / "clean.db", root, code=True, project_graph=True)
     with closing(sqlite3.connect(tmp_path / "clean.db")) as clean:

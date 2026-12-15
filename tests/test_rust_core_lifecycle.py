@@ -583,6 +583,26 @@ def test_shared_endpoint_loses_last_visible_source_then_recovers_legacy_edges(gr
     assert graph.get_relation("out").relation_type == "uses"
 
 
+def test_projection_preserves_target_order_and_source_precedence(graph):
+    # Neither input order nor SQLite's scan order decides which source wins.
+    nodes = [entity("task"), entity(status="later")]
+    source(graph, token("z"), nodes, [relation()])
+    history = graph.conn.execute("SELECT entity_id FROM entity_history ORDER BY id")
+    assert [row[0] for row in history] == ["project", "task"]
+
+    source(graph, token("a"), [entity("task"), entity(status="first")], [relation()])
+    props = graph.get_entity("project").properties
+    assert props["status"] == "first" and props["review_required"]
+    assert [(v["source_id"], v["location"]) for v in props["evidence"]] == [
+        ("a", "app://a"), ("z", "app://z"),
+    ]
+    assert graph.get_relation("depends").properties["source_files"] == ["app://a", "app://z"]
+    source(graph, token("a", 2), [entity(status="later"), entity("task")], [relation()])
+    props = graph.get_entity("project").properties
+    assert not props["review_required"]
+    assert [v["revision"] for v in props["evidence"]] == [2, 1]
+
+
 def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
     source(graph, token("cold"), [entity("other")])
     source(graph, token(), [entity(status="priorword"), entity("task")], [relation(weight=1)])

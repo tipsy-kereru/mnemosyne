@@ -4,6 +4,7 @@ use chrono::{SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 mod backup;
 mod changes;
@@ -98,7 +99,7 @@ fn sha256(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
 
-fn digest(value: &Value) -> WriteResult<String> {
+fn digest(value: &impl serde::Serialize) -> WriteResult<String> {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, value).map_err(|e| invalid(e.to_string()))?;
     Ok(format!("{:x}", hash.finalize()))
@@ -223,19 +224,23 @@ impl Db<'_> {
             return Err(invalid("request must be an object"));
         }
         self.transaction(true, || {
-            self.apply(request, || sha256(canonical), source::Replacement::Full)
+            self.apply(
+                Cow::Borrowed(request),
+                || sha256(canonical),
+                source::Replacement::Full,
+            )
         })
     }
 
     fn apply(
         &self,
-        req: &Value,
+        req: Cow<'_, Value>,
         request_hash: impl FnOnce() -> String,
         mode: source::Replacement,
     ) -> WriteResult<String> {
-        let action = text(req, "action")?;
+        let action = text(&req, "action")?;
         let job = if matches!(action, "replace" | "delete" | "execute") {
-            let id = text(req, "job_id")?;
+            let id = text(&req, "job_id")?;
             let hash = request_hash();
             if let Some(row) = self.one(
                 "SELECT request_digest,result FROM lifecycle_jobs WHERE job_id=?",
@@ -252,16 +257,16 @@ impl Db<'_> {
                 saved["wiki_dirty"] = state["wiki_dirty"].clone();
                 return encode(&saved);
             }
-            Some((id, hash))
+            Some((id.to_owned(), hash))
         } else {
             None
         };
         let mut result = match action {
-            "observe" => source::observe(self, req)?,
+            "observe" => source::observe(self, &req)?,
             "replace" => source::replace(self, req, mode)?,
-            "delete" => source::delete(self, req)?,
-            "approve" => changes::approve(self, req)?,
-            "execute" => changes::execute(self, req)?,
+            "delete" => source::delete(self, &req)?,
+            "approve" => changes::approve(self, &req)?,
+            "execute" => changes::execute(self, &req)?,
             _ => return Err(invalid("unknown lifecycle action")),
         };
         let mut state = self.state()?;

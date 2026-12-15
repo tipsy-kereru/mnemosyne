@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 type Key<'a> = (&'a str, &'a str);
 
@@ -10,10 +11,80 @@ fn column<'a>(row: &'a Value, name: &str) -> WriteResult<&'a str> {
         .ok_or_else(|| invalid(format!("invalid lifecycle column: {name}")))
 }
 
-fn revision(row: &Value) -> WriteResult<i64> {
-    row["revision"]
-        .as_i64()
-        .ok_or_else(|| invalid("invalid evidence revision"))
+struct Origin {
+    source: String,
+    location: String,
+    scope: Value,
+    channel: Value,
+}
+
+impl Origin {
+    fn channel(&self) -> WriteResult<&str> {
+        self.channel
+            .as_str()
+            .ok_or_else(|| invalid("invalid lifecycle column: source_channel"))
+    }
+}
+
+struct Evidence {
+    kind: String,
+    target: String,
+    revision: i64,
+    origin: Rc<Origin>,
+}
+
+fn evidence_rows(db: &Db<'_>, sql: &str) -> WriteResult<Vec<(Evidence, String)>> {
+    let mut stmt = db.conn.prepare_cached(sql)?;
+    let mut rows = stmt.query(())?;
+    let mut result: Vec<(Evidence, String)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let source = row
+            .get_ref(2)?
+            .as_str()
+            .map_err(|_| invalid("invalid evidence source"))?;
+        let revision = row.get(3)?;
+        // A project repeats the same source, location and scope on every claim.
+        // Legacy claims instead carry their own provenance inside the payload.
+        let origin = match result.last() {
+            Some((prev, _))
+                if revision != 0 && prev.revision != 0 && prev.origin.source == source =>
+            {
+                Rc::clone(&prev.origin)
+            }
+            _ => Rc::new(Origin {
+                source: source.to_owned(),
+                location: row.get(5)?,
+                scope: row.get::<_, Option<String>>(6)?.into(),
+                channel: row.get::<_, Option<String>>(7)?.into(),
+            }),
+        };
+        let meta = Evidence {
+            kind: row.get(0)?,
+            target: row.get(1)?,
+            revision,
+            origin,
+        };
+        result.push((meta, row.get(4)?));
+    }
+    Ok(result)
+}
+
+struct Projected<'a> {
+    origin: &'a Origin,
+    properties: String,
+    identity: Identity,
+}
+
+enum Identity {
+    Entity {
+        kind: String,
+        name: String,
+    },
+    Relation {
+        source: String,
+        target: String,
+        kind: String,
+    },
 }
 
 #[derive(Default)]
@@ -24,43 +95,36 @@ struct Reviews<'a> {
 
 fn merge<'a>(
     (kind, id): Key<'a>,
-    items: &[(&'a Value, Value)],
+    items: &mut [(&'a Evidence, Value)],
     corrections: &[&'a Value],
     reviews: &mut Reviews<'a>,
-) -> WriteResult<Value> {
-    let (first, payload) = &items[0];
+) -> WriteResult<Projected<'a>> {
+    let (first, ref payload) = items[0];
     let fields: &[&str] = if kind == "entity" {
         &["type", "name"]
     } else {
         &["source_id", "target_id", "relation_type"]
     };
-    let mut result = json!({
-        "scope_id": first["scope_id"],
-        "source_channel": first["source_channel"],
-    });
-    for &field in fields {
-        result[field] = payload[field].clone();
-    }
 
     let mut properties = json!({});
     let mut conflicts: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut evidence = Vec::with_capacity(items.len());
     let mut locations = BTreeSet::new();
-    for &(meta, ref item) in items {
+    for &(meta, ref item) in items.iter() {
         for &field in fields {
-            if item[field] != result[field] {
+            if item[field] != payload[field] {
                 return Err(invalid(format!(
                     "incompatible identity for {kind} {id}: {field}"
                 )));
             }
         }
-        let location = column(meta, "location")?;
+        let location = meta.origin.location.as_str();
         if !location.is_empty() {
             locations.insert(location);
         }
         let mut provenance = json!({
-            "source_id": meta["source_id"],
-            "revision": meta["revision"],
+            "source_id": meta.origin.source,
+            "revision": meta.revision,
             "location": location,
         });
         for field in ["locator", "excerpt"] {
@@ -81,8 +145,8 @@ fn merge<'a>(
                     conflicts.entry(prop).or_default().push(json!({
                         "existing": existing,
                         "incoming": value,
-                        "source_id": meta["source_id"],
-                        "revision": meta["revision"],
+                        "source_id": meta.origin.source,
+                        "revision": meta.revision,
                         "resolution": "unresolved",
                     }));
                 }
@@ -94,11 +158,9 @@ fn merge<'a>(
     let mut review = !conflicts.is_empty();
     if review {
         properties["conflicts"] = json!(conflicts);
-        for &(meta, _) in items {
-            if revision(meta)? != 0 {
-                reviews
-                    .sources
-                    .insert((kind, id, column(meta, "source_id")?));
+        for &(meta, _) in items.iter() {
+            if meta.revision != 0 {
+                reviews.sources.insert((kind, id, &meta.origin.source));
             }
         }
     }
@@ -108,7 +170,7 @@ fn merge<'a>(
         let record_id = column(correction, "record_id")?;
         let change = parse(column(correction, "change_json")?)?;
         let prop = text(&change, "property")?;
-        for &(meta, ref item) in items {
+        for &(meta, ref item) in items.iter() {
             let Some(value) = item["properties"].get(prop) else {
                 continue;
             };
@@ -116,8 +178,8 @@ fn merge<'a>(
                 continue;
             }
             review = true;
-            let source = column(meta, "source_id")?;
-            let rev = revision(meta)?;
+            let source = meta.origin.source.as_str();
+            let rev = meta.revision;
             let detail = encode(&json!({
                 "property": prop,
                 "source_value": value,
@@ -144,18 +206,37 @@ fn merge<'a>(
         .copied()
         .unwrap_or("graph://legacy-unattributed"));
     properties["review_required"] = Value::Bool(review);
-    result["properties"] = Value::String(encode(&properties)?);
-    Ok(result)
+    let origin = first.origin.as_ref();
+    let mut take = |name: &str| match items[0].1.get_mut(name).map(Value::take) {
+        Some(Value::String(s)) => Ok(s),
+        _ => Err(invalid(format!("invalid lifecycle column: {name}"))),
+    };
+    let identity = if kind == "entity" {
+        Identity::Entity {
+            kind: take("type")?,
+            name: take("name")?,
+        }
+    } else {
+        Identity::Relation {
+            source: take("source_id")?,
+            target: take("target_id")?,
+            kind: take("relation_type")?,
+        }
+    };
+    Ok(Projected {
+        origin,
+        properties: encode(&properties)?,
+        identity,
+    })
 }
 
 fn endpoints_visible(
     db: &Db<'_>,
-    row: &Value,
+    endpoints: [&str; 2],
     visible: &HashSet<&str>,
     full: bool,
 ) -> WriteResult<bool> {
-    for key in ["source_id", "target_id"] {
-        let id = column(row, key)?;
+    for id in endpoints {
         // An affected managed node may still have its old row until publish.
         if visible.contains(id) {
             continue;
@@ -175,10 +256,10 @@ fn endpoints_visible(
     Ok(true)
 }
 
-fn block(db: &Db<'_>, id: &str, edge: &Value) -> WriteResult<()> {
+fn block(db: &Db<'_>, id: &str, [source, target]: [&str; 2]) -> WriteResult<()> {
     db.exec(
         "INSERT OR IGNORE INTO lifecycle_projection_blocked VALUES (?1,?2),(?1,?3)",
-        (id, column(edge, "source_id")?, column(edge, "target_id")?),
+        (id, source, target),
     )?;
     Ok(())
 }
@@ -371,55 +452,73 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
         }
     }
 
-    let mut evidence = db.all(if full {
-        "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
-         FROM lifecycle_evidence e JOIN lifecycle_sources s ON s.source_id=e.source_id
+    let mut evidence = evidence_rows(
+        db,
+        if full {
+            "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
+         FROM lifecycle_sources s CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
          WHERE e.active=1 AND NOT EXISTS (
-             SELECT 1 FROM lifecycle_changes c WHERE c.target_kind='source' AND c.target_id=e.source_id
-             AND c.active=1 AND c.action IN ('archive','exclude'))
-         ORDER BY e.source_id,e.target_id"
-    } else {
-        "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
+             SELECT 1 FROM lifecycle_changes c WHERE c.target_kind='source' AND c.target_id=s.source_id
+             AND c.active=1 AND c.action IN ('archive','exclude'))"
+        } else {
+            "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
          FROM lifecycle_projection_dirty d CROSS JOIN lifecycle_evidence e USING(kind,target_id)
          JOIN lifecycle_sources s ON s.source_id=e.source_id
          WHERE e.active=1 AND NOT EXISTS (
              SELECT 1 FROM lifecycle_changes c WHERE c.target_kind='source' AND c.target_id=e.source_id
-             AND c.active=1 AND c.action IN ('archive','exclude'))
-         ORDER BY e.source_id,e.target_id"
-    }, ())?;
-    evidence.extend(db.all(if full {
-        "SELECT kind,target_id,payload,'legacy:unattributed' AS source_id,0 AS revision,'' AS location
+             AND c.active=1 AND c.action IN ('archive','exclude'))"
+        },
+    )?;
+    // Sort references, not SQLite records carrying the full payload and provenance.
+    let mut ordered: Vec<_> = evidence.iter_mut().collect();
+    ordered.sort_by(|(a, _), (b, _)| {
+        if Rc::ptr_eq(&a.origin, &b.origin) {
+            a.target.cmp(&b.target)
+        } else {
+            (&a.origin.source, &a.target).cmp(&(&b.origin.source, &b.target))
+        }
+    });
+    let mut legacy_rows = evidence_rows(
+        db,
+        if full {
+            "SELECT kind,target_id,'legacy:unattributed',0,payload,'',NULL,NULL
          FROM lifecycle_legacy ORDER BY rowid"
-    } else {
-        "SELECT kind,target_id,payload,'legacy:unattributed' AS source_id,0 AS revision,'' AS location
+        } else {
+            "SELECT kind,target_id,'legacy:unattributed',0,payload,'',NULL,NULL
          FROM lifecycle_projection_dirty d CROSS JOIN lifecycle_legacy l USING(kind,target_id)
          ORDER BY l.rowid"
-    }, ())?);
+        },
+    )?;
     // Preserve first encounter order for history, but give unattributed evidence
     // precedence within its target even when other sources also support it.
     let mut positions = HashMap::new();
-    // Keep provenance borrowed, but release each group's parsed payloads after merging it.
-    let mut groups: Vec<(Key, Vec<(&Value, Value)>)> = Vec::new();
-    for row in &mut evidence {
-        let legacy = revision(row)? == 0;
-        let mut payload = parse(column(row, "payload")?)?;
+    let mut groups: Vec<(Key, Vec<(&Evidence, Value)>)> = Vec::new();
+    for (row, raw) in ordered.into_iter().chain(&mut legacy_rows) {
+        let legacy = row.revision == 0;
+        let key = (row.kind.as_str(), row.target.as_str());
+        let excluded = hidden.contains(&key);
+        let mut payload = if legacy || excluded {
+            parse(&std::mem::take(raw))?
+        } else {
+            Value::String(std::mem::take(raw))
+        };
         if legacy {
             let fields = payload
                 .as_object_mut()
                 .ok_or_else(|| invalid("invalid legacy payload"))?;
-            for name in ["scope_id", "source_channel"] {
-                row[name] = fields
-                    .remove(name)
-                    .ok_or_else(|| invalid(format!("missing legacy {name}")))?;
-            }
+            let origin = Rc::get_mut(&mut row.origin).unwrap();
+            origin.scope = fields
+                .remove("scope_id")
+                .ok_or_else(|| invalid("missing legacy scope_id"))?;
+            origin.channel = fields
+                .remove("source_channel")
+                .ok_or_else(|| invalid("missing legacy source_channel"))?;
         }
-        row["payload"] = Value::Null;
-        let key = (column(row, "kind")?, column(row, "target_id")?);
-        if hidden.contains(&key) {
+        if excluded {
             continue;
         }
         let index = *positions.entry(key).or_insert_with(|| {
-            groups.push((key, Vec::new()));
+            groups.push((key, Vec::with_capacity(1)));
             groups.len() - 1
         });
         if legacy {
@@ -428,25 +527,33 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
             groups[index].1.push((row, payload));
         }
     }
-    let mut visible = HashSet::with_capacity(groups.len());
+    let mut visible = HashSet::new();
     for &(kind, id) in positions.keys() {
         if kind == "entity" {
             visible.insert(id);
         }
     }
 
+    drop(positions);
     let mut reviews = Reviews::default();
-    let mut entities = Vec::new();
-    let mut relations = Vec::new();
-    for (key, items) in groups {
+    let mut entities = Vec::with_capacity(visible.len());
+    let mut relations = Vec::with_capacity(groups.len() - visible.len());
+    for (key, mut items) in groups {
+        for (row, payload) in &mut items {
+            if row.revision != 0 {
+                *payload = parse(payload.as_str().unwrap())?;
+            }
+        }
         let edits = corrections.get(&key).map(Vec::as_slice).unwrap_or_default();
-        let payload = merge(key, &items, edits, &mut reviews)?;
-        if key.0 == "entity" {
-            entities.push((key.1, payload));
-        } else if endpoints_visible(db, &payload, &visible, full)? {
-            relations.push((key.1, payload));
+        let payload = merge(key, &mut items, edits, &mut reviews)?;
+        if let Identity::Relation { source, target, .. } = &payload.identity {
+            if endpoints_visible(db, [source, target], &visible, full)? {
+                relations.push((key.1, payload));
+            } else {
+                block(db, key.1, [source, target])?;
+            }
         } else {
-            block(db, key.1, &payload)?;
+            entities.push((key.1, payload));
         }
     }
     // Historical reviews are append-only. Current review membership is per
@@ -502,20 +609,28 @@ fn next_version(old: &Value) -> WriteResult<i64> {
 
 fn changed<'a>(
     old: Option<&'a Value>,
-    payload: &Value,
+    payload: &Projected<'_>,
     generation: i64,
     timestamp: &'a str,
 ) -> WriteResult<Option<(i64, &'a str, bool)>> {
     let Some(old) = old else {
         return Ok(Some((generation, timestamp, false)));
     };
-    let fields = payload
-        .as_object()
-        .ok_or_else(|| invalid("invalid projection"))?;
-    let properties_only = fields
-        .iter()
-        .all(|(key, value)| key == "properties" || &old[key] == value);
-    if properties_only && old["properties"] == payload["properties"] {
+    let properties_only = old["scope_id"] == payload.origin.scope
+        && old["source_channel"] == payload.origin.channel
+        && match &payload.identity {
+            Identity::Entity { kind, name } => old["type"] == *kind && old["name"] == *name,
+            Identity::Relation {
+                source,
+                target,
+                kind,
+            } => {
+                old["source_id"] == *source
+                    && old["target_id"] == *target
+                    && old["relation_type"] == *kind
+            }
+        };
+    if properties_only && old["properties"] == payload.properties {
         return Ok(None);
     }
     Ok(Some((
@@ -572,8 +687,8 @@ fn upsert_graph(db: &Db<'_>, sql: &str, rows: Vec<GraphRow<'_>>) -> WriteResult<
 
 fn publish(
     db: &Db<'_>,
-    entities: &[(&str, Value)],
-    relations: &[(&str, Value)],
+    entities: &[(&str, Projected<'_>)],
+    relations: &[(&str, Projected<'_>)],
     visible: &HashSet<&str>,
     full: bool,
 ) -> WriteResult<()> {
@@ -592,11 +707,12 @@ fn publish(
     let mut old_edges = BTreeMap::new();
     for row in &edges {
         let id = column(row, "id")?;
-        if !endpoints_visible(db, row, visible, full)? {
+        let endpoints = [column(row, "source_id")?, column(row, "target_id")?];
+        if !endpoints_visible(db, endpoints, visible, full)? {
             // Newly dependent legacy edges need independent evidence for a later restore.
             if row["managed"].is_null() || row["managed_scope"] != row["scope_id"] {
                 db.enroll("relation", id, row["scope_id"].as_str())?;
-                block(db, id, row)?;
+                block(db, id, endpoints)?;
             }
         } else if row["managed"].is_null() {
             continue;
@@ -617,18 +733,20 @@ fn publish(
     let timestamp = now();
     let at = timestamp.as_str();
     let generation = db.generation()?;
-    let mut entity_rows = Vec::new();
+    let new_nodes = entities.len().saturating_sub(old_nodes.len());
+    let mut entity_rows = Vec::with_capacity(new_nodes);
     let mut entity_updates = Vec::new();
-    let mut history = Vec::new();
+    let mut history = Vec::with_capacity(new_nodes);
     for &(id, ref data) in entities {
         let Some((version, created, properties_only)) =
             changed(old_nodes.remove(id), data, generation, at)?
         else {
             continue;
         };
-        let kind = column(data, "type")?;
-        let name = column(data, "name")?;
-        let props = column(data, "properties")?;
+        let Identity::Entity { kind, name } = &data.identity else {
+            unreachable!()
+        };
+        let (kind, name, props) = (kind.as_str(), name.as_str(), data.properties.as_str());
         history.push((id, kind, name, props, at, "projected", version));
         if properties_only {
             entity_updates.push((props, at, version, id));
@@ -642,11 +760,11 @@ fn publish(
             created,
             at,
             version,
-            data["scope_id"].as_str(),
-            column(data, "source_channel")?,
+            data.origin.scope.as_str(),
+            data.origin.channel()?,
         ));
     }
-    let mut relation_rows = Vec::new();
+    let mut relation_rows = Vec::with_capacity(relations.len().saturating_sub(old_edges.len()));
     let mut relation_updates = Vec::new();
     let mut pairs = Vec::new();
     for &(id, ref data) in relations {
@@ -654,9 +772,15 @@ fn publish(
         let Some((version, created, properties_only)) = changed(old, data, generation, at)? else {
             continue;
         };
-        let source = column(data, "source_id")?;
-        let target = column(data, "target_id")?;
-        let props = column(data, "properties")?;
+        let Identity::Relation {
+            source,
+            target,
+            kind,
+        } = &data.identity
+        else {
+            unreachable!()
+        };
+        let (source, target, props) = (source.as_str(), target.as_str(), data.properties.as_str());
         if db.emit_delta && !full {
             pairs.push(("edge", source, target));
             if let Some(edge) = old {
@@ -677,12 +801,12 @@ fn publish(
             id,
             source,
             target,
-            column(data, "relation_type")?,
+            kind.as_str(),
             props,
             created,
             version,
-            data["scope_id"].as_str(),
-            column(data, "source_channel")?,
+            data.origin.scope.as_str(),
+            data.origin.channel()?,
         ));
     }
 

@@ -178,6 +178,7 @@ impl ReverseIndex {
 
 pub(crate) fn cache_paths(
     hashes: &BTreeMap<String, String>,
+    old: &Files,
     updates: &Files,
     removed: &BTreeSet<String>,
     edges: &BTreeSet<(String, String)>,
@@ -203,8 +204,16 @@ pub(crate) fn cache_paths(
 
     let mut users = BTreeSet::new();
     let mut packages = BTreeSet::new();
-    for provider in updates.keys() {
-        for user in reverse.users(provider) {
+    for (provider, facts) in updates {
+        let mut users_of = reverse.users(provider).peekable();
+        if users_of.peek().is_none()
+            || old
+                .get(provider)
+                .is_some_and(|prior| same_surface(prior, facts))
+        {
+            continue;
+        }
+        for user in users_of {
             users.insert(user);
             go |= user.rsplit('.').next().unwrap().eq_ignore_ascii_case("go");
             // A removed package export can redirect `from pkg import x` to
@@ -865,7 +874,7 @@ mod tests {
             .keys()
             .map(|path| (path.clone(), String::new()))
             .collect();
-        let load = cache_paths(&hashes, &updates, &removed, &edges, &reverse, false);
+        let load = cache_paths(&hashes, &files, &updates, &removed, &edges, &reverse, false);
         let mut sparse = parse(before);
         sparse.retain(|path, _| load.contains(path));
         assert_eq!(
@@ -917,6 +926,7 @@ mod tests {
         assert_eq!(
             cache_paths(
                 &hashes,
+                &Files::new(),
                 &updates,
                 &BTreeSet::new(),
                 &edges,

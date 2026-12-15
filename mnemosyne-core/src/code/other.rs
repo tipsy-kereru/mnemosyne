@@ -1,7 +1,7 @@
 use super::*;
 
 // Preorder, with pruning for subtrees (notably import clauses) already consumed.
-pub(super) fn walk<'t>(root: Node<'t>, mut visit: impl FnMut(Node<'t>, usize) -> bool) {
+fn walk<'t>(root: Node<'t>, mut visit: impl FnMut(Node<'t>, usize) -> bool) {
     let mut cursor = root.walk();
     let mut depth = 0;
     loop {

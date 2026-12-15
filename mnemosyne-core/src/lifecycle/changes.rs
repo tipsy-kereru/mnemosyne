@@ -209,7 +209,7 @@ pub(super) fn execute(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
     let projected = if action == "revise-note" {
         source::replace(
             db,
-            &change["replacement"],
+            Cow::Borrowed(&change["replacement"]),
             source::Replacement::ApprovedNote,
         )?["status"]
             != "duplicate"
