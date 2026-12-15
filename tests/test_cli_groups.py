@@ -149,8 +149,11 @@ class TestGraphGroupDispatch:
             )
             conn.commit()
             conn.close()
-            with pytest.raises(SystemExit, match="registered without a scope"):
+            with pytest.raises(SystemExit, match="registered without a scope") as stopped:
                 main(["graph", "query", "path:x,x", "--db-path", custom_db])
+            # Names the queried DB; suggests no commands that would change the default one.
+            assert custom_db in str(stopped.value)
+            assert "unregister" not in str(stopped.value)
             assert run("path:x,x", "--global")["path"] == ["beta_x"]
 
         # A directory that is not registered at all stays unscoped.

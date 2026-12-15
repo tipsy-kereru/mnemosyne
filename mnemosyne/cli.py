@@ -1992,11 +1992,13 @@ def _inject_project_scope(args):
     if project is None:
         return
     if not project["scope_id"]:
+        # Name no repair commands: `project` verbs always open the default
+        # database and register the current directory, not this root.
         raise SystemExit(
             f"error: project '{project['project_name']}' ({project['project_path']}) is "
-            f"registered without a scope, so the query cannot be limited to it. Re-register "
-            f"it (`mnemosyne project unregister {project_hash}`, then `mnemosyne project "
-            f"register .`), or pass --project NAME or --global."
+            f"registered without a scope in {kg.db_path}, so the query cannot be limited "
+            f"to it. Pass --project NAME to choose a named scope, or --global to search "
+            f"all projects."
         )
     args.scope_id = project["scope_id"]
 
