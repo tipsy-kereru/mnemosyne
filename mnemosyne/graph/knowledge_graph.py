@@ -644,9 +644,9 @@ class KnowledgeGraph:
         Query the knowledge graph using a simple query language.
 
         Query format:
-          - entity:type[name] - Find entity by type and name
+          - entity:type[name] - Find entity by type and name (* is a wildcard)
           - relation:type(source, target) - Find relation by type
-          - path(source, target) - Find shortest path between entities
+          - path:source,target - Find shortest path between entities (name or id)
           - search:term - Search by name or properties
 
         Modifiers (appended with @):
@@ -692,9 +692,9 @@ class KnowledgeGraph:
         elif base_query.startswith('relation:'):
             return self._query_relation(base_query, modifiers)
 
-        # Path query: path(source, target)
+        # Path query: path:source,target
         elif base_query.startswith('path:'):
-            return self._query_path(base_query)
+            return self._query_path(base_query, modifiers)
 
         # Search query: search:term
         elif base_query.startswith('search:'):
@@ -887,9 +887,12 @@ class KnowledgeGraph:
 
         if name_part:
             if '*' in name_part:
-                pattern = name_part.replace('*', '%')
-                conditions.append('e.name LIKE ?')
-                params.append(pattern)
+                # Only '*' is a wildcard; LIKE's own '%' and '_' match literally.
+                escaped = (
+                    name_part.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                )
+                conditions.append("e.name LIKE ? ESCAPE '\\'")
+                params.append(escaped.replace('*', '%'))
             else:
                 conditions.append('e.name = ?')
                 params.append(name_part)
@@ -964,51 +967,77 @@ class KnowledgeGraph:
         logger.info("Relation query returned %d results", len(relations))
         return {'type': 'relation_query', 'results': relations, 'count': len(relations)}
 
-    def _query_path(self, query_str: str) -> Dict[str, Any]:
-        """Find path between two entities"""
+    def _query_path(
+        self, query_str: str, modifiers: Optional[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
+        """Find the shortest path between two entities.
+
+        Each endpoint matches entity names or ids under the same modifiers as
+        entity queries. A name shared by several entities yields the shortest
+        path over every candidate pair. Scope modifiers also bound traversal.
+        """
+        if modifiers is None:
+            modifiers = {}
+
         # Lifecycle commits can originate in another process/connection.
         # Do not traverse an obsolete in-memory projection after visibility changes.
         self.nx_graph = self._build_networkx()
-        # Parse path(source_name, target_name)
-        parts = query_str.replace('path:', '').strip().lstrip('(').rstrip(')').split(',')
-        source_name, target_name = parts[0].strip(), parts[1].strip()
 
-        # Find entity IDs
-        source_id = self._find_entity_id_by_name(source_name)
-        target_id = self._find_entity_id_by_name(target_name)
+        # Parse path:source,target (legacy path:(source,target) is accepted).
+        # Only a wrapping pair is stripped: names may end in ')'.
+        args = query_str[len('path:'):].strip()
+        if args.startswith('(') and args.endswith(')'):
+            args = args[1:-1]
+        source_name, _, target_name = args.partition(',')
+        source_name, target_name = source_name.strip(), target_name.strip()
 
-        if not source_id or not target_id:
+        mod_clauses, mod_params = self._build_where_clauses(modifiers, table_alias='e')
+        source_ids = self._find_entity_ids(source_name, mod_clauses, mod_params)
+        target_ids = self._find_entity_ids(target_name, mod_clauses, mod_params)
+
+        if not source_ids or not target_ids:
             return {'error': 'Entity not found', 'source': source_name, 'target': target_name}
 
         # Route around isolated nodes rather than filtering the result:
         # a path that merely passes through isolated content would still
-        # leak that the content exists.
+        # leak that the content exists. Out-of-scope nodes are skipped the
+        # same way so a scoped path never crosses into another project.
+        scope_filter = self._resolve_scope_filter(modifiers)
+        visible_scopes = None if scope_filter is None else set(scope_filter)
+        nodes = self.nx_graph.nodes
         graph = nx.subgraph_view(
             self.nx_graph,
-            filter_node=lambda n: not _is_isolated_channel(
-                self.nx_graph.nodes[n].get('source_channel')
-            ),
+            filter_node=lambda n: not _is_isolated_channel(nodes[n].get('source_channel'))
+            and (visible_scopes is None or nodes[n].get('scope_id') in visible_scopes),
         )
 
-        try:
-            path = nx.shortest_path(graph, source_id, target_id)
-            edges = []
-            for i in range(len(path) - 1):
-                edge_data = graph.get_edge_data(path[i], path[i+1])
-                edges.append({
-                    'from': path[i],
-                    'to': path[i+1],
-                    'relation': edge_data.get('relation_type', 'connected_to')
-                })
+        path: Optional[List[str]] = None
+        for target_id in target_ids:
+            try:
+                _, candidate = nx.multi_source_dijkstra(graph, source_ids, target_id)
+            except nx.NetworkXNoPath:
+                continue
+            if path is None or len(candidate) < len(path):
+                path = candidate
 
-            return {
-                'type': 'path',
-                'path': path,
-                'edges': edges,
-                'length': len(path) - 1
-            }
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
+        if path is None:
             return {'error': 'No path found', 'source': source_name, 'target': target_name}
+
+        edges = []
+        for i in range(len(path) - 1):
+            edge_data = graph.get_edge_data(path[i], path[i+1])
+            edges.append({
+                'from': path[i],
+                'to': path[i+1],
+                'relation': edge_data.get('relation_type', 'connected_to')
+            })
+
+        return {
+            'type': 'path',
+            'path': path,
+            'edges': edges,
+            'length': len(path) - 1
+        }
 
     def _query_search(
         self, query_str: str, modifiers: Optional[Dict[str, str]] = None
@@ -1078,14 +1107,18 @@ class KnowledgeGraph:
         logger.info("Search query '%s' returned %d results", term, len(entities))
         return {'type': 'search', 'term': term, 'results': entities, 'count': len(entities)}
 
-    def _find_entity_id_by_name(self, name: str) -> Optional[str]:
-        """Find entity ID by name (isolated channels are invisible here)"""
-        cursor = self.conn.cursor()
-        row = cursor.execute(
-            f'SELECT id FROM entities WHERE name = ? AND {_isolation_clause()}',
-            (name, *_ISOLATION_PARAMS),
-        ).fetchone()
-        return row['id'] if row else None
+    def _find_entity_ids(
+        self, name: str, where_clauses: List[str], where_params: List[Any]
+    ) -> List[str]:
+        """IDs of entities named ``name`` or with id ``name``, filtered by
+        ``_build_where_clauses`` output (so isolated channels stay invisible)."""
+        where = ' AND '.join(where_clauses)
+        rows = self.conn.cursor().execute(
+            f'SELECT e.id FROM entities e WHERE (e.name = ? OR e.id = ?) AND {where} '
+            'ORDER BY e.id',
+            (name, name, *where_params),
+        ).fetchall()
+        return [row['id'] for row in rows]
 
     def get_entity_history(self, entity_id: str) -> List[Dict[str, Any]]:
         """Get temporal history of an entity"""

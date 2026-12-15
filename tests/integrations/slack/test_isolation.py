@@ -158,8 +158,8 @@ def test_direct_accessors_exclude_isolated_entities(db_path):
     assert kg.get_entity("e-visible") is not None
     assert [e.name for e in kg.get_entities_by_type("note")] == ["visible"]
     assert [e.name for e in kg.get_active_entities()] == ["visible"]
-    assert kg._find_entity_id_by_name("secret") is None
-    assert kg._find_entity_id_by_name("visible") == "e-visible"
+    assert kg.query("path:secret,visible")["error"] == "Entity not found"
+    assert kg.query("path:visible,visible")["path"] == ["e-visible"]
     kg.close()
 
 

@@ -29,11 +29,11 @@ from mnemosyne import __version__
 QUERY_SYNTAX = """
 Query Syntax:
   search:TERM                      Fuzzy search across all entities
-  entity:TYPE[NAME]                Lookup entity by type and name (supports regex)
+  entity:TYPE[NAME]                Lookup entity by type and name (* wildcard)
   entity:TYPE[NAME]@session:SID    Scope query to a specific session
   entity:TYPE[NAME]@project:PID    Scope query to a specific project
   relation:TYPE                    List all relations of a given type
-  path:FROM,TO                     Find shortest path between two entities
+  path:FROM,TO                     Shortest path between two entities (name or id)
 
 Entity types: function, class, module, api, bug, feature, test, dependency,
               task, person, place, event, habit, preference, note,
@@ -43,7 +43,7 @@ Examples:
   mnemosyne graph query --stats
   mnemosyne graph query "search:authenticate"
   mnemosyne graph query "entity:function[parse_config]"
-  mnemosyne graph query "entity:function[.*]@session:impl-session"
+  mnemosyne graph query "entity:function[*]@session:impl-session"
   mnemosyne graph query "relation:calls"
   mnemosyne graph query "path:get_user,authenticate"
 

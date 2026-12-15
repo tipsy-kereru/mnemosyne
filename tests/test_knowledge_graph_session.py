@@ -412,6 +412,14 @@ class TestBackwardCompatibility:
         assert result['type'] == 'path'
         assert result['length'] == 1
 
+    def test_wildcard_treats_like_metacharacters_literally(self, kg):
+        for i, name in enumerate(('a_b', 'axb', 'p%q', 'pzq')):
+            kg.add_entity(Entity(id=f'lk{i}', type='task', name=name, properties={},
+                                 created_at='', updated_at=''))
+
+        assert [r['name'] for r in kg.query('entity:task[a_*]')['results']] == ['a_b']
+        assert [r['name'] for r in kg.query('entity:task[p%*]')['results']] == ['p%q']
+
     def test_add_entity_without_new_params(self, kg):
         """Old calling convention still works."""
         e = Entity(id='bc9', type='task', name='Old Style', properties={},
@@ -419,6 +427,75 @@ class TestBackwardCompatibility:
         result = kg.add_entity(e)
         assert result.scope_id is None
         assert result.source_channel == 'legacy'
+
+
+# -- Path Queries --
+
+
+def _add(kg, entity_id, name, scope=None):
+    kg.add_entity(Entity(id=entity_id, type='api', name=name, properties={},
+                         created_at='', updated_at=''),
+                  scope_id=scope.id if scope else None)
+
+
+def _link(kg, source_id, target_id):
+    kg.add_relation(Relation(id=f'{source_id}->{target_id}', source_id=source_id,
+                             target_id=target_id, relation_type='calls',
+                             properties={}, created_at=''))
+
+
+class TestPathQuery:
+    @pytest.fixture
+    def projects(self, kg):
+        return kg.create_scope('project', 'Alpha'), kg.create_scope('project', 'Beta')
+
+    def test_duplicate_name_in_other_project_does_not_hide_path(self, kg, projects):
+        alpha, beta = projects
+        # Beta's same-named entity sorts and inserts first.
+        _add(kg, 'a_beta_endpoint', 'POST /retry', beta)
+        _add(kg, 'z_alpha_caller', 'retryDocument', alpha)
+        _add(kg, 'z_alpha_endpoint', 'POST /retry', alpha)
+        _link(kg, 'z_alpha_caller', 'z_alpha_endpoint')
+
+        expected = ['z_alpha_caller', 'z_alpha_endpoint']
+        assert kg.query('path:retryDocument,POST /retry@project:Alpha')['path'] == expected
+        assert kg.query('path:retryDocument,POST /retry')['path'] == expected
+        assert kg.query('path:retryDocument,POST /retry@project:Beta')['error'] == (
+            'Entity not found'
+        )
+
+    def test_shortest_path_over_duplicate_names(self, kg):
+        _add(kg, 's', 'start')
+        _add(kg, 'm', 'middle')
+        _add(kg, 'far', 'goal')
+        _add(kg, 'near', 'goal')
+        _link(kg, 's', 'm')
+        _link(kg, 'm', 'far')
+        _link(kg, 's', 'near')
+
+        assert kg.query('path:start,goal')['path'] == ['s', 'near']
+
+    def test_scoped_path_does_not_cross_projects(self, kg, projects):
+        alpha, beta = projects
+        _add(kg, 'a1', 'from', alpha)
+        _add(kg, 'b1', 'bridge', beta)
+        _add(kg, 'a2', 'to', alpha)
+        _link(kg, 'a1', 'b1')
+        _link(kg, 'b1', 'a2')
+
+        assert kg.query('path:from,to@project:Alpha')['error'] == 'No path found'
+        assert kg.query('path:from,to')['path'] == ['a1', 'b1', 'a2']
+
+    def test_endpoints_by_id_and_names_ending_in_paren(self, kg):
+        _add(kg, 'ui_retry', 'retryDocument')
+        _add(kg, 'err_422', 'RETRY_NOT_PERMITTED (422)')
+        _link(kg, 'ui_retry', 'err_422')
+
+        assert kg.query('path:retryDocument,RETRY_NOT_PERMITTED (422)')['path'] == [
+            'ui_retry', 'err_422'
+        ]
+        assert kg.query('path:ui_retry,err_422')['length'] == 1
+        assert kg.query('path:(retryDocument,RETRY_NOT_PERMITTED (422))')['length'] == 1
 
 
 # -- Database Migration --

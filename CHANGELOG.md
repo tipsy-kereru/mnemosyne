@@ -5,6 +5,12 @@ All notable changes to the Mnemosyne Knowledge Graph project will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `graph query "path:FROM,TO"` honours `--project`, the auto-detected project and `@project:`/`@session:`/`@topic:` modifiers: endpoints are looked up and the path is traversed only inside the visible scopes, so a same-named entity in another project no longer turns a real path into `No path found`. When a name matches several entities, the shortest path over all of them is returned. `FROM`/`TO` may also be entity ids, and names ending in `)` (for example `RETRY_NOT_PERMITTED (422)`) are no longer cut short.
+- `entity:TYPE[NAME]` treats only `*` as a wildcard; `_` and `%` in `NAME` now match literally. The query help no longer claims regex support (`[.*]` never matched anything); use `[*]` or `[prefix*]`.
+
 ## [0.15.0] - 2026-12-12
 
 ### Added
