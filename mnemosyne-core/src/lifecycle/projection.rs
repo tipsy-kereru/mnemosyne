@@ -408,7 +408,7 @@ pub(super) fn track_retirements(db: &Db<'_>) -> WriteResult<()> {
 const PAIR: &str = "CREATE INDEX lifecycle_project_pair ON relations(source_id,substr(CAST(target_id AS BLOB),-12))";
 const WIDE_PAIR: &str = "CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)";
 
-fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
+fn needs_install(db: &Db<'_>) -> WriteResult<bool> {
     let installed: i64 = db.conn.prepare_cached(
         "SELECT count(*) FROM sqlite_master WHERE name IN (
             'lifecycle_projection_dirty','lifecycle_projection_blocked','lifecycle_projection_review',
@@ -419,14 +419,16 @@ fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
                  OR EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='lifecycle_project_retire'))"
     )?.query_row((), |row| row.get(0))?;
     match installed {
-        0 => {
-            db.batch(include_str!("projection.sql"))?;
-            db.batch(PAIR)?;
-            Ok(true)
-        }
+        0 => Ok(true),
         12 => Ok(false),
         _ => Err(invalid("incomplete projection schema")),
     }
+}
+
+fn install_projection(db: &Db<'_>) -> WriteResult<()> {
+    db.batch(include_str!("projection.sql"))?;
+    db.batch(PAIR)?;
+    compact_indexes(db, false)
 }
 
 // Rebuilding an existing full index scans all history. Reserve that for explicit migration.
@@ -434,7 +436,8 @@ pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
     let (wide_target, source_index, pair, wide_source): (bool, bool, Option<String>, bool) = db.conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_evidence_active'
             AND sql IN ('CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)',
-                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1')),
+                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1',
+                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1')),
          EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'
             AND sql='CREATE INDEX idx_relations_source ON relations(source_id)'),
          (SELECT sql FROM sqlite_master WHERE type='index' AND name='lifecycle_project_pair'),
@@ -448,7 +451,7 @@ pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
     if migrate && wide_target {
         db.batch(
             "DROP INDEX main.lifecycle_evidence_active;
-             CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1;",
+             CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-16)) WHERE active=1;",
         )?;
     }
     if migrate && wide_source {
@@ -545,12 +548,22 @@ pub(super) struct Initial<'a> {
     pub location: &'a str,
     pub entities: usize,
     pub relations: usize,
+    pub pages: rusqlite::Rows<'a>,
 }
 
 impl Initial<'_> {
-    fn publish(&self, db: &Db<'_>) -> WriteResult<()> {
+    fn publish(self, db: &Db<'_>, install: bool) -> WriteResult<()> {
         let timestamp = now();
-        let generation = db.generation()?;
+        // Finishing the source advanced the generation. Keep the updated gate
+        // resident across FTS and history, which do not probe it on every row.
+        let mut gate = db
+            .conn
+            .prepare_cached("SELECT generation FROM lifecycle_state WHERE id=1")?;
+        let mut cursor = gate.query(())?;
+        let generation: i64 = cursor
+            .next()?
+            .ok_or_else(|| invalid("missing lifecycle state"))?
+            .get(0)?;
         let at = timestamp.as_str();
         let merge_search = self.entities >= 1024 && has_fts(db)?;
         // The (source, revision, kind, target) key supplies the same history
@@ -589,6 +602,13 @@ impl Initial<'_> {
             false,
         );
         let defaults = encode(&defaults)?;
+        // Release all cursors before DDL. Build the empty pair index just
+        // before populating it, so its root doesn't spill during node writes.
+        drop(self.pages);
+        drop(cursor);
+        if install {
+            install_projection(db)?;
+        }
         // One statement maintains both endpoint indexes without repeated
         // statement journals or a tightly packed post-load index build.
         let edges = db.exec(
@@ -621,9 +641,9 @@ fn has_fts(db: &Db<'_>) -> WriteResult<bool> {
 }
 
 pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<bool> {
-    let installed = install_projection(db)?;
+    let install = needs_install(db)?;
     // Check the schema and pending work even when the edit itself changed no claims.
-    if !installed
+    if !install
         && !db.emit_delta
         && !db
             .conn
@@ -635,10 +655,7 @@ pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<
             .prepare_cached("SELECT 1 FROM lifecycle_projection_review")?
             .exists(())?);
     }
-    if installed {
-        compact_indexes(db, false)?;
-    }
-    let full = installed || prepare_projection(db)?;
+    let full = install || prepare_projection(db)?;
     let changes = db.all(if full {
         "SELECT target_kind,target_id,action,record_id,change_json FROM lifecycle_changes
          WHERE active=1 AND action IN ('archive','exclude','correct') ORDER BY generation,record_id"
@@ -659,10 +676,13 @@ pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<
             )?
             .exists(())?
         {
-            snapshot.publish(db)?;
+            snapshot.publish(db, install)?;
             invalidate(db)?;
             return Ok(false);
         }
+    }
+    if install {
+        install_projection(db)?;
     }
     let mut hidden = HashSet::new();
     let mut corrections: HashMap<Key, Vec<&Value>> = HashMap::new();
@@ -826,7 +846,14 @@ fn invalidate(db: &Db<'_>) -> WriteResult<()> {
             )?;
         }
     }
-    db.exec("DELETE FROM lifecycle_projection_dirty", ())?;
+    // An unconditional DELETE dirties even an empty root, forcing WAL replay.
+    if db
+        .conn
+        .prepare_cached("SELECT 1 FROM lifecycle_projection_dirty")?
+        .exists(())?
+    {
+        db.exec("DELETE FROM lifecycle_projection_dirty", ())?;
+    }
     Ok(())
 }
 

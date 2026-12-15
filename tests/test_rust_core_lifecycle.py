@@ -686,8 +686,10 @@ def test_relation_pair_suffix_collision_keeps_exact_edges_and_last_label(graph, 
 def test_active_target_suffix_collision_keeps_other_endpoint_visible(graph):
     left, right = "left:0123456789abcdef", "right:0123456789abcdef"
     nodes = [entity(left), entity(right), entity("task"), entity("unrelated")]
-    source(graph, token(), nodes, [relation("first", left), relation("second", right)])
+    # A relation can even share the hidden entity's full ID.
+    source(graph, token(), nodes, [relation("first", left), relation("second", right), relation(left, right)])
     hidden = change(graph, "exclude", left)
+    assert graph.get_relation(left).source_id == right
     assert graph.get_entity(left) is None and graph.get_relation("first") is None
     assert graph.get_entity(right).name == right
     assert graph.get_relation("second").source_id == right
@@ -720,7 +722,11 @@ def test_bulk_document_projection_preserves_escaped_provenance(graph, tmp_path):
     assert raw == json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-@pytest.mark.parametrize("old_target", ["(active,kind,target_id)", "(kind,target_id) WHERE active=1"])
+@pytest.mark.parametrize("old_target", [
+    "(active,kind,target_id)",
+    "(kind,target_id) WHERE active=1",
+    "(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1",
+])
 def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, old_target):
     source(graph, token("cold"), [entity("other")])
     source(graph, token(), [entity(status="priorword"), entity("task")], [relation(weight=1)])
@@ -752,8 +758,9 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, 
     assert conn.execute("PRAGMA schema_version").fetchone()[0] == before
     evidence = conn.execute("SELECT * FROM lifecycle_evidence ORDER BY rowid").fetchall()
     assert any(not row["active"] for row in evidence)
-    target_key = "SELECT name FROM pragma_index_info('lifecycle_evidence_active') ORDER BY seqno DESC LIMIT 1"
-    assert conn.execute(target_key).fetchone()[0] == "target_id"
+    target_key = "SELECT name FROM pragma_index_info('lifecycle_evidence_active') ORDER BY seqno"
+    previous = [row[0] for row in conn.execute(target_key)]
+    assert "kind" in previous
     conn.set_authorizer(lambda action, *args: sqlite3.SQLITE_DENY
                         if action == sqlite3.SQLITE_CREATE_INDEX else sqlite3.SQLITE_OK)
     try:
@@ -761,13 +768,13 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, 
             lifecycle._native.migrate_graph(conn)
     finally:
         conn.set_authorizer(None)
-    assert conn.execute(target_key).fetchone()[0] == "target_id"
+    assert [row[0] for row in conn.execute(target_key)] == previous
     pair_key = "SELECT name FROM pragma_index_info('lifecycle_project_pair') WHERE seqno=1"
     assert conn.execute(pair_key).fetchone()[0] == "target_id"
     active_key = "SELECT name FROM pragma_index_info('lifecycle_active_source')"
     assert conn.execute(active_key).fetchone()[0] == "source_id"
     assert lifecycle._native.migrate_graph(conn) is None
-    assert conn.execute(target_key).fetchone()[0] is None
+    assert [row[0] for row in conn.execute(target_key)] == [None]
     assert conn.execute(pair_key).fetchone()[0] is None
     assert conn.execute("SELECT partial FROM pragma_index_list('lifecycle_evidence') "
                         "WHERE name='lifecycle_evidence_active'").fetchone()[0] == 1

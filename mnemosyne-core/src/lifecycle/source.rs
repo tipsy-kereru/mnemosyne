@@ -508,37 +508,35 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         _ => ["entities", "relations"].map(|key| req[key].as_array().map_or(0, Vec::len)),
     };
     let [entities, relations] = counts;
+    let mut bootstrap;
+    let mut fresh = false;
     let initial = if local && rev == 1 && !delta && entities + relations >= 1024 {
+        // Hold the publication rows and the catalog leaves spanning the lifecycle
+        // tables, guards and schema tail. A spilled page rewritten by later DDL
+        // makes SQLite re-checksum every WAL frame after it. Seek by rowid so
+        // the cursors stay on the catalog, not an automatic covering index.
+        bootstrap = db.conn.prepare_cached(
+            "SELECT g.writing,s.applied_revision,v.revision,m.rowid,l.rowid,t.rowid
+             FROM lifecycle_state g CROSS JOIN lifecycle_sources s
+             CROSS JOIN lifecycle_versions v ON v.source_id=s.source_id AND v.revision=s.revision
+             CROSS JOIN sqlite_master m CROSS JOIN sqlite_master l CROSS JOIN sqlite_master t
+             WHERE g.id=1 AND s.source_id=? AND m.rowid=(SELECT max(rowid) FROM sqlite_master)
+             AND l.rowid=(SELECT rowid FROM sqlite_master WHERE name='lifecycle_state')
+             AND t.rowid=(SELECT rowid FROM sqlite_master WHERE name='lifecycle_guard_entities_insert')
+             AND NOT EXISTS (SELECT 1 FROM lifecycle_managed)
+             AND NOT EXISTS (SELECT 1 FROM entities) AND NOT EXISTS (SELECT 1 FROM relations)",
+        )?;
+        let mut pages = bootstrap.query((sid,))?;
+        fresh = pages.next()?.is_some();
         Some(projection::Initial {
             source: sid,
             location: text(&row, "location")?,
             entities,
             relations,
+            pages,
         })
     } else {
         None
-    };
-    // Keep this cursor on the gate, source, version and schema tail until the
-    // bulk writes finish. Spilling them before publication forces SQLite to
-    // recompute WAL checksums from the first overwritten frame onward.
-    let mut bootstrap;
-    let mut pages = if initial.is_some() {
-        bootstrap = db.conn.prepare_cached(
-            "SELECT g.writing,s.applied_revision,v.revision,m.rowid
-             FROM lifecycle_state g CROSS JOIN lifecycle_sources s
-             CROSS JOIN lifecycle_versions v ON v.source_id=s.source_id AND v.revision=s.revision
-             CROSS JOIN sqlite_master m
-             WHERE g.id=1 AND s.source_id=? AND m.rowid=(SELECT max(rowid) FROM sqlite_master)
-             AND NOT EXISTS (SELECT 1 FROM lifecycle_managed)
-             AND NOT EXISTS (SELECT 1 FROM entities) AND NOT EXISTS (SELECT 1 FROM relations)",
-        )?;
-        Some(bootstrap.query((sid,))?)
-    } else {
-        None
-    };
-    let fresh = match &mut pages {
-        Some(rows) => rows.next()?.is_some(),
-        None => false,
     };
     // Enroll while each validated ID is hot, before writing the sorted evidence.
     // Scanning the evidence index afterwards rereads spilled WAL pages.
@@ -684,7 +682,6 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             }
         }
     }
-    drop(pages);
     finish(
         db,
         sid,
