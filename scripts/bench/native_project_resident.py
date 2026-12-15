@@ -23,8 +23,22 @@ from scripts.smoke_native import watch  # noqa: E402
 
 if os.name == "nt":
     import ctypes
+    from ctypes import wintypes
 
     from native_project_cache import MemoryCounters, memory_info
+
+    # IO_COUNTERS contains three operation counts followed by three transfer counts.
+    IoCounters = ctypes.c_uint64 * 6
+    get_io = ctypes.WinDLL("kernel32", use_last_error=True).GetProcessIoCounters
+    get_io.argtypes = [wintypes.HANDLE, ctypes.POINTER(IoCounters)]
+    get_io.restype = wintypes.BOOL
+
+    def written_bytes(handle):
+        counters = IoCounters()
+        if not get_io(handle, ctypes.byref(counters)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return counters[4]
+
 
 DEBOUNCE_MS = 5
 REPEATS = 5
@@ -94,7 +108,7 @@ def manifest_hash(version, hashes, module):
 
 
 @contextmanager
-def pinned_wal(db):
+def pinned_wal(db, io):
     # Pin frame zero on the closed seed, before even the first startup write. A
     # checkpoint cannot recycle the WAL while this reader still needs the old DB.
     wal = Path(f"{db}-wal")
@@ -104,9 +118,15 @@ def pinned_wal(db):
         reader.execute("BEGIN")
         assert reader.execute("SELECT revision FROM lifecycle_sources").fetchone() == (1,)
         assert wal.stat().st_size == 0
+        io["page_bytes"] = reader.execute("PRAGMA page_size").fetchone()[0]
         yield wal
         reader.rollback()
+        io["wal_bytes"] = wal.stat().st_size
+        if os.name == "nt":
+            before = written_bytes(-1)  # GetCurrentProcess pseudo-handle
         assert reader.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        if os.name == "nt":
+            io["checkpoint_write_bytes"] = written_bytes(-1) - before
 
 
 def observation(conn, reply, wall, rss, wal_added):
@@ -230,9 +250,9 @@ def benchmark(engines, root, pairs):
     with closing(sqlite3.connect(seed)) as conn:
         (source,) = conn.execute(f"SELECT extractor_version,{IDENTITY} FROM lifecycle_sources")
     seed_version, identity = source[0], source[1:]
-    assert seed_version in (V2, V3) and identity[1] == scope, source
+    assert seed_version in (V2, V3, V4) and identity[1] == scope, source
     results, memory, reference, graphs = {}, {}, {}, {}
-    initialization, db_bytes = {}, {}
+    initialization, db_bytes, io = {}, {}, {}
     for mode, exe in engines.items():
         db = root / f"{mode}.db"
         shutil.copyfile(seed, db)
@@ -249,8 +269,9 @@ def benchmark(engines, root, pairs):
         # Both watchers start with the same two refreshed stamps relative to the seed.
         provider.write_bytes(ORIGINAL)
         worker.write_bytes(original_worker)
+        io[mode] = {}
         with (
-            pinned_wal(db) as wal,
+            pinned_wal(db, io[mode]) as wal,
             watch(command, root, env, include_process=True) as (messages, start, proc),
         ):
             end, ready = receive(messages, start + TIMEOUT * 10**9)
@@ -307,13 +328,24 @@ def benchmark(engines, root, pairs):
                     for case, path, data, impact in steps:
                         changed = int(case != "unchanged")
                         start_bytes = wal.stat().st_size
+                        if os.name == "nt":
+                            start_io = written_bytes(proc._handle)
                         reply, wall = save(messages, path, data, not changed)
+                        if os.name == "nt":
+                            transferred = written_bytes(proc._handle) - start_io
                         rss = rss_bytes(proc)
                         sample = observation(
                             conn, reply, wall, rss, wal.stat().st_size - start_bytes
                         )
+                        added = sample["wal_bytes_added"]
                         if changed:
-                            assert sample["wal_bytes_added"] > 0, (mode, trial, case)
+                            assert added > 0, (mode, trial, case)
+                        header = 32 if not start_bytes and added else 0
+                        frames, remainder = divmod(added - header, io[mode]["page_bytes"] + 24)
+                        assert not remainder, (mode, case, added)
+                        sample["wal_frames"] = frames
+                        if os.name == "nt":
+                            sample["watcher_write_bytes"] = transferred
                         stats = reply["stats"]
                         verify(stats, total, case, impact, changed)
                         revision += changed
@@ -331,7 +363,8 @@ def benchmark(engines, root, pairs):
                             assert version == first["extractor_version"], sample
                         if changed and sample["work_counters"] == "reported":
                             assert version == V4, sample
-                            hashed = total if revision == 2 else chunk_sizes[path.name]
+                            conversion = revision == 2 and seed_version != V4
+                            hashed = total if conversion else chunk_sizes[path.name]
                             assert sample["manifest_hashed_files"] == hashed, (case, sample)
                             if revision == 2 and seed_version == V2:
                                 assert sample["fact_writes"] in (0, 1), sample
@@ -339,6 +372,8 @@ def benchmark(engines, root, pairs):
                                 writes = int(case in ("rename", "restore", "rewire", "rewire_back"))
                                 assert sample["fact_writes"] == writes, (case, sample)
                         if trial == 0:
+                            if case == "rename":
+                                initialization[mode]["first_projection"] = sample
                             continue
                         row = results.setdefault(case, {}).setdefault(
                             mode, {"affected": stats["affected"]}
@@ -363,9 +398,12 @@ def benchmark(engines, root, pairs):
         "index_ms",
         "wall_ms",
         "wal_bytes_added",
+        "wal_frames",
         "manifest_hashed_files",
         "fact_writes",
     )
+    if os.name == "nt":
+        cycle_metrics += ("watcher_write_bytes",)
     warm_cycles = {}
     for mode in engines:
         warm_cycles[mode] = {
@@ -376,7 +414,7 @@ def benchmark(engines, root, pairs):
             for metric in cycle_metrics
         }
     summarize(warm_cycles, cycle_metrics)
-    if initialization["new"]["first_edit"]["extractor_version"] == V4:
+    if seed_version != V4 and initialization["new"]["first_edit"]["extractor_version"] == V4:
         old, new = warm_cycles["previous"], warm_cycles["new"]
         assert new["median_fact_writes"] < old["median_fact_writes"]
         if total > CHUNK:
@@ -392,6 +430,7 @@ def benchmark(engines, root, pairs):
         initialization=initialization,
         warm_cycles=warm_cycles,
         db_bytes=db_bytes,
+        io=io,
         memory=memory,
         results=results,
     )
@@ -416,8 +455,8 @@ if __name__ == "__main__":
                 repeats=REPEATS,
                 debounce_ms=DEBOUNCE_MS,
                 method="Sequential watchers (previous, new), same root and separate copies of one closed "
-                "v2 or v3 seed indexed by previous; provider and worker0 rewritten before each launch. Startup "
-                "(launch to ready) and first body edit (including any conversion) reported separately. "
+                "v2/v3/v4 seed indexed by previous; provider and worker0 rewritten before each launch. Startup, "
+                "first body edit and first projection (including index migration) reported separately. "
                 "One warmup cycle excluded from medians, then repeated identical saves, body "
                 "edits, export rename/restore, worker0 rewire to other, old provider edit excluding worker0 "
                 "and view0, and rewire back. Each cycle restores original bytes. Wall ms span write through "
@@ -426,6 +465,9 @@ if __name__ == "__main__":
                 "untimed. checkpoint_bytes is UTF-8 lifecycle_sources.checkpoint only. wal_bytes_added is "
                 "physical WAL file growth per save (including any WAL header), not disk I/O. An independent "
                 "reader pins the empty WAL before launch through all samples to prevent checkpoint rewind. "
+                "wal_frames counts SQLite page images excluding the file header. On Windows, "
+                "GetProcessIoCounters measures watcher writes per save (including stdout) and the reader's "
+                "final TRUNCATE checkpoint separately. OS transfer counts are not device-level writes. "
                 "db_bytes is the main DB after watcher exit and WAL checkpoint/TRUNCATE, without VACUUM. "
                 "Untimed checks at startup and every save compare source identity, revisions, graph, SQL, "
                 "evidence and checkpoint facts/edges; verify file hashes, available stamp lengths, fact "

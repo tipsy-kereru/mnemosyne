@@ -12,7 +12,9 @@ With `GRAPH_READ_FORMAT = 1`, `KnowledgeGraph` uses that handle for entity, rela
 
 Path queries expand the smaller directed frontier using SQLite indexes in one read snapshot. Visible parallel edges keep the first neighbor position and last visible label. Statistics count all visible relation rows but compute density from distinct directed pairs. These operations neither read nor rebuild the NetworkX cache. Compare public API latency and result digests with `python scripts/bench/graph_reads.py` in separate processes for each wheel.
 
-Projection formats 1–3 initialize tracking tables, indexes and triggers in the first projection transaction, including a full pass over existing data. Incremental projections merge **all sources** supporting the affected targets and reconsider incident and hidden edges. `replace` still takes a **complete source**, not a patch.
+Projection formats 1–3 initialize tracking tables, indexes and triggers in the first projection transaction, including a full pass over existing data. Incremental projections merge **all sources** supporting the affected targets. When an already visible node is known to stay visible, its incident edges need no work unless they changed independently. Hiding or restoring a node still rechecks dependent edges. `replace` still takes a **complete source**, not a patch.
+
+On existing databases the first projection rebuilds the standard evidence index to cover active rows only and removes the redundant source-only index covered by the relation endpoint pair. This can increase writes and lock duration once. Historical evidence and versions are retained. Property-only updates avoid rewriting indexes on names and endpoints while maintaining search, history and graph caches.
 
 Projection formats 2 and 3 switch to full projection when directly affected entity and relation keys (including removals) reach 90% of both the managed key count and the previous live graph row count. The probes stop at a limit proportional to the change size, before expanding incident edges. This is a conservative heuristic, not a universal crossover. Both paths share merge and history rules. Format 1 remains incremental.
 
@@ -174,7 +176,7 @@ V4 groups files in path order into 32-entry leaves of a SHA-256 tree. With a sta
 
 Files whose parsed structures and bindings match need only hash and stamp updates. A body-only edit still reports impact and advances the source revision, but skips relinking and rewriting those structures. Pending graph work still runs.
 
-`python scripts/bench/native_project_resident.py PREVIOUS_EXE NEW_EXE` starts both watchers from the same v2 or v3 seed. It separates startup and the first edit from warm saves, compares indexing and save-to-reply times, memory, manifest entries hashed, fact writes, source checkpoint bytes and WAL growth, and independently verifies each version's digest, graph, active evidence and impact at every step. Legacy manifest and fact counts are inferred from the old algorithm. A reader prevents WAL reuse during measurement; WAL growth is not physical disk I/O.
+`python scripts/bench/native_project_resident.py PREVIOUS_EXE NEW_EXE` starts both watchers from copies of the same v2, v3 or v4 seed. It separates startup, the first edit and first projection from warm saves, compares indexing and save-to-reply times, memory, manifest entries hashed, fact writes, source checkpoint bytes, WAL growth and frame count, and independently verifies each version's digest, graph, active evidence and impact at every step. Legacy manifest and fact counts are inferred from the old algorithm. A reader prevents WAL reuse. On Windows the benchmark reports watcher write transfers (including stdout) and final checkpoint writes separately. Neither OS transfer counts nor WAL growth measure device-level writes.
 
 ### Lifecycle Wiki
 

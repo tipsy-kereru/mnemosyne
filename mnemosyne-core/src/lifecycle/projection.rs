@@ -236,6 +236,29 @@ fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
     }
 }
 
+// Only migrate indexes created by these writers, inside the projection transaction.
+// Inactive evidence remains addressable by the source/revision primary key.
+fn compact_indexes(db: &Db<'_>) -> WriteResult<()> {
+    let (historical, redundant): (bool, bool) = db.conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_evidence_active'
+            AND sql='CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)'),
+         EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'
+            AND sql='CREATE INDEX idx_relations_source ON relations(source_id)')
+         AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_project_pair'
+            AND sql='CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)')"
+    )?.query_row((), |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if historical {
+        db.batch(
+            "DROP INDEX main.lifecycle_evidence_active;
+             CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1;",
+        )?;
+    }
+    if redundant {
+        db.batch("DROP INDEX main.idx_relations_source")?;
+    }
+    Ok(())
+}
+
 fn prepare_projection(db: &Db<'_>) -> WriteResult<bool> {
     // Drive each lookup from the small work set, not from all active evidence.
     db.exec(
@@ -265,14 +288,26 @@ fn prepare_projection(db: &Db<'_>) -> WriteResult<bool> {
         )?;
         return Ok(true);
     }
+    // A visible node with surviving, unhidden support cannot change edge visibility.
+    // Directly dirty edges stay queued, even when both endpoints pass this test.
     db.exec(
-        "INSERT OR IGNORE INTO lifecycle_projection_dirty
-         SELECT 'relation',r.id FROM lifecycle_projection_dirty d
-         CROSS JOIN relations r ON r.source_id=d.target_id WHERE d.kind='entity'
-         UNION ALL SELECT 'relation',r.id FROM lifecycle_projection_dirty d
-         CROSS JOIN relations r ON r.target_id=d.target_id WHERE d.kind='entity'
-         UNION ALL SELECT 'relation',b.relation_id FROM lifecycle_projection_dirty d
-         CROSS JOIN lifecycle_projection_blocked b ON b.endpoint=d.target_id WHERE d.kind='entity'",
+        "WITH endpoints AS (
+            SELECT d.target_id FROM lifecycle_projection_dirty d WHERE d.kind='entity' AND (
+                NOT EXISTS (SELECT 1 FROM entities WHERE id=d.target_id)
+                OR EXISTS (SELECT 1 FROM lifecycle_changes c
+                    WHERE c.target_kind='entity' AND c.target_id=d.target_id AND c.active=1
+                    AND c.action IN ('archive','exclude'))
+                OR NOT EXISTS (
+                    SELECT 1 FROM lifecycle_evidence e JOIN lifecycle_sources s USING(source_id)
+                    WHERE e.kind='entity' AND e.target_id=d.target_id AND e.active=1
+                    AND NOT EXISTS (SELECT 1 FROM lifecycle_changes c
+                        WHERE c.target_kind='source' AND c.target_id=e.source_id AND c.active=1
+                        AND c.action IN ('archive','exclude')))))
+         INSERT OR IGNORE INTO lifecycle_projection_dirty
+         SELECT 'relation',r.id FROM endpoints d CROSS JOIN relations r ON r.source_id=d.target_id
+         UNION ALL SELECT 'relation',r.id FROM endpoints d CROSS JOIN relations r ON r.target_id=d.target_id
+         UNION ALL SELECT 'relation',b.relation_id FROM endpoints d
+         CROSS JOIN lifecycle_projection_blocked b ON b.endpoint=d.target_id",
         (),
     )?;
     db.exec(
@@ -314,6 +349,7 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
             .prepare_cached("SELECT 1 FROM lifecycle_projection_review")?
             .exists(())?);
     }
+    compact_indexes(db)?;
     let full = installed || prepare_projection(db)?;
     let changes = db.all(if full {
         "SELECT target_kind,target_id,action,record_id,change_json FROM lifecycle_changes
@@ -468,17 +504,24 @@ fn changed<'a>(
     payload: &Value,
     generation: i64,
     timestamp: &'a str,
-) -> WriteResult<Option<(i64, &'a str)>> {
+) -> WriteResult<Option<(i64, &'a str, bool)>> {
     let Some(old) = old else {
-        return Ok(Some((generation, timestamp)));
+        return Ok(Some((generation, timestamp, false)));
     };
     let fields = payload
         .as_object()
         .ok_or_else(|| invalid("invalid projection"))?;
-    if fields.iter().all(|(key, value)| &old[key] == value) {
+    let properties_only = fields
+        .iter()
+        .all(|(key, value)| key == "properties" || &old[key] == value);
+    if properties_only && old["properties"] == payload["properties"] {
         return Ok(None);
     }
-    Ok(Some((next_version(old)?, column(old, "created_at")?)))
+    Ok(Some((
+        next_version(old)?,
+        column(old, "created_at")?,
+        properties_only,
+    )))
 }
 
 fn publish(
@@ -529,14 +572,22 @@ fn publish(
     let at = timestamp.as_str();
     let generation = db.generation()?;
     let mut entity_rows = Vec::new();
+    let mut entity_updates = Vec::new();
     let mut history = Vec::new();
     for &(id, ref data) in entities {
-        let Some((version, created)) = changed(old_nodes.remove(id), data, generation, at)? else {
+        let Some((version, created, properties_only)) =
+            changed(old_nodes.remove(id), data, generation, at)?
+        else {
             continue;
         };
         let kind = column(data, "type")?;
         let name = column(data, "name")?;
         let props = column(data, "properties")?;
+        history.push((id, kind, name, props, at, "projected", version));
+        if properties_only {
+            entity_updates.push((props, at, version, id));
+            continue;
+        }
         entity_rows.push((
             id,
             kind,
@@ -548,30 +599,40 @@ fn publish(
             data["scope_id"].as_str(),
             column(data, "source_channel")?,
         ));
-        history.push((id, kind, name, props, at, "projected", version));
     }
     let mut relation_rows = Vec::new();
+    let mut relation_updates = Vec::new();
     let mut pairs = Vec::new();
     for &(id, ref data) in relations {
         let old = old_edges.remove(id);
-        let Some((version, created)) = changed(old, data, generation, at)? else {
+        let Some((version, created, properties_only)) = changed(old, data, generation, at)? else {
             continue;
         };
-        if let Some(edge) = old.filter(|_| db.emit_delta && !full) {
-            if edge["source_id"] != data["source_id"] || edge["target_id"] != data["target_id"] {
-                pairs.push((
-                    "edge",
-                    column(edge, "source_id")?,
-                    column(edge, "target_id")?,
-                ));
+        let source = column(data, "source_id")?;
+        let target = column(data, "target_id")?;
+        let props = column(data, "properties")?;
+        if db.emit_delta && !full {
+            pairs.push(("edge", source, target));
+            if let Some(edge) = old {
+                if edge["source_id"] != source || edge["target_id"] != target {
+                    pairs.push((
+                        "edge",
+                        column(edge, "source_id")?,
+                        column(edge, "target_id")?,
+                    ));
+                }
             }
+        }
+        if properties_only {
+            relation_updates.push((props, version, id));
+            continue;
         }
         relation_rows.push((
             id,
-            column(data, "source_id")?,
-            column(data, "target_id")?,
+            source,
+            target,
             column(data, "relation_type")?,
-            column(data, "properties")?,
+            props,
             created,
             version,
             data["scope_id"].as_str(),
@@ -598,7 +659,7 @@ fn publish(
                 "INSERT OR IGNORE INTO temp.lifecycle_projection_delta VALUES (?,?,?)";
             db.execute_many(
                 DELTA,
-                entity_rows
+                history
                     .iter()
                     .map(|r| ("node", r.0, ""))
                     .chain(old_nodes.keys().map(|id| ("node", *id, "")))
@@ -611,7 +672,6 @@ fn publish(
                     column(edge, "target_id")?,
                 ));
             }
-            pairs.extend(relation_rows.iter().map(|r| ("edge", r.1, r.2)));
             db.execute_many(DELTA, pairs)?;
         }
     }
@@ -647,7 +707,16 @@ fn publish(
          scope_id=excluded.scope_id,source_channel=excluded.source_channel,content_hash=NULL",
         entity_rows,
     )?;
+    // Naming unchanged indexed columns in SET still makes SQLite maintain their B-trees.
+    db.many(
+        "UPDATE entities SET properties=?,updated_at=?,version=?,content_hash=NULL WHERE id=?",
+        entity_updates,
+    )?;
     db.many(HISTORY, history)?;
+    db.many(
+        "UPDATE relations SET properties=?,version=? WHERE id=?",
+        relation_updates,
+    )?;
     db.many(
         "INSERT INTO relations (id,source_id,target_id,relation_type,properties,created_at,version,scope_id,source_channel)
          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET properties=excluded.properties,version=excluded.version,

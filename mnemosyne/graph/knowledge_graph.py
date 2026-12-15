@@ -217,7 +217,12 @@ class KnowledgeGraph:
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_relations_type ON relations(relation_type)')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source_id)')
+        # The projection's (source_id, target_id) index also covers outgoing edges.
+        if not cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='lifecycle_project_pair' "
+            "AND tbl_name='relations'"
+        ).fetchone():
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target_id)')
 
         self.conn.commit()

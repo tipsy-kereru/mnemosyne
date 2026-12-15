@@ -562,6 +562,63 @@ def test_incremental_review_is_global_but_does_not_rewrite_unrelated_claims(grap
     assert graph.conn.execute("SELECT count(*) FROM lifecycle_sources WHERE state='review'").fetchone()[0] == 0
 
 
+def test_shared_endpoint_loses_last_visible_source_then_recovers_legacy_edges(graph):
+    source(graph, token("a"), [entity()])
+    source(graph, token("b"), [entity()])
+    source(graph, token("neighbors"), [entity("left"), entity("right")])
+    graph.add_relation(Relation("in", "left", "project", "uses", {}, ""))
+    graph.add_relation(Relation("out", "project", "right", "uses", {}, ""))
+    assert graph.nx_graph.has_edge("left", "project")
+    hidden = change(graph, "archive", "a", kind="source")
+    source(graph, token("b", 2), [entity(status="current")])
+    assert graph.nx_graph.nodes["project"]["properties"]["status"] == "current"
+    assert graph.query("path:left,right")["path"] == ["left", "project", "right"]
+
+    # The archived source still has active evidence, but cannot keep the endpoint visible.
+    source(graph, token("b", 3), [])
+    assert "project" not in graph.nx_graph
+    assert not graph.conn.execute("SELECT id FROM relations").fetchall()
+    change(graph, "restore", "a", kind="source", record_id=hidden["record_id"])
+    assert set(graph.nx_graph.edges) == {("left", "project"), ("project", "right")}
+    assert graph.get_relation("out").relation_type == "uses"
+
+
+def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
+    source(graph, token("cold"), [entity("other")])
+    source(graph, token(), [entity(status="priorword"), entity("task")], [relation(weight=1)])
+    conn = graph.conn
+    conn.executescript("""
+        DROP INDEX lifecycle_evidence_active;
+        CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id);
+        CREATE INDEX idx_relations_source ON relations(source_id);
+        CREATE TEMP TRIGGER reject_job BEFORE INSERT ON lifecycle_jobs
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;
+    """)
+    old_edge = graph.get_relation("depends")
+    t = token(revision=2)
+    observe(graph, t)
+    before = conn.execute("PRAGMA schema_version").fetchone()[0]
+    nodes, edges = [entity(status="currentword"), entity("task")], [relation(weight=2)]
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        replace(graph, t, nodes, edges)
+    assert conn.execute("PRAGMA schema_version").fetchone()[0] == before
+    assert graph.get_relation("depends").properties["weight"] == 1
+    conn.execute("DROP TRIGGER reject_job")
+    assert graph.nx_graph["project"]["task"]["properties"]["weight"] == 1
+    replace(graph, t, nodes, edges)
+    assert graph.nx_graph["project"]["task"]["properties"]["weight"] == 2
+    edge = graph.get_relation("depends")
+    assert edge.version == old_edge.version + 1 and edge.created_at == old_edge.created_at
+    assert graph.query("search:currentword")["count"] == 1
+    assert not graph.query("search:priorword")["count"]
+    assert [row["properties"]["status"] for row in graph.get_entity_history("project")] == [
+        "currentword", "priorword",
+    ]
+    with closing(KnowledgeGraph(str(graph.db_path))) as reopened:
+        assert reopened.query("path:project,task")["path"] == ["project", "task"]
+        assert reopened.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
 def test_rewire_parallel_edges_and_recover_hidden_legacy_edges(graph):
     nodes = [entity(), entity("task"), entity("next")]
     source(graph, token(), nodes, [relation("first", weight=1), relation("second", weight=2)])

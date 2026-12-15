@@ -21,14 +21,18 @@ from mnemosyne.graph import lifecycle
 from mnemosyne.graph.knowledge_graph import KnowledgeGraph
 
 
-def replace(store, name, revision, count):
+def replace(store, name, revision, count, *, hub=False):
     token = dict(source_id=name, revision=revision, source_version=str(revision),
                  content_hash=str(revision), extractor_version="1", ontology_version="1")
     store.apply(dict(action="observe", kind="test", source_channel="test",
                      location=f"app://{name}", **token))
     nodes = [{"id": f"{name}:{i}", "type": "test", "name": f"노드 {i}"} for i in range(count)]
-    nodes[0]["properties"] = {"value": revision}
-    edges = [{"id": f"{name}:e{i}", "source_id": nodes[i]["id"], "target_id": nodes[i+1]["id"],
+    if hub:
+        # A second source will update this node without owning any of its edges.
+        nodes[0]["id"] = "hot:0"
+    else:
+        nodes[0]["properties"] = {"value": revision}
+    edges = [{"id": f"{name}:e{i}", "source_id": nodes[0 if hub else i]["id"], "target_id": nodes[i+1]["id"],
               "relation_type": "next"} for i in range(count - 1)]
     request = dict(action="replace", job_id=f"{name}:{revision}", complete=True,
                    checkpoint={"cursor": revision}, entities=nodes, relations=edges, **token)
@@ -39,11 +43,14 @@ def replace(store, name, revision, count):
     return elapsed
 
 
-def measure(path, total, touched):
+def measure(path, total, touched, *, hub=False):
     with closing(KnowledgeGraph(str(path))) as kg:
         store = lifecycle.LifecycleStore(kg)
         _ = kg.nx_graph  # Include cache maintenance in the measured writes.
-        if total > touched:
+        if hub:
+            assert touched == 1
+            replace(store, "cold", 1, total, hub=True)
+        elif total > touched:
             replace(store, "cold", 1, total - touched)
         replace(store, "hot", 1, touched)
         samples = []
@@ -57,7 +64,9 @@ def measure(path, total, touched):
         assert len(paths) == 1, paths
         assert kg.nx_graph.nodes["hot:0"]["properties"]["value"] == 11
         assert len(kg.nx_graph) == total
-        assert kg.nx_graph.number_of_edges() == total - 1 - (total > touched)
+        assert kg.nx_graph.number_of_edges() == total - 1 - (total > touched and not hub)
+        if hub:
+            assert kg.nx_graph.out_degree("hot:0") == total - 1
         assert kg.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         digest = hashlib.sha256()
         for table, columns, order in (
@@ -82,5 +91,6 @@ if __name__ == "__main__":
         results = {f"{touched}/{total}": measure(Path(root) / f"{total}-{touched}.db", total, touched)
                    for total, touched in ((500, 10), (100, 10), (100, 50), (100, 75),
                                           (100, 85), (100, 90), (100, 95), (100, 100))}
+        results["hub-256"] = measure(Path(root) / "hub.db", 257, 1, hub=True)
     print(json.dumps(dict(mode=mode, python=platform.python_version(), sqlite=sqlite3.sqlite_version,
                           results=results)))
