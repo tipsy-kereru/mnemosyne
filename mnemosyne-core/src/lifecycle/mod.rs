@@ -99,7 +99,9 @@ fn sha256(s: &str) -> String {
 }
 
 fn digest(value: &Value) -> WriteResult<String> {
-    Ok(sha256(&encode(value)?))
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, value).map_err(|e| invalid(e.to_string()))?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 // JSON comparisons in the existing store follow Python numeric equality, including
@@ -221,20 +223,20 @@ impl Db<'_> {
             return Err(invalid("request must be an object"));
         }
         self.transaction(true, || {
-            self.apply(request, canonical, source::Replacement::Full)
+            self.apply(request, || sha256(canonical), source::Replacement::Full)
         })
     }
 
     fn apply(
         &self,
         req: &Value,
-        canonical: &str,
+        request_hash: impl FnOnce() -> String,
         mode: source::Replacement,
     ) -> WriteResult<String> {
         let action = text(req, "action")?;
         let job = if matches!(action, "replace" | "delete" | "execute") {
             let id = text(req, "job_id")?;
-            let hash = sha256(canonical);
+            let hash = request_hash();
             if let Some(row) = self.one(
                 "SELECT request_digest,result FROM lifecycle_jobs WHERE job_id=?",
                 (id,),

@@ -244,7 +244,9 @@ def test_project_aliases_cycles_provider_deletion_and_retry(graph, tmp_path):
     row = graph.conn.execute("SELECT revision,checkpoint FROM lifecycle_sources").fetchone()
     assert row[0] == 1 and "hidden_" not in row[1]
     assert "files" not in json.loads(row[1])
-    cache_sql = "SELECT path,stamp,content_hash,facts FROM lifecycle_project_files ORDER BY path"
+    cache_sql = """SELECT path,stamp,content_hash,COALESCE(NULLIF(f.facts,''),p.facts)
+                   FROM lifecycle_project_files f LEFT JOIN lifecycle_project_facts p
+                   USING(source_id,path) ORDER BY path"""
     cached = graph.conn.execute(cache_sql).fetchall()
     assert len(cached) == 5 and all("hidden_" not in r[3] for r in cached)
     assert not graph.conn.execute(
@@ -439,6 +441,83 @@ def test_project_checkpoint_damage_recovered_without_edits(graph, tmp_path, dama
     assert _project_checkpoint(graph.conn) == clean
     assert calls(graph) == {("use", "function", "run", "provider.py")}
     assert project(graph, tmp_path)["parsed_files"] == 0
+
+
+def test_project_large_legacy_parse_moves_once_and_recovers(graph, tmp_path):
+    register(graph, tmp_path)
+    path = tmp_path / "lib.py"
+    body = b"".join(f"def f{i}(): return 'hidden_text'\n".encode() for i in range(80))
+    path.write_bytes(body)
+    (tmp_path / "use.py").write_bytes(b"from lib import f0\ndef use(): f0()\n")
+    project(graph, tmp_path)
+    conn = graph.conn
+    external = "SELECT facts FROM lifecycle_project_facts WHERE path='lib.py'"
+    inline = "SELECT facts FROM lifecycle_project_files WHERE path='lib.py'"
+    facts = conn.execute(external).fetchone()[0]
+    assert "hidden_text" not in facts and not conn.execute(inline).fetchone()[0]
+    # Recreate an inline v4 checkpoint without the side table or its triggers.
+    conn.execute("UPDATE lifecycle_project_files SET facts=? WHERE path='lib.py'", (facts,))
+    conn.executescript("""
+        DROP TRIGGER lifecycle_facts_inline;
+        DROP TRIGGER lifecycle_facts_delete;
+        DROP TABLE lifecycle_project_facts;
+        CREATE TRIGGER interrupt BEFORE INSERT ON lifecycle_jobs
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;
+    """)
+    assert project(graph, tmp_path)["parsed_files"] == 0
+    path.write_bytes(body + b"# edit\n")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        project(graph, tmp_path)
+    assert conn.execute(inline).fetchone()[0] == facts
+    assert not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='lifecycle_project_facts'"
+    ).fetchone()
+    conn.execute("DROP TRIGGER interrupt")
+    assert project(graph, tmp_path)["fact_writes"] == 0
+    assert conn.execute(external).fetchone()[0] == facts
+    conn.executescript("""
+        CREATE TRIGGER no_rewrite BEFORE INSERT ON lifecycle_project_facts
+        BEGIN SELECT RAISE(ABORT,'rewriting unchanged facts'); END;
+    """)
+    path.write_bytes(body)
+    assert project(graph, tmp_path)["fact_writes"] == 0
+    conn.executescript("""
+        DROP TRIGGER no_rewrite;
+        DELETE FROM lifecycle_project_facts WHERE path='lib.py';
+    """)
+    path.write_bytes(body + b"# recover\n")
+    assert project(graph, tmp_path)["parsed_files"] == 2
+    assert conn.execute(external).fetchone()[0] == facts
+    assert calls(graph) == {("use", "function", "f0", "lib.py")}
+    path.write_bytes(b"def f0(): pass\n")
+    project(graph, tmp_path)
+    assert conn.execute(inline).fetchone()[0] and not conn.execute(external).fetchone()
+    path.write_bytes(body)
+    project(graph, tmp_path)
+    path.unlink()
+    assert project(graph, tmp_path)["removed"] == 1
+    assert not conn.execute(external).fetchone()
+    assert calls(graph) == {("use", "call_target", "f0", None)}
+
+
+def test_bulk_project_restores_page_cache_after_rollback(graph, tmp_path):
+    register(graph, tmp_path)
+    (tmp_path / "bulk.py").write_bytes(
+        b"".join(f"def f{i}(): pass\n".encode() for i in range(2100))
+    )
+    conn = graph.conn
+    conn.executescript("""
+        PRAGMA cache_size=-2000;
+        CREATE TRIGGER interrupt BEFORE INSERT ON lifecycle_sources
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        project(graph, tmp_path)
+    assert conn.execute("PRAGMA cache_size").fetchone()[0] == -2000
+    assert not conn.execute("SELECT 1 FROM lifecycle_sources").fetchone()
+    conn.executescript("DROP TRIGGER interrupt; PRAGMA cache_size=-8192;")
+    assert project(graph, tmp_path)["entities"] >= 2100
+    assert conn.execute("PRAGMA cache_size").fetchone()[0] == -8192
 
 
 def test_project_cache_damage_rebuilds_from_disk_and_rolls_back(graph, tmp_path):

@@ -177,6 +177,11 @@ def checkpoint_state(conn, version, stats, identity, revision, expected):
         (identity[0],),
     ):
         length, expected_hash = expected[path]
+        if not facts:
+            ((facts,),) = conn.execute(
+                "SELECT facts FROM lifecycle_project_facts WHERE source_id=? AND path=?",
+                (identity[0], path),
+            )
         assert file_hash == expected_hash and sha256(facts.encode()).hexdigest() == digest, path
         if stamp is not None:
             assert int(stamp.split(":", 4)[3]) == length, (path, stamp, length)
@@ -456,7 +461,7 @@ if __name__ == "__main__":
                 debounce_ms=DEBOUNCE_MS,
                 method="Sequential watchers (previous, new), same root and separate copies of one closed "
                 "v2/v3/v4 seed indexed by previous; provider and worker0 rewritten before each launch. Startup, "
-                "first body edit and first projection (including index migration) reported separately. "
+                "first body edit and first projection (including any automatic migration) reported separately. "
                 "One warmup cycle excluded from medians, then repeated identical saves, body "
                 "edits, export rename/restore, worker0 rewire to other, old provider edit excluding worker0 "
                 "and view0, and rewire back. Each cycle restores original bytes. Wall ms span write through "

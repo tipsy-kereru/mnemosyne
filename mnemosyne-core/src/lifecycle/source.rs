@@ -204,9 +204,11 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         let retired = req["retired"]
             .as_array()
             .ok_or_else(|| invalid("missing project retirements"))?;
+        // Unary + excludes the source-only index from both target probes. A project can
+        // have millions of active rows for a single source; both operands are text.
         if !retired.is_empty() {
             let mut deactivate = db.conn.prepare_cached(
-                "UPDATE lifecycle_evidence SET active=0 WHERE active=1 AND kind=? AND target_id=? AND source_id=?",
+                "UPDATE lifecycle_evidence SET active=0 WHERE active=1 AND kind=? AND target_id=? AND +source_id=?",
             )?;
             for key in retired {
                 if deactivate.execute((key[0].as_str(), key[1].as_str(), sid))? != 1 {
@@ -217,7 +219,7 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
     }
     let retained = |kind: &str, id: &str| -> WriteResult<bool> {
         Ok(delta && db.conn.prepare_cached(
-            "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=? AND target_id=? AND source_id=?",
+            "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=? AND target_id=? AND +source_id=?",
         )?.exists((kind,id,sid))?)
     };
     let mut entity_ids = HashSet::new();

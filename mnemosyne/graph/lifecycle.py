@@ -122,7 +122,7 @@ def init_lifecycle_schema(conn, db_path):
             conn.execute("""CREATE TABLE lifecycle_versions (
                 source_id TEXT NOT NULL, revision INTEGER NOT NULL, token TEXT NOT NULL,
                 state TEXT NOT NULL, observed_at TEXT NOT NULL, applied_at TEXT, note_text TEXT,
-                PRIMARY KEY(source_id, revision))""")
+                PRIMARY KEY(source_id, revision)) WITHOUT ROWID""")
             conn.execute("""CREATE TABLE lifecycle_evidence (
                 source_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
                 target_id TEXT NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL,
@@ -132,7 +132,7 @@ def init_lifecycle_schema(conn, db_path):
             )
             conn.execute("""CREATE TABLE lifecycle_managed (
                 kind TEXT NOT NULL, target_id TEXT NOT NULL, scope_id TEXT,
-                PRIMARY KEY(kind,target_id))""")
+                PRIMARY KEY(kind,target_id)) WITHOUT ROWID""")
             conn.execute("""CREATE TABLE lifecycle_legacy (
                 kind TEXT NOT NULL, target_id TEXT NOT NULL, payload TEXT NOT NULL,
                 PRIMARY KEY(kind,target_id))""")
@@ -146,7 +146,7 @@ def init_lifecycle_schema(conn, db_path):
                 generation INTEGER NOT NULL, created_at TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE lifecycle_jobs (
                 job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
-                completed_at TEXT NOT NULL)""")
+                completed_at TEXT NOT NULL) WITHOUT ROWID""")
             conn.execute("""CREATE TABLE lifecycle_reviews (
                 record_id TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
                 detail TEXT NOT NULL, PRIMARY KEY(record_id,source_id,revision))""")

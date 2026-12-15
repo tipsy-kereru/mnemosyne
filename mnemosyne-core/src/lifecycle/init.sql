@@ -11,7 +11,7 @@ CREATE TABLE lifecycle_sources (
 CREATE TABLE lifecycle_versions (
     source_id TEXT NOT NULL, revision INTEGER NOT NULL, token TEXT NOT NULL,
     state TEXT NOT NULL, observed_at TEXT NOT NULL, applied_at TEXT, note_text TEXT,
-    PRIMARY KEY(source_id, revision));
+    PRIMARY KEY(source_id, revision)) WITHOUT ROWID;
 
 CREATE TABLE lifecycle_evidence (
     source_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -22,7 +22,7 @@ CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHE
 
 CREATE TABLE lifecycle_managed (
     kind TEXT NOT NULL, target_id TEXT NOT NULL, scope_id TEXT,
-    PRIMARY KEY(kind,target_id));
+    PRIMARY KEY(kind,target_id)) WITHOUT ROWID;
 
 CREATE TABLE lifecycle_legacy (
     kind TEXT NOT NULL, target_id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -40,7 +40,7 @@ CREATE TABLE lifecycle_changes (
 
 CREATE TABLE lifecycle_jobs (
     job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
-    completed_at TEXT NOT NULL);
+    completed_at TEXT NOT NULL) WITHOUT ROWID;
 
 CREATE TABLE lifecycle_reviews (
     record_id TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,

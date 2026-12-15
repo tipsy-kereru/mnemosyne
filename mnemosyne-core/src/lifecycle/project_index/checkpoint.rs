@@ -2,6 +2,9 @@
 use super::*;
 use std::ops::Bound::{Included, Unbounded};
 
+// Leave room for the key, hashes and stamp below a 4 KiB index page's local payload limit.
+const INLINE_BYTES: usize = 640;
+
 #[derive(Deserialize)]
 struct Header {
     go_module: Option<String>,
@@ -149,8 +152,31 @@ impl Db<'_> {
                 stamp TEXT, dependencies TEXT, digest TEXT NOT NULL, facts TEXT NOT NULL,
                 PRIMARY KEY(source_id,path)) WITHOUT ROWID",
             )?;
+        }
+        if reset || !crate::graph_common::table_exists(self.conn, "lifecycle_project_facts")? {
+            // Empty text is not a valid serialized parse. Older writers rebuild on a digest miss.
+            self.batch(
+                "CREATE TABLE IF NOT EXISTS lifecycle_project_facts (
+                    source_id TEXT NOT NULL, path TEXT NOT NULL, facts TEXT NOT NULL,
+                    PRIMARY KEY(source_id,path));
+                 CREATE TRIGGER IF NOT EXISTS lifecycle_facts_delete AFTER DELETE ON lifecycle_project_files
+                 WHEN OLD.facts='' BEGIN
+                    DELETE FROM lifecycle_project_facts WHERE source_id=OLD.source_id AND path=OLD.path;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS lifecycle_facts_inline AFTER UPDATE OF facts ON lifecycle_project_files
+                 WHEN OLD.facts='' AND NEW.facts<>'' BEGIN
+                    DELETE FROM lifecycle_project_facts WHERE source_id=OLD.source_id AND path=OLD.path;
+                 END;",
+            )?;
+        }
+        if reset {
             self.exec(
                 "DELETE FROM lifecycle_project_files WHERE source_id=?",
+                [sid],
+            )?;
+            // The metadata table itself may have been lost.
+            self.exec(
+                "DELETE FROM lifecycle_project_facts WHERE source_id=?",
                 [sid],
             )?;
         } else {
@@ -197,13 +223,21 @@ impl Db<'_> {
         let mut store = |path: &String| -> WriteResult<()> {
             let facts =
                 serde_json::to_string(&cache.files[path]).map_err(|e| invalid(e.to_string()))?;
+            let external = facts.len() > INLINE_BYTES;
+            if external {
+                self.write_one(
+                    "INSERT INTO lifecycle_project_facts VALUES (?,?,?)
+                     ON CONFLICT(source_id,path) DO UPDATE SET facts=excluded.facts",
+                    (sid, path, &facts),
+                )?;
+            }
             if stmt.execute((
                 sid,
                 path,
                 &cache.manifest.hashes[path],
                 &stamps[path],
                 sha256(&facts),
-                facts,
+                if external { "" } else { &facts },
                 dependencies(path)?,
             ))? != 1
             {
@@ -219,9 +253,27 @@ impl Db<'_> {
                 if edit.write_facts {
                     store(&edit.path)?;
                 } else {
+                    // Move a legacy overflow payload only when this file is first edited.
+                    let moved = self.exec(
+                        "INSERT INTO lifecycle_project_facts
+                         SELECT source_id,path,facts FROM lifecycle_project_files
+                         WHERE source_id=? AND path=? AND length(CAST(facts AS BLOB))>?
+                         ON CONFLICT(source_id,path) DO UPDATE SET facts=excluded.facts",
+                        (sid, &edit.path, INLINE_BYTES),
+                    )?;
+                    let sql = if moved == 1 {
+                        "UPDATE lifecycle_project_files SET content_hash=?,stamp=?,facts='' WHERE source_id=? AND path=?"
+                    } else {
+                        "UPDATE lifecycle_project_files SET content_hash=?,stamp=? WHERE source_id=? AND path=?"
+                    };
                     self.write_one(
-                        "UPDATE lifecycle_project_files SET content_hash=?,stamp=? WHERE source_id=? AND path=?",
-                        (&cache.manifest.hashes[&edit.path], &stamps[&edit.path], sid, &edit.path),
+                        sql,
+                        (
+                            &cache.manifest.hashes[&edit.path],
+                            &stamps[&edit.path],
+                            sid,
+                            &edit.path,
+                        ),
                     )?;
                 }
             }

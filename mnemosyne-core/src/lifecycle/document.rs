@@ -197,8 +197,23 @@ impl Db<'_> {
         req: &Value,
         validate: impl FnOnce() -> WriteResult<()>,
     ) -> WriteResult<()> {
-        let canonical_request = encode(req)?;
-        self.transaction(true, || {
+        let request_hash = digest(req)?;
+        // Random B-tree inserts otherwise spill the same dirty pages many times per bulk commit.
+        let claims = ["entities", "relations"]
+            .iter()
+            .filter_map(|&key| req[key].as_array())
+            .map(Vec::len)
+            .sum::<usize>();
+        let cache_kib = (claims / 2).min(128 * 1024) as i64;
+        let bulk = cache_kib > 2000
+            && self
+                .conn
+                .query_row("PRAGMA main.cache_size", (), |r| r.get::<_, i64>(0))?
+                == -2000;
+        if bulk {
+            self.conn.pragma_update(None, "cache_size", -cache_kib)?;
+        }
+        let result = self.transaction(true, || {
             self.document_scope(req["scope_id"].as_str())?;
             validate()?;
             if source::observe(self, req)?["status"] != "observed" {
@@ -210,11 +225,15 @@ impl Db<'_> {
             } else {
                 source::Replacement::Full
             };
-            if parse(&self.apply(req, &canonical_request, mode)?)?["status"] == "duplicate" {
+            if parse(&self.apply(req, || request_hash, mode)?)?["status"] == "duplicate" {
                 return Err(invalid("document job already exists"));
             }
             Ok(())
-        })
+        });
+        if bulk {
+            self.conn.pragma_update(None, "cache_size", -2000)?;
+        }
+        result
     }
 
     pub(super) fn index_documents(

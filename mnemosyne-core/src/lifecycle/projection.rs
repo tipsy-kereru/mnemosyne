@@ -24,11 +24,11 @@ struct Reviews<'a> {
 
 fn merge<'a>(
     (kind, id): Key<'a>,
-    items: &[&'a Value],
+    items: &[(&'a Value, Value)],
     corrections: &[&'a Value],
     reviews: &mut Reviews<'a>,
 ) -> WriteResult<Value> {
-    let first = items[0];
+    let (first, payload) = &items[0];
     let fields: &[&str] = if kind == "entity" {
         &["type", "name"]
     } else {
@@ -39,15 +39,14 @@ fn merge<'a>(
         "source_channel": first["source_channel"],
     });
     for &field in fields {
-        result[field] = first["payload"][field].clone();
+        result[field] = payload[field].clone();
     }
 
     let mut properties = json!({});
     let mut conflicts: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut evidence = Vec::with_capacity(items.len());
     let mut locations = BTreeSet::new();
-    for &meta in items {
-        let item = &meta["payload"];
+    for &(meta, ref item) in items {
         for &field in fields {
             if item[field] != result[field] {
                 return Err(invalid(format!(
@@ -95,7 +94,7 @@ fn merge<'a>(
     let mut review = !conflicts.is_empty();
     if review {
         properties["conflicts"] = json!(conflicts);
-        for &meta in items {
+        for &(meta, _) in items {
             if revision(meta)? != 0 {
                 reviews
                     .sources
@@ -109,8 +108,8 @@ fn merge<'a>(
         let record_id = column(correction, "record_id")?;
         let change = parse(column(correction, "change_json")?)?;
         let prop = text(&change, "property")?;
-        for &meta in items {
-            let Some(value) = meta["payload"]["properties"].get(prop) else {
+        for &(meta, ref item) in items {
+            let Some(value) = item["properties"].get(prop) else {
                 continue;
             };
             if same(value, &change["value"]) {
@@ -236,9 +235,8 @@ fn install_projection(db: &Db<'_>) -> WriteResult<bool> {
     }
 }
 
-// Only migrate indexes created by these writers, inside the projection transaction.
-// Inactive evidence remains addressable by the source/revision primary key.
-fn compact_indexes(db: &Db<'_>) -> WriteResult<()> {
+// Rebuilding an existing full index scans all history. Reserve that for explicit migration.
+pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
     let (historical, redundant): (bool, bool) = db.conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_evidence_active'
             AND sql='CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)'),
@@ -247,7 +245,7 @@ fn compact_indexes(db: &Db<'_>) -> WriteResult<()> {
          AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_project_pair'
             AND sql='CREATE INDEX lifecycle_project_pair ON relations(source_id,target_id)')"
     )?.query_row((), |row| Ok((row.get(0)?, row.get(1)?)))?;
-    if historical {
+    if migrate && historical {
         db.batch(
             "DROP INDEX main.lifecycle_evidence_active;
              CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1;",
@@ -349,7 +347,9 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
             .prepare_cached("SELECT 1 FROM lifecycle_projection_review")?
             .exists(())?);
     }
-    compact_indexes(db)?;
+    if installed {
+        compact_indexes(db, false)?;
+    }
     let full = installed || prepare_projection(db)?;
     let changes = db.all(if full {
         "SELECT target_kind,target_id,action,record_id,change_json FROM lifecycle_changes
@@ -398,7 +398,8 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
     // Preserve first encounter order for history, but give unattributed evidence
     // precedence within its target even when other sources also support it.
     let mut positions = HashMap::new();
-    let mut groups: Vec<(Key, Vec<&Value>)> = Vec::new();
+    // Keep provenance borrowed, but release each group's parsed payloads after merging it.
+    let mut groups: Vec<(Key, Vec<(&Value, Value)>)> = Vec::new();
     for row in &mut evidence {
         let legacy = revision(row)? == 0;
         let mut payload = parse(column(row, "payload")?)?;
@@ -412,7 +413,7 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
                     .ok_or_else(|| invalid(format!("missing legacy {name}")))?;
             }
         }
-        row["payload"] = payload;
+        row["payload"] = Value::Null;
         let key = (column(row, "kind")?, column(row, "target_id")?);
         if hidden.contains(&key) {
             continue;
@@ -422,9 +423,9 @@ pub(super) fn project(db: &Db<'_>) -> WriteResult<bool> {
             groups.len() - 1
         });
         if legacy {
-            groups[index].1.insert(0, row);
+            groups[index].1.insert(0, (row, payload));
         } else {
-            groups[index].1.push(row);
+            groups[index].1.push((row, payload));
         }
     }
     let mut visible = HashSet::with_capacity(groups.len());

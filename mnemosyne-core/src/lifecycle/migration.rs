@@ -91,6 +91,7 @@ impl Db<'_> {
             require_graph(conn)?;
             if table_exists(conn, "lifecycle_state")? {
                 self.require_current_graph()?;
+                projection::compact_indexes(self, true)?;
                 return Ok(None);
             }
             if conn

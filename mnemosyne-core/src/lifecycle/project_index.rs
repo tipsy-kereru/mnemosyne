@@ -394,19 +394,27 @@ impl Db<'_> {
         files: &mut code_index::Files,
         paths: BTreeSet<String>,
     ) -> WriteResult<bool> {
-        let mut stmt = self.conn.prepare_cached(
+        let sql = if crate::graph_common::table_exists(self.conn, "lifecycle_project_facts")? {
+            "SELECT CASE WHEN f.facts='' THEN
+                (SELECT facts FROM lifecycle_project_facts WHERE source_id=f.source_id AND path=f.path)
+             ELSE f.facts END, f.digest FROM lifecycle_project_files f
+             WHERE f.source_id=? AND f.path=? AND f.content_hash=?"
+        } else {
             "SELECT facts,digest FROM lifecycle_project_files WHERE source_id=? AND path=? AND content_hash=?"
-        )?;
+        };
+        let mut stmt = self.conn.prepare_cached(sql)?;
         for path in paths {
             let mut rows = stmt.query((sid, &path, &previous.hashes[&path]))?;
             let Some(row) = rows.next()? else {
                 return Ok(false);
             };
-            let facts: String = row.get(0)?;
-            if sha256(&facts) != row.get::<_, String>(1)? {
+            let Ok(facts) = row.get_ref(0)?.as_str() else {
+                return Ok(false);
+            };
+            if row.get_ref(1)?.as_str().ok() != Some(sha256(facts).as_str()) {
                 return Ok(false);
             }
-            let Ok(data) = serde_json::from_str(&facts) else {
+            let Ok(data) = serde_json::from_str(facts) else {
                 return Ok(false);
             };
             files.insert(path, data);

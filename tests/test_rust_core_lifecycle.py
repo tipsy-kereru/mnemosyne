@@ -607,6 +607,23 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph):
     assert graph.nx_graph["project"]["task"]["properties"]["weight"] == 1
     replace(graph, t, nodes, edges)
     assert graph.nx_graph["project"]["task"]["properties"]["weight"] == 2
+    assert conn.execute("PRAGMA schema_version").fetchone()[0] == before
+    evidence = conn.execute("SELECT * FROM lifecycle_evidence ORDER BY rowid").fetchall()
+    assert any(not row["active"] for row in evidence)
+    partial = "SELECT partial FROM pragma_index_list('lifecycle_evidence') WHERE name='lifecycle_evidence_active'"
+    assert conn.execute(partial).fetchone()[0] == 0
+    conn.set_authorizer(lambda action, *args: sqlite3.SQLITE_DENY
+                        if action == sqlite3.SQLITE_CREATE_INDEX else sqlite3.SQLITE_OK)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="authorized"):
+            lifecycle._native.migrate_graph(conn)
+    finally:
+        conn.set_authorizer(None)
+    assert conn.execute(partial).fetchone()[0] == 0
+    assert lifecycle._native.migrate_graph(conn) is None
+    assert conn.execute(partial).fetchone()[0] == 1
+    assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'").fetchone()
+    assert conn.execute("SELECT * FROM lifecycle_evidence ORDER BY rowid").fetchall() == evidence
     edge = graph.get_relation("depends")
     assert edge.version == old_edge.version + 1 and edge.created_at == old_edge.created_at
     assert graph.query("search:currentword")["count"] == 1
