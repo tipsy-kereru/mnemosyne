@@ -140,6 +140,13 @@ class RetrievalEngine:
         # Register for cross-engine cache invalidation (WeakSet → auto-GC).
         _LIVE_ENGINES.add(self)
 
+    def close(self) -> None:
+        """Release the cache and search strategies' SQLite connections."""
+        _LIVE_ENGINES.discard(self)
+        for strategy in self.strategies.values():
+            strategy.close()
+        self.conn.close()
+
     def _init_strategies(self):
         """Initialize search strategies based on mode."""
         from mnemosyne.retrieval.strategies.bm25 import BM25Strategy

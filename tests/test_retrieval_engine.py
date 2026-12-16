@@ -5,6 +5,7 @@ Tests for hybrid search retrieval engine.
 import json
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -137,16 +138,25 @@ class TestSearchResult:
 class TestRetrievalEngine:
     """Tests for RetrievalEngine."""
 
-    def test_initialization(self, temp_db):
-        """Engine should initialize with database."""
-        engine = RetrievalEngine(db_path=str(temp_db))
+    @pytest.fixture
+    def engine(self, temp_db):
+        with closing(RetrievalEngine(db_path=str(temp_db))) as engine:
+            yield engine
 
+    def test_initialization(self, engine, temp_db):
+        """Engine should initialize with database."""
         assert engine.db_path == temp_db
         assert engine.mode.name == "balanced"
 
-    def test_query_empty_string(self, temp_db):
+    def test_close_releases_all_connections(self, engine):
+        connections = [engine.conn, *(s.conn for s in engine.strategies.values())]
+        engine.close()
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+    def test_query_empty_string(self, engine):
         """Empty query should return empty results."""
-        engine = RetrievalEngine(db_path=str(temp_db))
 
         results = engine.query("")
         assert results == []
@@ -154,9 +164,8 @@ class TestRetrievalEngine:
         results = engine.query("   ")
         assert results == []
 
-    def test_cache_key_generation(self, temp_db):
+    def test_cache_key_generation(self, engine):
         """Cache keys should be deterministic."""
-        engine = RetrievalEngine(db_path=str(temp_db))
 
         key1 = engine._make_cache_key("test query", {"type": "person"})
         key2 = engine._make_cache_key("test query", {"type": "person"})
@@ -167,9 +176,8 @@ class TestRetrievalEngine:
         key3 = engine._make_cache_key("different query", {"type": "person"})
         assert key2 != key3
 
-    def test_cache_operations(self, temp_db):
+    def test_cache_operations(self, engine):
         """Cache should store and retrieve results."""
-        engine = RetrievalEngine(db_path=str(temp_db))
 
         # Create test results
         test_results = [
@@ -195,9 +203,8 @@ class TestRetrievalEngine:
         assert restored[0].entity_id == "e1"
         assert restored[0].score == 0.9
 
-    def test_clear_cache(self, temp_db):
+    def test_clear_cache(self, engine):
         """Clear cache should remove entries."""
-        engine = RetrievalEngine(db_path=str(temp_db))
 
         # Add some cache entries
         test_results = [SearchResult(entity_id="e1", score=0.9)]
@@ -211,9 +218,8 @@ class TestRetrievalEngine:
         # Verify cache is empty
         assert engine._get_cache("key1") is None
 
-    def test_serialize_deserialize_results(self, temp_db):
+    def test_serialize_deserialize_results(self, engine):
         """Results should serialize/deserialize correctly."""
-        engine = RetrievalEngine(db_path=str(temp_db))
 
         original = [
             SearchResult(

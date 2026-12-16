@@ -1155,7 +1155,8 @@ fn publish(
     )?;
     const HISTORY: &str = "INSERT INTO entity_history
         (entity_id,type,name,properties,changed_at,change_type,version) VALUES (?,?,?,?,?,?,?)";
-    let incremental_nodes = !full && (!old_nodes.is_empty() || !history.is_empty());
+    let retiring = !old_nodes.is_empty();
+    let incremental_nodes = !full && (retiring || !history.is_empty());
     let mut inactive = Vec::with_capacity(old_nodes.len());
     for (&id, &row) in &old_nodes {
         inactive.push((
@@ -1207,14 +1208,14 @@ fn publish(
             )?;
         }
         // FTS5 §9.2.2: skip the cookie and inspect only single-byte counts.
-        // At intermediate levels, work down a backlog between scheduled saves
-        // so SQLite's next automerge need not finish a large run all at once.
+        // Deletions leave postings to retire. Reserve one block of the merge
+        // budget on these saves; on deep runs start draining one segment earlier.
         db.exec(
             "INSERT INTO main.entity_fts(entity_fts,rank)
              SELECT 'merge',CASE WHEN NOT packed THEN 24
                                  WHEN levels BETWEEN x'02' AND x'03'
                                       AND segments BETWEEN x'01' AND x'0a' THEN 18
-                                 WHEN levels BETWEEN x'02' AND x'05' THEN 23 ELSE 20 END
+                                 WHEN levels BETWEEN x'02' AND x'05' THEN 23-?2 ELSE 20 END
              FROM (
                  SELECT substr(block,5,1) AS levels,substr(block,6,1) AS segments,
                         EXISTS(SELECT 1 FROM main.entity_fts_config WHERE k='pgsz' AND v=1984) AS packed
@@ -1225,8 +1226,9 @@ fn publish(
              AND (?1 OR (packed AND levels BETWEEN x'03' AND x'05' AND segments BETWEEN x'07' AND x'7f'))
              AND NOT (packed AND levels=x'02' AND segments BETWEEN x'01' AND x'09')
              AND NOT (packed AND levels BETWEEN x'04' AND x'05' AND segments BETWEEN x'01' AND x'06')
-             AND NOT (levels BETWEEN x'06' AND x'7f' AND segments BETWEEN x'01' AND x'0b')",
-            (scheduled,),
+             AND NOT (levels BETWEEN x'06' AND x'7f' AND segments BETWEEN x'01'
+                      AND CASE WHEN packed AND ?2 THEN x'0a' ELSE x'0b' END)",
+            (scheduled, retiring),
         )?;
     }
     db.many(HISTORY, history)?;
