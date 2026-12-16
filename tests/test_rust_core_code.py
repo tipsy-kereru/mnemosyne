@@ -708,6 +708,14 @@ def test_bulk_scan_reports_first_path_and_retries_without_partial_results(graph,
     assert calls(graph) == {("f71", "function", "f9", "part009.py")}
     replay = project(graph, tmp_path, full_scan=True)
     assert replay["hashed_files"] == len(paths) and replay["parsed_files"] == 0
+    # The later broken file is assigned to an earlier worker.
+    paths[72].write_bytes(b"def later(:\n")
+    paths[9].write_bytes(b"def earlier(:\n")
+    with pytest.raises(ValueError, match=r"part009\.py: Tree-sitter syntax error"):
+        project(graph, tmp_path)
+    assert graph.conn.execute("SELECT revision FROM lifecycle_sources").fetchone()[0] == 1
+    assert calls(graph) == {("f71", "function", "f9", "part009.py")}
+    paths[72].write_bytes(b"def f72(): pass\n")
     paths[9].write_bytes(b"def renamed(): pass\n")
     diff = project(graph, tmp_path, full_scan=True)
     assert diff["parsed_files"] == 1 and diff["affected"] == ["part009.py", "part071.py"]

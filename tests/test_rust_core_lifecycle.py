@@ -736,8 +736,7 @@ def test_relation_pair_suffix_collision_keeps_exact_edges_and_last_label(graph, 
     assert graph.nx_graph["project"][right]["relation_type"] == "other"
 
 
-def test_history_rekey_preserves_old_writes_and_rolls_back(graph):
-    c = graph.conn
+def legacy_history(c):
     c.executescript("""
         DROP TABLE lifecycle_evidence;
         DROP TABLE lifecycle_jobs;
@@ -750,7 +749,43 @@ def test_history_rekey_preserves_old_writes_and_rolls_back(graph):
             job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
             completed_at TEXT NOT NULL) WITHOUT ROWID;
     """)
-    # External references must never be retargeted by an ALTER TABLE.
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_history_rekey_after_project_indexing(graph, tmp_path, edited):
+    from tests.test_rust_core_code import project, register
+
+    c = graph.conn
+    legacy_history(c)
+    register(graph, tmp_path)
+    path = tmp_path / "lib.py"
+    path.write_bytes(b"def original(): return 1\n")
+    project(graph, tmp_path)
+    if edited:
+        path.write_bytes(b"def renamed(): return 2\n")
+        assert project(graph, tmp_path)["retired"] > 0
+    rows = "SELECT rowid,* FROM lifecycle_evidence ORDER BY rowid"
+    before = c.execute(rows).fetchall()
+    assert lifecycle._native.migrate_graph(c)
+    assert c.execute(rows).fetchall() == before
+    assert project(graph, tmp_path)["parsed_files"] == 0
+    path.write_bytes(b"def updated(): return 3\n")
+    assert project(graph, tmp_path)["retired"] > 0
+    assert not c.execute("SELECT 1 FROM entities WHERE name IN ('original','renamed')").fetchone()
+    assert c.execute("SELECT 1 FROM entities WHERE name='updated'").fetchone()
+
+
+@pytest.mark.parametrize(("temp_store", "scratch"), [
+    ("DEFAULT", False), ("DEFAULT", True), ("FILE", False), ("MEMORY", False),
+])
+def test_history_rekey_preserves_old_writes_and_rolls_back(graph, temp_store, scratch):
+    c = graph.conn
+    legacy_history(c)
+    c.execute(f"PRAGMA temp_store={temp_store}")
+    if scratch:
+        c.executescript("CREATE TEMP TABLE scratch(value); INSERT INTO scratch VALUES (23);")
+    prior_store = c.execute("PRAGMA temp_store").fetchone()[0]
+    # External references must prevent rebuilding the tables.
     c.execute("CREATE VIEW user_jobs AS SELECT job_id FROM lifecycle_jobs")
     lifecycle._native.migrate_graph(c)
     assert not c.execute("SELECT * FROM user_jobs").fetchall()
@@ -758,27 +793,43 @@ def test_history_rekey_preserves_old_writes_and_rolls_back(graph):
     with c:
         c.execute("INSERT INTO lifecycle_jobs VALUES ('legacy','hash','{}','then')")
         c.execute("INSERT INTO lifecycle_evidence VALUES ('external',1,'entity','old','{}',0)")
-    before = c.execute("SELECT rowid,* FROM lifecycle_evidence").fetchall()
+        payload = json.dumps({"name": "history" * 200})
+        c.executemany(
+            """INSERT INTO lifecycle_evidence(rowid,source_id,revision,kind,target_id,payload,active)
+               VALUES (?,'external',?,'entity','previous',?,0)""",
+            ((i * 10_000_000, i, payload) for i in range(1, 301)),
+        )
+    rows = "SELECT rowid,* FROM lifecycle_evidence ORDER BY rowid"
+    before = c.execute(rows).fetchall()
+    pages = c.execute("PRAGMA page_count").fetchone()[0]
     c.set_authorizer(lambda op, name, *args: sqlite3.SQLITE_DENY if (
-        op == sqlite3.SQLITE_DROP_TABLE and name == "lifecycle_old_jobs"
+        op == sqlite3.SQLITE_CREATE_TRIGGER and name == "lifecycle_key_insert"
     ) else sqlite3.SQLITE_OK)
     try:
         with pytest.raises(sqlite3.DatabaseError, match="authorized"):
             lifecycle._native.migrate_graph(c)
     finally:
         c.set_authorizer(None)
-    assert c.execute("SELECT rowid,* FROM lifecycle_evidence").fetchall() == before
+    assert c.execute(rows).fetchall() == before
     assert len(c.execute("SELECT * FROM lifecycle_jobs").fetchone()) == 4
+    assert c.execute("PRAGMA temp_store").fetchone()[0] == prior_store
     path = lifecycle._native.migrate_graph(c)
     assert path
+    assert c.execute("PRAGMA temp_store").fetchone()[0] == prior_store
+    if scratch:
+        assert c.execute("SELECT value FROM scratch").fetchone()[0] == 23
     with closing(sqlite3.connect(path)) as backup:
         backup.row_factory = sqlite3.Row
-        assert backup.execute("SELECT rowid,* FROM lifecycle_evidence").fetchall() == before
+        assert backup.execute(rows).fetchall() == before
         assert len(backup.execute("SELECT * FROM lifecycle_jobs").fetchone()) == 4
-    assert c.execute("SELECT rowid,* FROM lifecycle_evidence").fetchall() == before
+    assert c.execute(rows).fetchall() == before
     assert tuple(c.execute("SELECT * FROM lifecycle_jobs").fetchone()) == (
         "legacy", "hash", "{}", "then", 6,
     )
+    # The rebuilt graph must not grow by another copy of the history payloads.
+    page_size = c.execute("PRAGMA page_size").fetchone()[0]
+    growth = c.execute("PRAGMA page_count").fetchone()[0] - pages
+    assert growth * page_size < len(payload) * 300 // 2
     version = c.execute("PRAGMA schema_version").fetchone()[0]
     lifecycle._native.migrate_graph(c)
     assert c.execute("PRAGMA schema_version").fetchone()[0] == version

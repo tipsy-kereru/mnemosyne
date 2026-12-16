@@ -437,35 +437,55 @@ fn install_projection(db: &Db<'_>) -> WriteResult<()> {
     compact_indexes(db, false)
 }
 
+pub(super) const OLD_TARGETS: [&str; 4] = [
+    "CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)",
+    "CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1",
+    "CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1",
+    "CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-16)) WHERE active=1",
+];
+pub(super) const OLD_SOURCE: &str =
+    "CREATE INDEX lifecycle_active_source ON lifecycle_evidence(source_id) WHERE active=1";
+
 // Rebuilding an existing full index scans all history. Reserve that for explicit migration.
 pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
-    let (wide_target, source_index, pair, wide_source): (bool, bool, Option<String>, bool) = db.conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_evidence_active'
-            AND sql IN ('CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)',
-                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1',
-                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1',
-                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-16)) WHERE active=1')),
-         EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'
+    let (source_index, pair): (bool, Option<String>) = db
+        .conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'
             AND sql='CREATE INDEX idx_relations_source ON relations(source_id)'),
-         (SELECT sql FROM sqlite_master WHERE type='index' AND name='lifecycle_project_pair'),
-         EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_active_source'
-            AND sql='CREATE INDEX lifecycle_active_source ON lifecycle_evidence(source_id) WHERE active=1')"
-    )?.query_row((), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+         (SELECT sql FROM sqlite_master WHERE type='index' AND name='lifecycle_project_pair')",
+        )?
+        .query_row((), |row| Ok((row.get(0)?, row.get(1)?)))?;
     if migrate && matches!(pair.as_deref(), Some(PREVIOUS_PAIR | WIDE_PAIR)) {
         db.batch("DROP INDEX main.lifecycle_project_pair")?;
         db.batch(PAIR)?;
     }
-    if migrate && wide_target {
-        db.batch(
-            "DROP INDEX main.lifecycle_evidence_active;
-             CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-8)) WHERE active=1;",
+    if migrate {
+        let (wide_target, wide_source) = db.conn.query_row(
+            "SELECT (SELECT sql FROM sqlite_master WHERE type='index' AND name='lifecycle_evidence_active'),
+                    (SELECT sql FROM sqlite_master WHERE type='index' AND name='lifecycle_active_source')",
+            (),
+            |row| {
+                use rusqlite::types::ValueRef::Text;
+                let target = row.get_ref(0)?;
+                Ok((
+                    OLD_TARGETS.iter().any(|sql| target == Text(sql.as_bytes())),
+                    row.get_ref(1)? == Text(OLD_SOURCE.as_bytes()),
+                ))
+            },
         )?;
-    }
-    if migrate && wide_source {
-        db.batch(
-            "DROP INDEX main.lifecycle_active_source;
-             CREATE INDEX main.lifecycle_active_source ON lifecycle_evidence(substr(source_id,-12)) WHERE active=1;",
-        )?;
+        if wide_target {
+            db.batch(
+                "DROP INDEX main.lifecycle_evidence_active;
+                 CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-8)) WHERE active=1;",
+            )?;
+        }
+        if wide_source {
+            db.batch(
+                "DROP INDEX main.lifecycle_active_source;
+                 CREATE INDEX main.lifecycle_active_source ON lifecycle_evidence(substr(source_id,-12)) WHERE active=1;",
+            )?;
+        }
     }
     if source_index && matches!(pair.as_deref(), Some(PAIR | PREVIOUS_PAIR | WIDE_PAIR)) {
         db.batch("DROP INDEX main.idx_relations_source")?;

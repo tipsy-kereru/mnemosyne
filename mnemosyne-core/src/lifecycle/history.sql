@@ -9,20 +9,5 @@ CREATE TABLE lifecycle_evidence (
     source_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
     target_id TEXT NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL);
 
--- Keep target order for streaming projection. The source tail only locates
--- candidates: both key-changing operations enforce the entire logical key.
-CREATE INDEX lifecycle_evidence_key ON lifecycle_evidence(substr(source_id,-12),revision,kind,target_id);
-CREATE TRIGGER lifecycle_key_insert BEFORE INSERT ON lifecycle_evidence
-WHEN EXISTS(SELECT 1 FROM lifecycle_evidence
-    WHERE substr(source_id,-12)=substr(NEW.source_id,-12)
-    AND revision=NEW.revision AND kind=NEW.kind AND target_id=NEW.target_id
-    AND source_id=NEW.source_id)
-BEGIN SELECT RAISE(ABORT,'duplicate lifecycle evidence'); END;
-CREATE TRIGGER lifecycle_key_update BEFORE UPDATE OF source_id,revision,kind,target_id ON lifecycle_evidence
-WHEN EXISTS(SELECT 1 FROM lifecycle_evidence
-    WHERE substr(source_id,-12)=substr(NEW.source_id,-12)
-    AND revision=NEW.revision AND kind=NEW.kind AND target_id=NEW.target_id
-    AND source_id=NEW.source_id AND rowid!=OLD.rowid)
-BEGIN SELECT RAISE(ABORT,'duplicate lifecycle evidence'); END;
-
+-- Leave room for scattered edits in the active index during a history rebuild.
 CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-8)) WHERE active=1;

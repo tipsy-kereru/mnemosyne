@@ -263,26 +263,43 @@ fn scan(
         current.insert(file.name.clone(), file.stamp);
         manifest.hashes.insert(file.name, file.hash);
     };
-    // Only snapshots and parsing run concurrently. Join in discovery order so the first
-    // error and the committed manifest stay deterministic, without sharing the SQLite handle.
-    if full && files.len() >= 64 {
+    // Direct notifications always read bytes. Stamp-only validation needs larger batches.
+    let grain = if direct {
+        1
+    } else if parse {
+        8
+    } else {
+        32
+    };
+    let lanes = (files.len() / grain).min(8);
+    if lanes > 1 {
         std::thread::scope(|scope| -> WriteResult<()> {
-            let mut workers = Vec::new();
-            for chunk in files.chunks(files.len().div_ceil(8)) {
+            // Stripe adjacent edits in the same directory across workers. Only the
+            // caller updates the ordered maps or touches the SQLite connection.
+            let mut workers = Vec::with_capacity(lanes);
+            for lane in 0..lanes {
+                let paths = files.iter().enumerate().skip(lane).step_by(lanes);
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                    chunk
-                        .iter()
-                        .map(|file| read(file, None))
-                        .collect::<WriteResult<Vec<_>>>()
+                    paths
+                        .map(|(i, file)| read(file, None).map_err(|e| (i, e)))
+                        .collect::<Result<Vec<_>, _>>()
                 })?);
             }
+            // Report the first failure in discovery order, not worker order.
+            let mut first = None;
             for worker in workers {
-                let batch = worker
+                match worker
                     .join()
-                    .map_err(|_| invalid("project scan worker panicked"))??;
-                batch.into_iter().for_each(&mut record);
+                    .map_err(|_| invalid("project scan worker panicked"))?
+                {
+                    Ok(batch) => batch.into_iter().for_each(&mut record),
+                    Err((i, e)) if first.as_ref().is_none_or(|(j, _)| i < *j) => {
+                        first = Some((i, e))
+                    }
+                    Err(_) => {}
+                }
             }
-            Ok(())
+            first.map_or(Ok(()), |(_, e)| Err(e))
         })?;
     } else if let ([file], true) = (files.as_slice(), direct) {
         record(read(file, syntax)?);

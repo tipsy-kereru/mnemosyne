@@ -53,6 +53,9 @@ fn extend_rows(conn: &Connection, table: &str) -> WriteResult<()> {
     Ok(())
 }
 
+// Keep target order for streaming projection; the source tail only locates candidates.
+const EVIDENCE_KEY: &str = "CREATE INDEX lifecycle_evidence_key ON lifecycle_evidence(substr(source_id,-12),revision,kind,target_id)";
+
 pub(super) fn initialize(conn: &Connection) -> WriteResult<()> {
     conn.execute_batch(include_str!("graph.sql"))?;
     if conn.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", (), |r| {
@@ -68,6 +71,8 @@ pub(super) fn initialize(conn: &Connection) -> WriteResult<()> {
     }
     conn.execute_batch(include_str!("init.sql"))?;
     conn.execute_batch(include_str!("history.sql"))?;
+    conn.execute_batch(EVIDENCE_KEY)?;
+    conn.execute_batch(include_str!("history_guards.sql"))?;
     Ok(())
 }
 
@@ -79,14 +84,67 @@ fn before_migration(conn: &Connection, label: &str) -> WriteResult<String> {
     backup::snapshot(&reader, &path, label)
 }
 
-// Rebuild only the stock layout, and only during an explicit migration. Renaming
-// a table also retargets views, foreign keys and triggers, including TEMP triggers.
+// Bind borrowed SQLite values one row at a time, including sparse evidence rowids.
+fn copy_history(source: &Connection, target: &Connection) -> WriteResult<()> {
+    for (select, insert) in [
+        (
+            "SELECT job_id,request_digest,result,completed_at FROM main.lifecycle_jobs
+             ORDER BY length(job_id),job_id",
+            "INSERT INTO main.lifecycle_jobs VALUES (?,?,?,?,length(?1))",
+        ),
+        (
+            "SELECT rowid,source_id,revision,kind,target_id,payload,active
+             FROM main.lifecycle_evidence ORDER BY rowid",
+            "INSERT INTO main.lifecycle_evidence(rowid,source_id,revision,kind,target_id,payload,active)
+             VALUES (?,?,?,?,?,?,?)",
+        ),
+    ] {
+        let mut read = source.prepare(select)?;
+        let mut write = target.prepare(insert)?;
+        let columns = read.column_count();
+        let mut rows = read.query(())?;
+        while let Some(row) = rows.next()? {
+            for i in 0..columns {
+                let value = rusqlite::types::ToSqlOutput::Borrowed(row.get_ref(i)?);
+                write.raw_bind_parameter(i + 1, value)?;
+            }
+            if write.raw_execute()? != 1 {
+                return Err(invalid("incomplete lifecycle history migration"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_legacy_key(conn: &Connection) -> WriteResult<bool> {
+    Ok(conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE name='sqlite_autoindex_lifecycle_evidence_1'")?
+        .exists(())?)
+}
+
+// SQLite chooses statement-journal storage at BEGIN. Only override the default
+// for small databases, and never reset an existing TEMP schema (it would be lost).
+fn memory_sort(conn: &Connection) -> WriteResult<bool> {
+    if !conn.is_autocommit() || !has_legacy_key(conn)? {
+        return Ok(false);
+    }
+    let mut databases = 0;
+    conn.pragma_query(None, "database_list", |_| {
+        databases += 1;
+        Ok(())
+    })?;
+    if databases != 1 || conn.query_row("PRAGMA temp_store", (), |r| r.get::<_, i64>(0))? != 0 {
+        return Ok(false);
+    }
+    let pages: i64 = conn.query_row("PRAGMA main.page_count", (), |r| r.get(0))?;
+    let size: i64 = conn.query_row("PRAGMA main.page_size", (), |r| r.get(0))?;
+    Ok(pages * size <= 32 * 1024 * 1024)
+}
+
+// Recheck under the writer lock, including dependencies on both schemas.
 fn rekey_history(db: &Db<'_>) -> WriteResult<Option<String>> {
     let conn = db.conn;
-    if !conn
-        .prepare("SELECT 1 FROM sqlite_master WHERE name='sqlite_autoindex_lifecycle_evidence_1'")?
-        .exists(())?
-    {
+    if !has_legacy_key(conn)? {
         return Ok(None);
     }
     let mut objects = conn.prepare(
@@ -102,29 +160,41 @@ fn rekey_history(db: &Db<'_>) -> WriteResult<Option<String>> {
     for sql in objects.query_map((), |row| row.get::<_, String>(0))? {
         let sql = sql?;
         let matches = |s: &str| sql.split_whitespace().eq(s.split_whitespace());
-        if matches(
-            "CREATE TABLE lifecycle_jobs (
+        if projection::OLD_TARGETS.contains(&sql.as_str())
+            || matches(
+                "CREATE TABLE lifecycle_jobs (
             job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
             completed_at TEXT NOT NULL) WITHOUT ROWID",
-        ) || matches(
-            "CREATE TABLE lifecycle_evidence (
+            )
+            || matches(
+                "CREATE TABLE lifecycle_evidence (
                 source_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
                 target_id TEXT NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL,
                 PRIMARY KEY(source_id,revision,kind,target_id))",
-        ) || matches(
-            "CREATE INDEX lifecycle_evidence_active ON
+            )
+            || matches(
+                "CREATE INDEX lifecycle_evidence_active ON
                 lifecycle_evidence(substr(CAST(target_id AS BLOB),-8)) WHERE active=1",
-        ) {
+            )
+        {
             required += 1;
-        } else if matches(
-            "CREATE INDEX lifecycle_active_source ON
+        } else if sql == projection::OLD_SOURCE
+            || matches(
+                "CREATE INDEX lifecycle_active_source ON
             lifecycle_evidence(substr(source_id,-12)) WHERE active=1",
-        ) {
+            )
+        {
             source_index = true;
         } else if matches(
             "CREATE TRIGGER lifecycle_project_revision AFTER UPDATE OF applied_revision
             ON lifecycle_sources BEGIN INSERT OR IGNORE INTO lifecycle_projection_dirty
             SELECT kind,target_id FROM lifecycle_evidence WHERE source_id=NEW.source_id
+            AND revision IN (OLD.applied_revision,NEW.applied_revision); END",
+        ) || matches(
+            "CREATE TRIGGER lifecycle_project_revision AFTER UPDATE OF applied_revision
+            ON lifecycle_sources BEGIN INSERT OR IGNORE INTO lifecycle_projection_dirty
+            SELECT kind,target_id FROM lifecycle_evidence WHERE source_id=NEW.source_id
+            AND substr(source_id,-12)=substr(NEW.source_id,-12)
             AND revision IN (OLD.applied_revision,NEW.applied_revision); END",
         ) {
             revision = Some(false);
@@ -132,6 +202,12 @@ fn rekey_history(db: &Db<'_>) -> WriteResult<Option<String>> {
             "CREATE TRIGGER lifecycle_project_revision AFTER UPDATE OF applied_revision
             ON lifecycle_sources BEGIN INSERT OR IGNORE INTO lifecycle_projection_dirty
             SELECT kind,target_id FROM lifecycle_evidence WHERE source_id=NEW.source_id
+            AND revision=NEW.applied_revision; END",
+        ) || matches(
+            "CREATE TRIGGER lifecycle_project_revision AFTER UPDATE OF applied_revision
+            ON lifecycle_sources BEGIN INSERT OR IGNORE INTO lifecycle_projection_dirty
+            SELECT kind,target_id FROM lifecycle_evidence WHERE source_id=NEW.source_id
+            AND substr(source_id,-12)=substr(NEW.source_id,-12)
             AND revision=NEW.applied_revision; END",
         ) {
             revision = Some(true);
@@ -149,26 +225,26 @@ fn rekey_history(db: &Db<'_>) -> WriteResult<Option<String>> {
         return Ok(None);
     }
     let backup = before_migration(conn, "pre-history")?;
+    let reader = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let snapshot = reader.unchecked_transaction()?;
+    // A disk-backed sort and statement journal cost more than the packed key saves.
+    let pack_key = conn.query_row("PRAGMA temp_store", (), |r| r.get::<_, i64>(0))? == 2;
     if source_index {
-        db.batch(
-            "DROP TRIGGER main.lifecycle_project_revision; DROP INDEX main.lifecycle_active_source",
-        )?;
+        db.batch("DROP TRIGGER main.lifecycle_project_revision")?;
     }
-    db.batch(
-        "DROP INDEX main.lifecycle_evidence_active;
-         ALTER TABLE main.lifecycle_evidence RENAME TO lifecycle_old_evidence;
-         ALTER TABLE main.lifecycle_jobs RENAME TO lifecycle_old_jobs;",
-    )?;
+    // Reuse the old pages now, rather than leaving both trees' worth of space
+    // in the main file and rewriting freelist trunks on subsequent saves.
+    db.batch("DROP TABLE main.lifecycle_evidence; DROP TABLE main.lifecycle_jobs;")?;
     db.batch(include_str!("history.sql"))?;
-    db.batch(
-        "INSERT INTO main.lifecycle_jobs
-             SELECT job_id,request_digest,result,completed_at,length(job_id)
-             FROM main.lifecycle_old_jobs ORDER BY length(job_id),job_id;
-         INSERT INTO main.lifecycle_evidence(rowid,source_id,revision,kind,target_id,payload,active)
-             SELECT rowid,* FROM main.lifecycle_old_evidence ORDER BY rowid;
-         DROP TABLE main.lifecycle_old_jobs;
-         DROP TABLE main.lifecycle_old_evidence;",
-    )?;
+    if !pack_key {
+        db.batch(EVIDENCE_KEY)?;
+    }
+    // The verified predecessor enforces uniqueness until the guards are installed.
+    copy_history(&snapshot, conn)?;
+    if pack_key {
+        db.batch(EVIDENCE_KEY)?;
+    }
+    db.batch(include_str!("history_guards.sql"))?;
     if source_index {
         db.batch("CREATE INDEX main.lifecycle_active_source ON lifecycle_evidence(substr(source_id,-12)) WHERE active=1")?;
         projection::install_retirements(db)?;
@@ -193,13 +269,19 @@ impl Db<'_> {
     }
 
     pub(super) fn migrate_graph(&self) -> WriteResult<Option<String>> {
-        self.write_transaction(true, || {
+        let memory = memory_sort(self.conn)?;
+        if memory {
+            self.batch("PRAGMA temp_store=MEMORY")?;
+        }
+        let result = self.write_transaction(true, || {
             let conn = self.conn;
             require_graph(conn)?;
             if table_exists(conn, "lifecycle_state")? {
                 self.require_current_graph()?;
+                // A history rebuild replaces both evidence indexes itself.
+                let backup = rekey_history(self)?;
                 projection::compact_indexes(self, true)?;
-                return rekey_history(self);
+                return Ok(backup);
             }
             if conn
                 .prepare("SELECT 1 FROM sqlite_master WHERE name GLOB 'lifecycle_*'")?
@@ -217,6 +299,10 @@ impl Db<'_> {
             initialize(conn)?;
             self.require_current_graph()?;
             Ok(Some(backup))
-        })
+        });
+        if memory {
+            self.batch("PRAGMA temp_store=DEFAULT")?;
+        }
+        result
     }
 }
