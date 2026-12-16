@@ -227,11 +227,13 @@ impl Db<'_> {
         })
     }
 
-    fn prior_job(&self, id: &str, hash: &str) -> WriteResult<Option<Value>> {
-        let row = self.one(
-            "SELECT request_digest,result FROM lifecycle_jobs WHERE job_id=?",
-            (id,),
-        )?;
+    fn prior_job(&self, id: &str, hash: &str, ordered: bool) -> WriteResult<Option<Value>> {
+        let sql = if ordered {
+            "SELECT request_digest,result FROM lifecycle_jobs WHERE id_size=length(?1) AND job_id=?1"
+        } else {
+            "SELECT request_digest,result FROM lifecycle_jobs WHERE job_id=?"
+        };
+        let row = self.one(sql, (id,))?;
         if row.as_ref().is_some_and(|r| r["request_digest"] != hash) {
             return Err(invalid("job_id reused for a different request"));
         }
@@ -249,11 +251,20 @@ impl Db<'_> {
         let job = if matches!(action, "replace" | "delete" | "execute") {
             let id = text(req, "job_id")?;
             let hash = request_hash();
+            let ordered = self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM pragma_table_info('lifecycle_jobs') WHERE name='id_size'",
+                )?
+                .exists(())?;
             // Local jobs never replay a response. Let the insert check uniqueness
             // and read the existing digest only on a collision.
             if !local {
-                if let Some(row) = self.prior_job(id, &hash)? {
+                if let Some(row) = self.prior_job(id, &hash, ordered)? {
                     let mut saved = parse(text(&row, "result")?)?;
+                    if action == "replace" && req.get("retired").is_some() {
+                        saved["source_id"] = req["source_id"].clone();
+                    }
                     let mut state = self.state()?;
                     saved["status"] = json!("duplicate");
                     saved["applied_generation"] = saved["generation"].take();
@@ -262,7 +273,7 @@ impl Db<'_> {
                     return encode(&saved);
                 }
             }
-            Some((id, hash))
+            Some((id, hash, ordered))
         } else {
             None
         };
@@ -279,25 +290,28 @@ impl Db<'_> {
         }
         let mut state = self.state()?;
         result["generation"] = state["generation"].take();
-        // Local deltas have no response consumer. Both replay engines replace
-        // status and wiki_dirty; keep exceptional outcomes and all public jobs.
+        // Replay gets the source from the digest-verified request, not the current
+        // revision. Keep the original generation and counts for both replay engines.
         if local
             && req.get("retired").is_some()
             && result["status"] == "applied"
             && state["wiki_dirty"] == true
         {
-            result.as_object_mut().unwrap().remove("status");
+            let fields = result.as_object_mut().unwrap();
+            fields.remove("status");
+            fields.remove("source_id");
         } else {
             result["wiki_dirty"] = state["wiki_dirty"].take();
         }
         let response = encode(&result)?;
-        if let Some((id, hash)) = job {
-            if self.exec(
-                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?) ON CONFLICT(job_id) DO NOTHING",
-                (id, &hash, &response, now()),
-            )? != 1
-            {
-                if local && self.prior_job(id, &hash)?.is_some() {
+        if let Some((id, hash, ordered)) = job {
+            let sql = if ordered {
+                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?,length(?1)) ON CONFLICT(id_size,job_id) DO NOTHING"
+            } else {
+                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?) ON CONFLICT(job_id) DO NOTHING"
+            };
+            if self.exec(sql, (id, &hash, &response, now()))? != 1 {
+                if local && self.prior_job(id, &hash, ordered)?.is_some() {
                     return Err(invalid("document job already exists"));
                 }
                 return Err(invalid("lifecycle write was not applied"));

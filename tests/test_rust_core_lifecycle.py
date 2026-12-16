@@ -736,6 +736,56 @@ def test_relation_pair_suffix_collision_keeps_exact_edges_and_last_label(graph, 
     assert graph.nx_graph["project"][right]["relation_type"] == "other"
 
 
+def test_history_rekey_preserves_old_writes_and_rolls_back(graph):
+    c = graph.conn
+    c.executescript("""
+        DROP TABLE lifecycle_evidence;
+        DROP TABLE lifecycle_jobs;
+        CREATE TABLE lifecycle_evidence (
+            source_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
+            target_id TEXT NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL,
+            PRIMARY KEY(source_id,revision,kind,target_id));
+        CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-8)) WHERE active=1;
+        CREATE TABLE lifecycle_jobs (
+            job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
+            completed_at TEXT NOT NULL) WITHOUT ROWID;
+    """)
+    # External references must never be retargeted by an ALTER TABLE.
+    c.execute("CREATE VIEW user_jobs AS SELECT job_id FROM lifecycle_jobs")
+    lifecycle._native.migrate_graph(c)
+    assert not c.execute("SELECT * FROM user_jobs").fetchall()
+    c.execute("DROP VIEW user_jobs")
+    with c:
+        c.execute("INSERT INTO lifecycle_jobs VALUES ('legacy','hash','{}','then')")
+        c.execute("INSERT INTO lifecycle_evidence VALUES ('external',1,'entity','old','{}',0)")
+    before = c.execute("SELECT rowid,* FROM lifecycle_evidence").fetchall()
+    c.set_authorizer(lambda op, name, *args: sqlite3.SQLITE_DENY if (
+        op == sqlite3.SQLITE_DROP_TABLE and name == "lifecycle_old_jobs"
+    ) else sqlite3.SQLITE_OK)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="authorized"):
+            lifecycle._native.migrate_graph(c)
+    finally:
+        c.set_authorizer(None)
+    assert c.execute("SELECT rowid,* FROM lifecycle_evidence").fetchall() == before
+    assert len(c.execute("SELECT * FROM lifecycle_jobs").fetchone()) == 4
+    path = lifecycle._native.migrate_graph(c)
+    assert path
+    with closing(sqlite3.connect(path)) as backup:
+        backup.row_factory = sqlite3.Row
+        assert backup.execute("SELECT rowid,* FROM lifecycle_evidence").fetchall() == before
+        assert len(backup.execute("SELECT * FROM lifecycle_jobs").fetchone()) == 4
+    assert c.execute("SELECT rowid,* FROM lifecycle_evidence").fetchall() == before
+    assert tuple(c.execute("SELECT * FROM lifecycle_jobs").fetchone()) == (
+        "legacy", "hash", "{}", "then", 6,
+    )
+    version = c.execute("PRAGMA schema_version").fetchone()[0]
+    lifecycle._native.migrate_graph(c)
+    assert c.execute("PRAGMA schema_version").fetchone()[0] == version
+    source(graph, token(), [entity()])
+    assert graph.get_entity("project").name == "project"
+
+
 def test_active_target_suffix_collision_keeps_other_endpoint_visible(graph):
     left, right = "left:0123456789abcdef", "right:0123456789abcdef"
     nodes = [entity(left), entity(right), entity("task"), entity("unrelated")]
@@ -779,6 +829,7 @@ def test_bulk_document_projection_preserves_escaped_provenance(graph, tmp_path):
     ("(active,kind,target_id)", "target_id"),
     ("(kind,target_id) WHERE active=1", "target_id"),
     ("(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1", "substr(CAST(target_id AS BLOB),-12)"),
+    ("(substr(CAST(target_id AS BLOB),-16)) WHERE active=1", "substr(CAST(target_id AS BLOB),-12)"),
 ])
 def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, old_target, old_pair):
     source(graph, token("cold"), [entity("other")])
@@ -811,9 +862,9 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, 
     assert conn.execute("PRAGMA schema_version").fetchone()[0] == before
     evidence = conn.execute("SELECT * FROM lifecycle_evidence ORDER BY rowid").fetchall()
     assert any(not row["active"] for row in evidence)
-    target_key = "SELECT name FROM pragma_index_info('lifecycle_evidence_active') ORDER BY seqno"
-    previous = [row[0] for row in conn.execute(target_key)]
-    assert "kind" in previous
+    target_key = "SELECT sql FROM sqlite_master WHERE name='lifecycle_evidence_active'"
+    previous = conn.execute(target_key).fetchone()[0]
+    assert previous.endswith(old_target)
     conn.set_authorizer(lambda action, *args: sqlite3.SQLITE_DENY
                         if action == sqlite3.SQLITE_CREATE_INDEX else sqlite3.SQLITE_OK)
     try:
@@ -821,13 +872,18 @@ def test_previous_indexes_rollback_and_property_updates_preserve_history(graph, 
             lifecycle._native.migrate_graph(conn)
     finally:
         conn.set_authorizer(None)
-    assert [row[0] for row in conn.execute(target_key)] == previous
+    assert conn.execute(target_key).fetchone()[0] == previous
     pair_key = "SELECT sql FROM sqlite_master WHERE name='lifecycle_project_pair'"
     assert conn.execute(pair_key).fetchone()[0].endswith(f"(source_id,{old_pair})")
     active_key = "SELECT name FROM pragma_index_info('lifecycle_active_source')"
     assert conn.execute(active_key).fetchone()[0] == "source_id"
     assert lifecycle._native.migrate_graph(conn) is None
-    assert [row[0] for row in conn.execute(target_key)] == [None]
+    assert conn.execute(target_key).fetchone()[0] != previous
+    plan = conn.execute("""
+        EXPLAIN QUERY PLAN SELECT rowid FROM lifecycle_evidence WHERE active=1 AND target_id=?1
+        AND substr(CAST(target_id AS BLOB),-8)=substr(CAST(?1 AS BLOB),-8)
+    """, ("project",)).fetchall()
+    assert any("lifecycle_evidence_active" in row[3] and "<expr>=?" in row[3] for row in plan)
     plan = conn.execute("""
         EXPLAIN QUERY PLAN SELECT rowid FROM relations WHERE source_id=?1 AND target_id=?2
         AND substr(CAST(target_id AS BLOB),-6)=substr(CAST(?2 AS BLOB),-6)

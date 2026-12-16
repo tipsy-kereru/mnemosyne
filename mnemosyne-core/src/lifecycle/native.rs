@@ -401,16 +401,45 @@ impl Db<'_> {
                 [id],
             )?;
             if result["source"]["kind"] == "local-code-project" {
+                let mut previous: Option<(i64, [Value; 2])> = None;
                 for version in &mut versions {
                     let mut token = parse(text(version, "token")?)?;
+                    let rev = version["revision"]
+                        .as_i64()
+                        .ok_or_else(|| invalid("invalid project revision"))?;
                     if token["retired"].is_array() && token.get("source_version").is_none() {
+                        if token.get("extractor_version").is_none() {
+                            let pair = token.as_object_mut().unwrap().remove("versions");
+                            let [extractor, ontology] = match pair {
+                                Some(pair) => serde_json::from_value::<[String; 2]>(pair)
+                                    .map_err(|_| invalid("invalid project version token"))?
+                                    .map(Value::String),
+                                None => {
+                                    previous
+                                        .filter(|(base, _)| Some(*base) == rev.checked_sub(1))
+                                        .ok_or_else(|| invalid("missing project version base"))?
+                                        .1
+                                }
+                            };
+                            token["revision"] = version["revision"].clone();
+                            token["extractor_version"] = extractor;
+                            token["ontology_version"] = ontology;
+                        }
                         token["source_version"] = token["content_hash"].clone();
                         version["token"] = encode(&token)?.into();
                     }
+                    previous = Some((
+                        rev,
+                        [
+                            token["extractor_version"].take(),
+                            token["ontology_version"].take(),
+                        ],
+                    ));
                 }
             }
             result["versions"] = versions.into();
-            self.all("SELECT * FROM lifecycle_evidence WHERE source_id=? ORDER BY revision,kind,target_id", [id])?
+            self.all("SELECT * FROM lifecycle_evidence WHERE source_id=?1 AND substr(source_id,-12)=substr(?1,-12)
+                      ORDER BY revision,kind,target_id", [id])?
         } else {
             result["source"] = Value::Null;
             result["versions"] = Value::Array(Vec::new());

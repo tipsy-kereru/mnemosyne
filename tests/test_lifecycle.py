@@ -102,6 +102,49 @@ def change(kg, action, identity="project", kind="entity", scope=None, **extra):
     )
 
 
+def test_evidence_key_collision_and_duplicate_rejection(graph):
+    left, right = "left:sharedsuffix", "right:sharedsuffix"
+    for sid in (left, right):
+        source(graph, token(sid), [entity(), entity("task")], [relation("project")])
+    conn = graph.conn
+    with pytest.raises(sqlite3.IntegrityError), conn:
+        conn.execute(
+            "INSERT INTO lifecycle_evidence SELECT * FROM lifecycle_evidence WHERE source_id=?",
+            (left,),
+        )
+    with pytest.raises(sqlite3.IntegrityError), conn:
+        conn.execute("UPDATE lifecycle_evidence SET source_id=? WHERE source_id=?", (left, right))
+    source(graph, token(left, 2), [])
+    assert graph.get_entity("project") and graph.get_relation("project")
+    for sid in (left, right):
+        rows = LifecycleStore(graph).inspect("source", sid)["evidence"]
+        assert [(r["kind"], r["target_id"]) for r in rows] == [
+            ("entity", "project"), ("entity", "task"), ("relation", "project"),
+        ]
+        assert all(r["source_id"] == sid and r["active"] == (sid == right) for r in rows)
+
+
+def test_missing_identity_guard_blocks_writes(graph):
+    graph.conn.execute("DROP TRIGGER lifecycle_key_update")
+    with pytest.raises(LifecycleError, match="incomplete lifecycle schema"):
+        observe(graph, token())
+    assert LifecycleStore(graph).status()["generation"] == 0
+
+
+def test_job_identity_is_unique_across_revision_widths(graph):
+    for rev in (9, 10, 99, 100):
+        t = token("문서", rev)
+        observe(graph, t)
+        job = f"색인:{rev}"
+        applied = replace(graph, t, [entity()], job_id=job)
+        replay = replace(graph, t, [entity()], job_id=job)
+        assert replay["applied_generation"] == applied["generation"]
+        with pytest.raises(LifecycleError, match="job_id reused"):
+            replace(graph, t, [], job_id=job)
+    with pytest.raises(sqlite3.IntegrityError), graph.conn:
+        graph.conn.execute("UPDATE lifecycle_jobs SET id_size=id_size+1")
+
+
 def test_source_replacement_retracts_only_its_own_support(graph):
     source(
         graph, token(), [entity(status="A", removed="old"), entity("task")], [relation(weight=1)]

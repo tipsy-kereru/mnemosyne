@@ -25,7 +25,8 @@ CREATE TRIGGER lifecycle_project_revision AFTER UPDATE OF applied_revision ON li
 BEGIN
     INSERT OR IGNORE INTO lifecycle_projection_dirty
     SELECT kind,target_id FROM lifecycle_evidence
-    WHERE source_id=NEW.source_id AND revision IN (OLD.applied_revision,NEW.applied_revision);
+    WHERE source_id=NEW.source_id AND substr(source_id,-12)=substr(NEW.source_id,-12)
+      AND revision IN (OLD.applied_revision,NEW.applied_revision);
 END;
 CREATE TRIGGER lifecycle_project_move AFTER UPDATE OF location ON lifecycle_sources
 WHEN OLD.location IS NOT NEW.location

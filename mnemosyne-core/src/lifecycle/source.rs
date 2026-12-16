@@ -49,7 +49,28 @@ fn token(obj: &Value) -> WriteResult<(i64, &str, &str, &str, &str)> {
     ))
 }
 
-fn version_token(req: &Value) -> WriteResult<String> {
+fn version_token(req: &Value, base: Option<&Value>) -> WriteResult<String> {
+    let retired = req.get("retired").filter(|_| req["action"] == "replace");
+    // A project delta already has its revision in the key and its version in the hash.
+    if let Some(retired) = retired.filter(|_| req["source_version"] == req["content_hash"]) {
+        #[derive(serde::Serialize)]
+        struct DeltaToken<'a> {
+            content_hash: &'a Value,
+            retired: &'a Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            versions: Option<[&'a Value; 2]>,
+        }
+        // The fenced preceding revision carries unchanged processing versions.
+        let inherited = base.is_some_and(|row| {
+            row["extractor_version"] == req["extractor_version"]
+                && row["ontology_version"] == req["ontology_version"]
+        });
+        return encode(&DeltaToken {
+            content_hash: &req["content_hash"],
+            retired,
+            versions: (!inherited).then_some([&req["extractor_version"], &req["ontology_version"]]),
+        });
+    }
     let mut fields = BTreeMap::from([
         ("revision", &req["revision"]),
         ("source_version", &req["source_version"]),
@@ -58,15 +79,8 @@ fn version_token(req: &Value) -> WriteResult<String> {
         ("ontology_version", &req["ontology_version"]),
     ]);
     // Absence means a complete snapshot; even an empty retirement list is a delta.
-    if req["action"] == "replace" {
-        if let Some(retired) = req.get("retired") {
-            fields.insert("retired", retired);
-            // Project deltas use the content hash as their version. Store it
-            // once in the WITHOUT ROWID tree; inspection expands the token.
-            if req["source_version"] == req["content_hash"] {
-                fields.remove("source_version");
-            }
-        }
+    if let Some(retired) = retired {
+        fields.insert("retired", retired);
     }
     encode(&fields)
 }
@@ -141,7 +155,7 @@ pub(super) fn observe(db: &Db<'_>, req: &Value) -> WriteResult<Value> {
     db.write_one(
         "INSERT INTO lifecycle_versions (source_id,revision,token,state,observed_at)
          VALUES (?,?,?,'pending',?)",
-        (sid, rev, version_token(req)?, timestamp),
+        (sid, rev, version_token(req, None)?, timestamp),
     )?;
     db.bump(false)?;
     Ok(json!({"status":"observed", "source_id":sid}))
@@ -491,7 +505,7 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         let channel = text(req, "source_channel")?;
         let scope = origin(db, req, channel)?;
         db.one(
-            "SELECT source_id,kind,scope_id,applied_revision,applied_digest
+            "SELECT source_id,kind,scope_id,applied_revision,applied_digest,extractor_version,ontology_version
              FROM lifecycle_sources WHERE source_id=? AND revision=? AND applied_revision=revision
              AND state='applied' AND kind='local-code-project' AND scope_id IS ? AND source_channel=?",
             (text(req, "source_id")?, revision(req)? - 1, scope, channel),
@@ -519,9 +533,11 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             .ok_or_else(|| invalid("missing project retirements"))?;
         // Unary + excludes the source-only index from both target probes. A project can
         // have millions of active rows for a single source; both operands are text.
+        // Keep the 16-byte probe usable on databases awaiting explicit migration.
         if !retired.is_empty() {
             let mut deactivate = db.conn.prepare_cached(
                 "UPDATE lifecycle_evidence SET active=0 WHERE active=1 AND kind=?1 AND target_id=?2 AND +source_id=?3
+                 AND substr(CAST(target_id AS BLOB),-8)=substr(CAST(?2 AS BLOB),-8)
                  AND substr(CAST(target_id AS BLOB),-16)=substr(CAST(?2 AS BLOB),-16)",
             )?;
             for key in retired {
@@ -534,6 +550,7 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
     let retained = |kind: &str, id: &str| -> WriteResult<bool> {
         Ok(delta && db.conn.prepare_cached(
             "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=?1 AND target_id=?2 AND +source_id=?3
+             AND substr(CAST(target_id AS BLOB),-8)=substr(CAST(?2 AS BLOB),-8)
              AND substr(CAST(target_id AS BLOB),-16)=substr(CAST(?2 AS BLOB),-16)",
         )?.exists((kind,id,sid))?)
     };
@@ -717,7 +734,7 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         }
     }
     if let Some(observed) = observed {
-        finish_delta(db, req, &hash, &observed)?;
+        finish_delta(db, req, &row, &hash, &observed)?;
     } else {
         finish(db, sid, rev, &hash, &req["checkpoint"], "applied", note)?;
     }
@@ -728,7 +745,13 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
     }))
 }
 
-fn finish_delta(db: &Db<'_>, req: &Value, digest: &str, observed: &str) -> WriteResult<()> {
+fn finish_delta(
+    db: &Db<'_>,
+    req: &Value,
+    base: &Value,
+    digest: &str,
+    observed: &str,
+) -> WriteResult<()> {
     let sid = text(req, "source_id")?;
     let (rev, version, hash, extractor, ontology) = token(req)?;
     let applied = now();
@@ -753,7 +776,7 @@ fn finish_delta(db: &Db<'_>, req: &Value, digest: &str, observed: &str) -> Write
     db.write_one(
         "INSERT INTO lifecycle_versions (source_id,revision,token,state,observed_at,applied_at)
          VALUES (?,?,?,'applied',?,?)",
-        (sid, rev, version_token(req)?, observed, applied),
+        (sid, rev, version_token(req, Some(base))?, observed, applied),
     )?;
     // Preserve both logical generations for approvals, history and replay.
     db.write_one(

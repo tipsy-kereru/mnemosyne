@@ -25,7 +25,7 @@ except ModuleNotFoundError as exc:
         raise
     _native = None
 
-if getattr(_native, "LIFECYCLE_FORMAT", None) != 1:
+if getattr(_native, "LIFECYCLE_FORMAT", None) != 2:
     _native = None
 elif getattr(_native, "SQLITE_DRIVER_FORMAT", None) == 1 and not hasattr(
     sqlite3.Connection, "enable_load_extension"
@@ -125,11 +125,22 @@ def init_lifecycle_schema(conn, db_path):
                 PRIMARY KEY(source_id, revision)) WITHOUT ROWID""")
             conn.execute("""CREATE TABLE lifecycle_evidence (
                 source_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
-                target_id TEXT NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL,
-                PRIMARY KEY(source_id,revision,kind,target_id))""")
+                target_id TEXT NOT NULL, payload TEXT NOT NULL, active INTEGER NOT NULL)""")
+            conn.execute("""CREATE INDEX lifecycle_evidence_key ON lifecycle_evidence(
+                substr(source_id,-12),revision,kind,target_id)""")
+            for op, event, exclude in (
+                ("insert", "INSERT", ""),
+                ("update", "UPDATE OF source_id,revision,kind,target_id", "AND rowid!=OLD.rowid"),
+            ):
+                conn.execute(f"""CREATE TRIGGER lifecycle_key_{op} BEFORE {event} ON lifecycle_evidence
+                    WHEN EXISTS(SELECT 1 FROM lifecycle_evidence
+                        WHERE substr(source_id,-12)=substr(NEW.source_id,-12)
+                        AND revision=NEW.revision AND kind=NEW.kind AND target_id=NEW.target_id
+                        AND source_id=NEW.source_id {exclude})
+                    BEGIN SELECT RAISE(ABORT,'duplicate lifecycle evidence'); END""")
             conn.execute(
                 "CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence"
-                "(substr(CAST(target_id AS BLOB),-16)) WHERE active=1"
+                "(substr(CAST(target_id AS BLOB),-8)) WHERE active=1"
             )
             conn.execute("""CREATE TABLE lifecycle_managed (
                 kind TEXT NOT NULL, target_id TEXT NOT NULL, scope_id TEXT,
@@ -146,8 +157,9 @@ def init_lifecycle_schema(conn, db_path):
                 scope_id TEXT, change_json TEXT NOT NULL, active INTEGER NOT NULL,
                 generation INTEGER NOT NULL, created_at TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE lifecycle_jobs (
-                job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
-                completed_at TEXT NOT NULL) WITHOUT ROWID""")
+                job_id TEXT NOT NULL, request_digest TEXT NOT NULL, result TEXT NOT NULL,
+                completed_at TEXT NOT NULL, id_size INTEGER NOT NULL CHECK(id_size=length(job_id)),
+                PRIMARY KEY(id_size,job_id)) WITHOUT ROWID""")
             conn.execute("""CREATE TABLE lifecycle_reviews (
                 record_id TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
                 detail TEXT NOT NULL, PRIMARY KEY(record_id,source_id,revision))""")
@@ -188,7 +200,8 @@ class LifecycleStore:
                 scope = self._target_scope(target_kind, target_id)
                 if target_kind == "source":
                     evidence = self.conn.execute(
-                        "SELECT * FROM lifecycle_evidence WHERE source_id=? ORDER BY revision,kind,target_id",
+                        """SELECT * FROM lifecycle_evidence WHERE source_id=?1
+                           AND substr(source_id,-12)=substr(?1,-12) ORDER BY revision,kind,target_id""",
                         (target_id,),
                     ).fetchall()
                     source = self._source(target_id)
@@ -200,11 +213,21 @@ class LifecycleStore:
                         )
                     ]
                     if source["kind"] == "local-code-project":
+                        previous = None
                         for version in versions:
                             token = json.loads(version["token"])
                             if "retired" in token and "source_version" not in token:
+                                if "extractor_version" not in token:
+                                    pair = token.pop("versions", None)
+                                    if pair is None:
+                                        if not previous or previous["revision"] != version["revision"] - 1:
+                                            raise LifecycleError("missing project version base")
+                                        pair = previous["extractor_version"], previous["ontology_version"]
+                                    token["extractor_version"], token["ontology_version"] = pair
+                                    token["revision"] = version["revision"]
                                 token["source_version"] = token["content_hash"]
                                 version["token"] = _json(token)
+                            previous = token
                 else:
                     evidence = self.conn.execute(
                         "SELECT * FROM lifecycle_evidence WHERE kind=? AND target_id=? ORDER BY source_id,revision",
@@ -241,6 +264,14 @@ class LifecycleStore:
             self.conn.execute("PRAGMA synchronous=FULL")
             try:
                 self.conn.execute("BEGIN IMMEDIATE")
+                if not self.conn.execute("""
+                    SELECT 1 WHERE EXISTS(SELECT 1 FROM sqlite_master
+                        WHERE name='sqlite_autoindex_lifecycle_evidence_1')
+                    OR (SELECT count(*) FROM sqlite_master WHERE tbl_name='lifecycle_evidence'
+                        AND ((type='index' AND name='lifecycle_evidence_key') OR
+                             (type='trigger' AND name IN ('lifecycle_key_insert','lifecycle_key_update'))))=3
+                """).fetchone():
+                    raise LifecycleError("incomplete lifecycle schema")
                 if self.conn.execute(
                     "UPDATE lifecycle_state SET writing=1 WHERE id=1 AND writing=0"
                 ).rowcount != 1:
@@ -262,6 +293,18 @@ class LifecycleStore:
             "SELECT 1 FROM lifecycle_managed WHERE kind=? AND target_id=?", (kind, target_id)
         ).fetchone():
             raise LifecycleError("lifecycle-managed record: use lifecycle API")
+
+    def _ordered_jobs(self):
+        return self.conn.execute(
+            "SELECT 1 FROM pragma_table_info('lifecycle_jobs') WHERE name='id_size'"
+        ).fetchone() is not None
+
+    def _record_job(self, job_id, digest, result, ordered):
+        self.conn.execute(
+            "INSERT INTO lifecycle_jobs VALUES (?,?,?,?,length(?1))" if ordered else
+            "INSERT INTO lifecycle_jobs VALUES (?,?,?,?)",
+            (job_id, digest, _json(result), _now()),
+        )
 
     def apply(self, request: dict) -> dict:
         if not isinstance(request, dict):
@@ -306,13 +349,18 @@ class LifecycleStore:
                 _text(request, "job_id") if action in {"replace", "delete", "execute"} else None
             )
             if job_id:
+                ordered = self._ordered_jobs()
                 job = self.conn.execute(
-                    "SELECT * FROM lifecycle_jobs WHERE job_id=?", (job_id,)
+                    "SELECT * FROM lifecycle_jobs WHERE id_size=length(?1) AND job_id=?1" if ordered else
+                    "SELECT * FROM lifecycle_jobs WHERE job_id=?",
+                    (job_id,),
                 ).fetchone()
                 if job:
                     if job["request_digest"] != digest:
                         raise LifecycleError("job_id reused for a different request")
                     stored = json.loads(job["result"])
+                    if action == "replace" and "retired" in request:
+                        stored["source_id"] = request["source_id"]
                     return {
                         **stored,
                         "status": "duplicate",
@@ -322,10 +370,7 @@ class LifecycleStore:
             result = handlers[action](request)
             result.update(self.status())
             if job_id:
-                self.conn.execute(
-                    "INSERT INTO lifecycle_jobs VALUES (?,?,?,?)",
-                    (job_id, digest, _json(result), _now()),
-                )
+                self._record_job(job_id, digest, result, ordered)
         # The Python writer has no delta. nx_graph detects the commit via total_changes.
         return result
 
@@ -507,7 +552,10 @@ class LifecycleStore:
         ):
             raise LifecycleError("user-note revision requires a bound revise-note approval")
         sid, revision = source["source_id"], source["revision"]
-        self.conn.execute("UPDATE lifecycle_evidence SET active=0 WHERE source_id=?", (sid,))
+        self.conn.execute(
+            "UPDATE lifecycle_evidence SET active=0 WHERE source_id=?1 AND substr(source_id,-12)=substr(?1,-12)",
+            (sid,),
+        )
         self.conn.executemany(
             "INSERT INTO lifecycle_evidence VALUES (?,?,?,?,?,1)",
             [
@@ -552,7 +600,8 @@ class LifecycleStore:
                 raise LifecycleError("deletion needs a new source revision")
             return {"status": "duplicate", "source_id": source["source_id"]}
         self.conn.execute(
-            "UPDATE lifecycle_evidence SET active=0 WHERE source_id=?", (source["source_id"],)
+            "UPDATE lifecycle_evidence SET active=0 WHERE source_id=?1 AND substr(source_id,-12)=substr(?1,-12)",
+            (source["source_id"],),
         )
         self._finish_source(source, digest, req["checkpoint"], "deleted")
         self._bump()

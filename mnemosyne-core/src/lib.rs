@@ -75,7 +75,7 @@ fn mnemosyne_core(_py: Python, m: &PyModule) -> PyResult<()> {
     // Register database functions
     #[cfg(feature = "host-sqlite")]
     {
-        m.add("LIFECYCLE_FORMAT", 1)?;
+        m.add("LIFECYCLE_FORMAT", 2)?;
         m.add("SQLITE_DRIVER_FORMAT", 1)?;
         m.add("PROJECTION_FORMAT", 3)?;
         m.add("GRAPH_READ_FORMAT", 2)?;

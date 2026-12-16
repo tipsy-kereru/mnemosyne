@@ -319,10 +319,7 @@ def _index(
                 raise ValueError("concurrent document observation")
             result = store._replace(req)
             result.update(store.status())
-            conn.execute(
-                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?)",
-                (req["job_id"], lifecycle._digest(req), lifecycle._json(result), lifecycle._now()),
-            )
+            store._record_job(req["job_id"], lifecycle._digest(req), result, store._ordered_jobs())
     return stats
 
 

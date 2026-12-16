@@ -300,7 +300,7 @@ def test_project_job_collision_rolls_back_delta_and_allows_retry(graph, tmp_path
 
     for digest, error in [(job[1], "job already exists"), ("different", "job_id reused")]:
         with conn:
-            conn.execute("INSERT INTO lifecycle_jobs VALUES (?,?,?,?)", (job[0], digest, *job[2:]))
+            conn.execute("INSERT INTO lifecycle_jobs VALUES (?,?,?,?,?)", (job[0], digest, *job[2:]))
         with pytest.raises(ValueError, match=error):
             project(graph, root)
         assert tuple(conn.execute("SELECT generation,writing FROM lifecycle_state").fetchone()) == (
@@ -348,7 +348,9 @@ def test_project_history_and_job_replay_keep_original_revision(graph, tmp_path, 
     history = store.inspect("source", sid)
     first, body, rename = [json.loads(v["token"]) for v in history["versions"]]
     assert "retired" not in first and body["retired"] == [] and rename["retired"]
-    assert body["source_version"] == body["content_hash"] == req["content_hash"]
+    assert body == {k: req[k] for k in (
+        "revision", "source_version", "content_hash", "extractor_version", "ontology_version", "retired",
+    )}
     assert rename["source_version"] == rename["content_hash"] != body["source_version"]
     expected = {
         "source_id": sid, "status": "duplicate", "entities": 0, "relations": 0,
@@ -357,6 +359,10 @@ def test_project_history_and_job_replay_keep_original_revision(graph, tmp_path, 
     assert store.apply(req) == expected
     monkeypatch.setattr(lifecycle, "_native", None)
     assert store.apply(req) == expected
+    with graph.conn:
+        graph.conn.execute("DELETE FROM lifecycle_versions WHERE revision=2")
+    with pytest.raises(lifecycle.LifecycleError, match="missing project version base"):
+        store.inspect("source", sid)
 
 
 def test_project_stamps_forced_reads_and_same_size_rewrite(graph, tmp_path):

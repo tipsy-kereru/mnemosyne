@@ -385,22 +385,27 @@ pub(super) fn track_retirements(db: &Db<'_>) -> WriteResult<()> {
         )?
         .exists(())?
     {
-        db.batch(
-            "DROP TRIGGER lifecycle_project_revision;
-             CREATE TRIGGER lifecycle_project_retire AFTER UPDATE OF active ON lifecycle_evidence
-             WHEN OLD.active=1 AND NEW.active=0
-             BEGIN
-                INSERT OR IGNORE INTO lifecycle_projection_dirty VALUES (OLD.kind,OLD.target_id);
-             END;
-             CREATE TRIGGER lifecycle_project_revision AFTER UPDATE OF applied_revision ON lifecycle_sources
-             BEGIN
-                INSERT OR IGNORE INTO lifecycle_projection_dirty
-                SELECT kind,target_id FROM lifecycle_evidence
-                WHERE source_id=NEW.source_id AND revision=NEW.applied_revision;
-             END;"
-        )?;
+        db.batch("DROP TRIGGER main.lifecycle_project_revision")?;
+        install_retirements(db)?;
     }
     Ok(())
+}
+
+pub(super) fn install_retirements(db: &Db<'_>) -> WriteResult<()> {
+    db.batch(
+        "CREATE TRIGGER lifecycle_project_retire AFTER UPDATE OF active ON lifecycle_evidence
+         WHEN OLD.active=1 AND NEW.active=0
+         BEGIN
+            INSERT OR IGNORE INTO lifecycle_projection_dirty VALUES (OLD.kind,OLD.target_id);
+         END;
+         CREATE TRIGGER lifecycle_project_revision AFTER UPDATE OF applied_revision ON lifecycle_sources
+         BEGIN
+            INSERT OR IGNORE INTO lifecycle_projection_dirty
+            SELECT kind,target_id FROM lifecycle_evidence
+            WHERE source_id=NEW.source_id AND substr(source_id,-12)=substr(NEW.source_id,-12)
+              AND revision=NEW.applied_revision;
+         END;",
+    )
 }
 
 // Keep the full source for outgoing and FK probes. The target bucket only
@@ -438,7 +443,8 @@ pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='lifecycle_evidence_active'
             AND sql IN ('CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(active,kind,target_id)',
                         'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,target_id) WHERE active=1',
-                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1')),
+                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(kind,substr(CAST(target_id AS BLOB),-16)) WHERE active=1',
+                        'CREATE INDEX lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-16)) WHERE active=1')),
          EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_relations_source'
             AND sql='CREATE INDEX idx_relations_source ON relations(source_id)'),
          (SELECT sql FROM sqlite_master WHERE type='index' AND name='lifecycle_project_pair'),
@@ -452,7 +458,7 @@ pub(super) fn compact_indexes(db: &Db<'_>, migrate: bool) -> WriteResult<()> {
     if migrate && wide_target {
         db.batch(
             "DROP INDEX main.lifecycle_evidence_active;
-             CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-16)) WHERE active=1;",
+             CREATE INDEX main.lifecycle_evidence_active ON lifecycle_evidence(substr(CAST(target_id AS BLOB),-8)) WHERE active=1;",
         )?;
     }
     if migrate && wide_source {
@@ -509,6 +515,7 @@ fn prepare_projection(db: &Db<'_>) -> WriteResult<bool> {
                 OR NOT EXISTS (
                     SELECT 1 FROM lifecycle_evidence e JOIN lifecycle_sources s USING(source_id)
                     WHERE e.kind='entity' AND e.target_id=d.target_id AND e.active=1
+                    AND substr(CAST(e.target_id AS BLOB),-8)=substr(CAST(d.target_id AS BLOB),-8)
                     AND substr(CAST(e.target_id AS BLOB),-16)=substr(CAST(d.target_id AS BLOB),-16)
                     AND NOT EXISTS (SELECT 1 FROM lifecycle_changes c
                         WHERE c.target_kind='source' AND c.target_id=e.source_id AND c.active=1
@@ -578,7 +585,7 @@ impl Initial<'_> {
                     ?2,?2,?3,s.scope_id,s.source_channel
              FROM lifecycle_state g CROSS JOIN lifecycle_sources s
              CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
-             WHERE g.id=1 AND g.writing=1 AND s.source_id=?1
+             WHERE g.id=1 AND g.writing=1 AND s.source_id=?1 AND substr(e.source_id,-12)=substr(?1,-12)
                AND e.revision=1 AND e.kind='entity' AND e.active=1 AND e.target_id>?5
              ORDER BY e.target_id LIMIT ?4", (self.source, at, generation, limit, after))
         };
@@ -624,7 +631,7 @@ impl Initial<'_> {
                     ?2,?3,s.scope_id,s.source_channel
              FROM lifecycle_state g CROSS JOIN lifecycle_sources s
              CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
-             WHERE g.id=1 AND g.writing=1 AND s.source_id=?1
+             WHERE g.id=1 AND g.writing=1 AND s.source_id=?1 AND substr(e.source_id,-12)=substr(?1,-12)
                AND e.revision=1 AND e.kind='relation' AND e.active=1
              ORDER BY e.target_id", (self.source, at, generation, defaults.as_str()))?;
         if nodes != self.entities || history != nodes || edges != self.relations {
@@ -750,7 +757,9 @@ pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<
             "SELECT e.kind,e.target_id,e.source_id,e.revision,e.payload,s.location,s.scope_id,s.source_channel
          FROM lifecycle_projection_dirty d CROSS JOIN lifecycle_evidence e USING(kind,target_id)
          JOIN lifecycle_sources s ON s.source_id=e.source_id
-         WHERE e.active=1 AND substr(CAST(e.target_id AS BLOB),-16)=substr(CAST(d.target_id AS BLOB),-16)
+         WHERE e.active=1
+         AND substr(CAST(e.target_id AS BLOB),-8)=substr(CAST(d.target_id AS BLOB),-8)
+         AND substr(CAST(e.target_id AS BLOB),-16)=substr(CAST(d.target_id AS BLOB),-16)
          AND NOT EXISTS (
              SELECT 1 FROM lifecycle_changes c WHERE c.target_kind='source' AND c.target_id=e.source_id
              AND c.active=1 AND c.action IN ('archive','exclude'))"

@@ -4,6 +4,10 @@ SELECT 1 FROM lifecycle_state WHERE id=1 AND writing=0 AND generation>=0
      'entity_history','lifecycle_state','lifecycle_sources','lifecycle_versions',
      'lifecycle_evidence','lifecycle_managed','lifecycle_legacy','lifecycle_approvals',
      'lifecycle_changes','lifecycle_jobs','lifecycle_reviews'))=11
+ AND (EXISTS (SELECT 1 FROM sqlite_master WHERE name='sqlite_autoindex_lifecycle_evidence_1')
+      OR (SELECT count(*) FROM sqlite_master WHERE tbl_name='lifecycle_evidence' AND
+          ((type='index' AND name='lifecycle_evidence_key') OR
+           (type='trigger' AND name IN ('lifecycle_key_insert','lifecycle_key_update'))))=3)
  AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (
      'lifecycle_guard_entities_insert','lifecycle_guard_entities_update','lifecycle_guard_entities_delete',
      'lifecycle_guard_relations_insert','lifecycle_guard_relations_update','lifecycle_guard_relations_delete',
