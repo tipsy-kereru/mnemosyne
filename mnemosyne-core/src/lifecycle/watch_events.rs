@@ -265,6 +265,10 @@ impl Events {
         })
     }
 
+    pub(super) fn idle(&self) -> bool {
+        self.inbox.pending.lock().unwrap().times.is_none()
+    }
+
     pub(super) fn next(&mut self, timeout: Duration) -> WriteResult<Option<Batch>> {
         let start = Instant::now();
         let mut pending = self.inbox.pending.lock().unwrap();

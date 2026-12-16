@@ -336,7 +336,10 @@ def test_project_can_edit_with_a_live_reader_or_checkpoint_restriction(graph, tm
 
 
 @pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 51), reason="requires a read-only WAL probe")
-def test_project_checkpoint_overlaps_only_real_edits_with_default_policy(graph, tmp_path):
+@pytest.mark.parametrize("padding_pages", [3900, 4200])
+def test_project_checkpoint_overlaps_only_real_edits_with_default_policy(
+    graph, tmp_path, padding_pages
+):
     register(graph, tmp_path)
     path = tmp_path / "worker.py"
     path.write_bytes(b"def f(): return 0\n")
@@ -346,7 +349,7 @@ def test_project_checkpoint_overlaps_only_real_edits_with_default_policy(graph, 
     def wal():
         return tuple(conn.execute("PRAGMA main.wal_checkpoint(NOOP)").fetchone())
 
-    # Seed a nearly full WAL in one transaction rather than thousands of saves.
+    # An existing WAL can already be over the automatic threshold when the policy changes.
     conn.executescript("""
         PRAGMA wal_autocheckpoint=0;
         CREATE TABLE padding(data BLOB);
@@ -354,11 +357,11 @@ def test_project_checkpoint_overlaps_only_real_edits_with_default_policy(graph, 
     """)
     size = conn.execute("PRAGMA page_size").fetchone()[0]
     with conn:
-        conn.execute("INSERT INTO padding VALUES(zeroblob(?))", (3900 * size,))
+        conn.execute("INSERT INTO padding VALUES(zeroblob(?))", (padding_pages * size,))
     path.write_bytes(b"def f(): return 1\n")
     assert project(graph, tmp_path)["parsed_files"] == 1
     busy, pages, copied = wal()
-    assert busy == copied == 0 and 3840 <= pages < 4096
+    assert busy == copied == 0 and pages >= padding_pages
 
     conn.execute("PRAGMA wal_autocheckpoint=1000")
     assert project(graph, tmp_path)["parsed_files"] == 0
@@ -367,8 +370,57 @@ def test_project_checkpoint_overlaps_only_real_edits_with_default_policy(graph, 
     assert wal() == (0, pages, 0)
     assert project(graph, tmp_path)["parsed_files"] == 1
     assert wal()[1] < pages
-    assert conn.execute("SELECT length(data) FROM padding").fetchone()[0] == 3900 * size
+    assert conn.execute("SELECT length(data) FROM padding").fetchone()[0] == padding_pages * size
     assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 51), reason="requires a read-only WAL probe")
+def test_watcher_backfills_after_queued_edits_without_another_save(graph, tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    register(graph, root)
+    path = root / "worker.py"
+    path.write_bytes(b"def work(): pass\n")
+    project(graph, root)
+    conn = graph.conn
+    conn.executescript("""
+        PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE padding(data BLOB);
+        PRAGMA wal_checkpoint(TRUNCATE);
+    """)
+    size = conn.execute("PRAGMA page_size").fetchone()[0]
+    with conn:
+        conn.execute("INSERT INTO padding VALUES(zeroblob(?))", (3800 * size,))
+
+    class Finished(Exception):
+        pass
+
+    delivered = []
+
+    def emit(line):
+        event = json.loads(line)
+        assert event["event"] != "error", event
+        _, pages, copied = conn.execute("PRAGMA wal_checkpoint(NOOP)").fetchone()
+        if event["event"] == "ready":
+            assert pages < 3840
+            conn.execute("PRAGMA wal_autocheckpoint=1000")
+            path.write_bytes(b"".join(f"def work{i}(): pass\n".encode() for i in range(12)))
+        elif event["reason"] == "change":
+            assert pages >= 3840 and copied == 0
+            assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
+            delivered.append(pages)
+            if len(delivered) == 1:
+                assert pages < 4096
+                path.write_bytes(path.read_bytes() + b"def queued(): pass\n")
+        else:
+            assert event["reason"] == "periodic" and not event["stats"]["parsed_files"]
+            assert len(delivered) == 2 and delivered[0] < delivered[1] == pages == copied
+            raise Finished
+
+    with pytest.raises(Finished):
+        lifecycle._native.watch_project(
+            conn, root, graph.db_path, None, "cli", [], 25, 1, emit
+        )
 
 
 def test_project_job_collision_rolls_back_delta_and_allows_retry(graph, tmp_path):
@@ -1085,6 +1137,14 @@ def test_incremental_unresolved_ambiguity_and_reversion_match_clean_rebuild(grap
     (root / "worker.py").write_bytes(b"def fn(): pass\n")
     compare(1)
     assert _project_checkpoint(graph.conn)[3]["client.py"] == ["worker.py"]
+
+    # An unchanged declaration can gain or lose calls without moving or changing its ID.
+    (root / "worker.py").write_bytes(b"def fn(): return helper()\ndef helper(): pass\n")
+    compare(1)
+    (root / "worker.py").write_bytes(b"def fn(): return other()\ndef helper(): pass\n")
+    compare(1)
+    (root / "worker.py").write_bytes(b"def fn(): return other()\n\ndef helper(): pass\n")
+    compare(1)
 
 
 def test_body_only_delta_publishes_pending_legacy_relation(graph, tmp_path):

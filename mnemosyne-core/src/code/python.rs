@@ -245,6 +245,30 @@ pub(super) fn extract(
     let mut branches = 0;
     loop {
         let node = cursor.node();
+        // Only composite nodes contribute facts; skip kind and binding lookups for tokens.
+        if !cursor.goto_first_child() {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+                if let Some(Frame::Definition {
+                    parent: outer,
+                    caller: owner,
+                    index,
+                    branches: start,
+                }) = stack.pop()
+                {
+                    parent = outer;
+                    caller = owner;
+                    // Prefix counts include nested branches without rescanning any function body.
+                    let entity = &mut out.entities[index];
+                    if entity.kind == "function" {
+                        entity.properties.complexity = Some(1 + branches - start);
+                    }
+                }
+            }
+            continue;
+        }
         let mut frame = Frame::Other;
         match node.kind() {
             "module" => frame = Frame::Module,
@@ -345,29 +369,6 @@ pub(super) fn extract(
                 }
             }
         }
-        if cursor.goto_first_child() {
-            stack.push(frame);
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return;
-            }
-            if let Some(Frame::Definition {
-                parent: outer,
-                caller: owner,
-                index,
-                branches: start,
-            }) = stack.pop()
-            {
-                parent = outer;
-                caller = owner;
-                // Prefix counts include nested branches without rescanning any function body.
-                let entity = &mut out.entities[index];
-                if entity.kind == "function" {
-                    entity.properties.complexity = Some(1 + branches - start);
-                }
-            }
-        }
+        stack.push(frame);
     }
 }

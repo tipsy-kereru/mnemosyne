@@ -31,6 +31,13 @@ pub(crate) struct Watch {
 }
 
 impl Db<'_> {
+    fn idle_checkpoint(&self, version: i64) -> WriteResult<()> {
+        if self.pending_checkpoint()?.is_some() && self.data_version()? == version {
+            self.project_checkpoint("PRAGMA main.wal_checkpoint(PASSIVE)")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn data_version(&self) -> WriteResult<i64> {
         Ok(self
             .conn
@@ -143,6 +150,16 @@ impl Watch {
             (line, baseline) = self.index(&db, batch, baseline)?;
             writeln!(out, "{line}")?;
             out.flush()?;
+            if let Some(state) = baseline.as_ref().filter(|state| state.committed) {
+                // Give a burst its usual debounce interval before starting any backfill.
+                batch = events.next(Duration::from_millis(self.debounce_ms))?;
+                if batch.is_some() {
+                    continue;
+                }
+                if events.idle() {
+                    db.idle_checkpoint(state.version)?;
+                }
+            }
             loop {
                 batch = events.next(Duration::from_secs(86400))?;
                 if batch.is_some() {
@@ -198,11 +215,26 @@ pub fn watch_project(
         let committed = changes()?;
         emit.call1((line,))?;
         // Wait outside both the SQLite callback and the GIL, checking Ctrl-C while idle.
+        let mut idle = resident.as_ref().filter(|state| state.committed);
         loop {
-            batch = py.allow_threads(|| events.next(Duration::from_millis(250)))?;
+            let timeout = if idle.is_some() {
+                Duration::from_millis(debounce_ms.min(250))
+            } else {
+                Duration::from_millis(250)
+            };
+            batch = py.allow_threads(|| events.next(timeout))?;
             py.check_signals()?;
             if batch.is_some() {
                 break;
+            }
+            if let Some(state) = idle.take() {
+                if events.idle() && changes()? == committed {
+                    let version = state.version;
+                    driver::run(conn, move |db| {
+                        db.idle_checkpoint(version)?;
+                        Ok(driver::Response::Maintenance)
+                    })?;
+                }
             }
         }
         baseline = if changes()? == committed {

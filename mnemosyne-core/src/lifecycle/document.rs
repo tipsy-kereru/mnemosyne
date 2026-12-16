@@ -232,25 +232,30 @@ impl Db<'_> {
         }
     }
 
-    pub(super) fn checkpoint_due(&self) -> WriteResult<bool> {
+    pub(super) fn pending_checkpoint(&self) -> WriteResult<Option<i64>> {
         // Older SQLite treats an unknown checkpoint mode as PASSIVE, not a probe.
-        Ok(rusqlite::version_number() >= 3_051_000
-            && self.conn.is_autocommit()
-            && self.default_project_wal()?
-            && matches!(
-                self.project_checkpoint("PRAGMA main.wal_checkpoint(NOOP)")?,
-                Some((0, 3840..=4095, 0))
-            )
-            && self
-                .conn
-                .query_row("PRAGMA synchronous", (), |r| r.get::<_, i64>(0))?
-                > 0)
+        if rusqlite::version_number() < 3_051_000
+            || !self.conn.is_autocommit()
+            || !self.default_project_wal()?
+        {
+            return Ok(None);
+        }
+        let Some((0, frames @ 3840.., 0)) =
+            self.project_checkpoint("PRAGMA main.wal_checkpoint(NOOP)")?
+        else {
+            return Ok(None);
+        };
+        let sync: i64 = self
+            .conn
+            .query_row("PRAGMA synchronous", (), |r| r.get(0))?;
+        Ok((sync > 0).then_some(frames))
     }
 
     pub(super) fn commit_index(
         &self,
         req: Value,
         groups: [Vec<source::Claim>; 2],
+        burst: bool,
         validate: impl FnOnce() -> WriteResult<()>,
     ) -> WriteResult<()> {
         // Stream the same sorted request as before, without expanding the two arrays.
@@ -290,7 +295,12 @@ impl Db<'_> {
         if bulk {
             self.conn.pragma_update(None, "cache_size", -cache_kib)?;
         } else if batch_wal {
-            self.batch("PRAGMA wal_autocheckpoint=4096")?;
+            // Keep the same 256-frame safety margin when the watcher defers to idle.
+            self.batch(if burst {
+                "PRAGMA wal_autocheckpoint=4352"
+            } else {
+                "PRAGMA wal_autocheckpoint=4096"
+            })?;
         }
         let result = self.transaction(true, || {
             self.document_scope(req["scope_id"].as_str())?;
@@ -427,7 +437,7 @@ impl Db<'_> {
                 "revision":revision,"source_version":hash,"content_hash":hash,"extractor_version":extractor,
                 "ontology_version":ontology, "location":location, "kind":kind, "scope_id":scope,
                 "source_channel":channel,"checkpoint":{"content_hash":hash},"complete":true});
-            self.commit_index(req, [entities, relations], || {
+            self.commit_index(req, [entities, relations], false, || {
                 if code {
                     self.check_index_mode(scope, "local-code-project")?;
                 }

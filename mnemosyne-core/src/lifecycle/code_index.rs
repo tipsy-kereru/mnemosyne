@@ -203,7 +203,7 @@ pub(super) fn evidence(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| invalid("invalid code path"))?;
-    let ids = graph.declare(sid.to_owned(), name, lang, &parsed, false)?;
+    let ids = graph.declare(sid.to_owned(), name, lang, &parsed, false, 0)?;
     graph.connect(&ids, &parsed, None)?;
     Ok((graph.entities, graph.relations))
 }
@@ -230,6 +230,7 @@ pub(super) fn project_evidence(
     sid: &str,
     files: &Files,
     links: &[Option<code::resolve::Links>],
+    unchanged: &BTreeMap<&str, usize>,
 ) -> WriteResult<(Vec<Claim>, Vec<Claim>)> {
     let mut graph = Graph::default();
     let mut ids = ProjectIds::default();
@@ -270,6 +271,7 @@ pub(super) fn project_evidence(
                 language(Path::new(path))?,
                 parsed,
                 true,
+                unchanged.get(path.as_str()).copied().unwrap_or(0),
             )?;
             ids.selected.insert(index, file);
         } else if let Some(target) = ids.external.get_mut(&index) {
@@ -313,6 +315,7 @@ impl Graph {
         language: &str,
         parsed: &code::Parsed,
         project: bool,
+        unchanged: usize,
     ) -> WriteResult<Ids> {
         #[derive(Serialize)]
         struct ModuleProperties<'a> {
@@ -340,6 +343,11 @@ impl Graph {
             let id = symbol_id(&sid, symbol, occurrence);
             if symbol.name.trim().is_empty() {
                 return Err(invalid("name must be a nonempty string"));
+            }
+            // Calls and imports still need the original symbol indices and overload IDs.
+            if ids.len() < unchanged {
+                ids.push(id);
+                continue;
             }
             let props = &symbol.properties;
             self.entities.push(Claim::generated(
@@ -468,7 +476,7 @@ fn repeated_calls_keep_module_local_ordinals_and_request_shape() {
         )
     }));
     let links = code::resolve::link(&files, None, None);
-    let (entities, relations) = project_evidence("src", &files, &links).unwrap();
+    let (entities, relations) = project_evidence("src", &files, &links, &BTreeMap::new()).unwrap();
     let targets = json!(entities);
     let calls = json!(relations);
     for (module, path) in ["a.py", "b.py"].into_iter().enumerate() {
@@ -501,7 +509,7 @@ fn generated_claims_match_canonical_json_and_checkpoint_bytes() {
     );
     let files = Files::from([("a\"b.py".into(), loaded)]);
     let links = code::resolve::link(&files, None, None);
-    let (entities, relations) = project_evidence("src", &files, &links).unwrap();
+    let (entities, relations) = project_evidence("src", &files, &links, &BTreeMap::new()).unwrap();
     for claim in entities.iter().chain(&relations) {
         let data = json!(claim);
         assert_eq!(serde_json::to_string(claim).unwrap(), data.to_string());
@@ -520,12 +528,12 @@ fn selected_import_preserves_external_overload_id() {
     ]);
     let mut links = [Some(code::resolve::Links::default()), None];
     links[0].as_mut().unwrap().symbols.insert((1, 1));
-    let (entities, relations) = project_evidence("src", &files, &links).unwrap();
+    let (entities, relations) = project_evidence("src", &files, &links, &BTreeMap::new()).unwrap();
     assert_eq!(entities.len(), 1);
     assert_eq!(json!(entities[0])["name"], "a.py");
     assert_eq!(relations.len(), 1);
     links[1] = Some(code::resolve::Links::default());
-    let (full, _) = project_evidence("src", &files, &links).unwrap();
+    let (full, _) = project_evidence("src", &files, &links, &BTreeMap::new()).unwrap();
     let second = full
         .iter()
         .map(|entity| json!(entity))

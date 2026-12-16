@@ -71,6 +71,7 @@ struct FileEdit {
 #[derive(Default)]
 pub(super) struct Resident {
     pub(super) version: i64,
+    pub(super) committed: bool,
     source_id: String,
     checkpoint: Checkpoint,
     reverse: ReverseIndex,
@@ -216,7 +217,8 @@ fn scan(
         true
     });
     let parse = updates.is_some();
-    let syntax = syntax.filter(|_| !full && (!events || direct));
+    let initial = previous.hashes.is_empty();
+    let syntax = syntax.filter(|_| initial || (!full && (!events || direct)));
     let read = |file: &PathBuf, changed: Option<&SyncSender<()>>| -> WriteResult<ScannedFile> {
         let name = file
             .strip_prefix(root)
@@ -249,7 +251,7 @@ fn scan(
                         // One signal is enough; parsing must not wait for the checkpoint.
                         let _ = tx.try_send(());
                     }
-                    parse_file(&name, file, bytes, syntax)
+                    parse_file(&name, file, bytes, syntax, initial)
                 })
                 .transpose()?;
             (hash, facts)
@@ -284,8 +286,9 @@ fn scan(
             let pending = checkpoint.map(|db| (db, sync_channel(1)));
             // Stripe adjacent edits in the same directory across workers. Only the
             // caller updates the ordered maps or touches the SQLite connection.
-            let mut workers = Vec::with_capacity(lanes);
-            for lane in 0..lanes {
+            let first_worker = usize::from(pending.is_none());
+            let mut workers = Vec::with_capacity(lanes - first_worker);
+            for lane in first_worker..lanes {
                 let paths = files.iter().enumerate().skip(lane).step_by(lanes);
                 let changed = pending.as_ref().map(|(_, (tx, _))| tx.clone());
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -294,15 +297,26 @@ fn scan(
                         .collect::<Result<Vec<_>, _>>()
                 })?);
             }
-            // Backfill only already committed frames, on the owner thread, before BEGIN.
+            let mut first = None;
             if let Some((db, (tx, rx))) = pending {
+                // Backfill only already committed frames, on the owner thread, before BEGIN.
                 drop(tx);
                 if rx.recv().is_ok() {
                     db.project_checkpoint("PRAGMA main.wal_checkpoint(PASSIVE)")?;
                 }
+            } else {
+                // Reuse the caller's thread-local parser and stream its lane into the maps.
+                for (i, file) in files.iter().enumerate().step_by(lanes) {
+                    match read(file, None) {
+                        Ok(file) => record(file),
+                        Err(e) => {
+                            first = Some((i, e));
+                            break;
+                        }
+                    }
+                }
             }
             // Report the first failure in discovery order, not worker order.
-            let mut first = None;
             for worker in workers {
                 match worker
                     .join()
@@ -352,6 +366,7 @@ fn parse_file(
     file: &Path,
     mut bytes: Vec<u8>,
     syntax: Option<&SyntaxCache>,
+    initial: bool,
 ) -> WriteResult<(code::Parsed, code::Bindings)> {
     let src = document::source_text(&bytes, path)?;
     let language = code_index::language(Path::new(path))?;
@@ -360,7 +375,7 @@ fn parse_file(
         if bom != 0 {
             bytes.drain(..bom);
         }
-        code::parse_edit(cache, file, language, bytes)
+        code::parse_edit(cache, file, language, bytes, initial)
     } else {
         code::parse_project(language, src.as_bytes())
     }
@@ -413,6 +428,7 @@ impl Slice {
         sid: &str,
         cache: &Checkpoint,
         selected: Option<&BTreeSet<String>>,
+        unchanged: &BTreeMap<&str, usize>,
     ) -> WriteResult<Self> {
         if selected.is_some_and(BTreeSet::is_empty) {
             return Ok(Self::default());
@@ -420,7 +436,8 @@ impl Slice {
         let links =
             code::resolve::link(&cache.files, cache.manifest.go_module.as_deref(), selected);
         let paths: Vec<_> = cache.files.keys().collect();
-        let (entities, relations) = code_index::project_evidence(sid, &cache.files, &links)?;
+        let (entities, relations) =
+            code_index::project_evidence(sid, &cache.files, &links, unchanged)?;
         let mut slice = Self {
             entities,
             relations,
@@ -597,6 +614,7 @@ impl Db<'_> {
         let events = watching && !options.full_scan;
         let mut local = Resident::default();
         let state = resident.unwrap_or(&mut local);
+        let previous_commit = std::mem::take(&mut state.committed);
         if events && !state.source_id.is_empty() && state.source_id != sid {
             return Err(invalid("project registration changed while watching"));
         }
@@ -647,8 +665,16 @@ impl Db<'_> {
         } else {
             self.syntax.filter(|_| !dry_run)
         };
+        let pending = if incremental && !dry_run && !options.full_scan {
+            self.pending_checkpoint()?
+        } else {
+            None
+        };
+        // A queued edit can use the last window. At 4096 frames, even a continuous
+        // burst must backfill during parsing rather than wait for another idle gap.
+        let burst = hit && previous_commit && pending.is_some_and(|frames| frames < 4096);
         let read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
-            let checkpoint = reuse && !dry_run && !options.full_scan && self.checkpoint_due()?;
+            let checkpoint = reuse && pending.is_some() && !burst;
             scan(
                 root,
                 &skip,
@@ -658,7 +684,7 @@ impl Db<'_> {
                 options.full_scan || !reuse,
                 events,
                 Some(updates),
-                syntax,
+                syntax.filter(|_| reuse || prior.is_none()),
                 checkpoint.then_some(self),
             )
         };
@@ -745,7 +771,9 @@ impl Db<'_> {
             cache.cross_file_calls = 0;
             state.reverse = ReverseIndex::default();
             state.hot.clear();
-            state.syntax = SyntaxCache::default();
+            if prior.is_some() {
+                state.syntax = SyntaxCache::default();
+            }
             state.linked = None;
             cache_hits = 0;
         }
@@ -891,10 +919,33 @@ impl Db<'_> {
                 watching && direct && paths.len() == 1 && removed.is_empty() && new_files == 0
             })
             .and_then(BTreeSet::first);
+        // An identical prefix has identical occurrence IDs, payloads and defines edges.
+        // A resident slice, unlike a transient diff, must keep every declaration.
+        let mut unchanged_declarations = BTreeMap::new();
+        if let Some(paths) = selected.as_ref().filter(|_| single.is_none()) {
+            for path in paths {
+                let Some((old, _)) = cache.files.get(path) else {
+                    continue;
+                };
+                let count = match updates.get(path) {
+                    Some((new, _)) => old
+                        .entities
+                        .iter()
+                        .zip(&new.entities)
+                        .take_while(|(a, b)| a == b)
+                        .count(),
+                    None if !removed.contains(path) => old.entities.len(),
+                    None => continue,
+                };
+                if count != 0 {
+                    unchanged_declarations.insert(path.as_str(), count);
+                }
+            }
+        }
         let before = if let Some(paths) = selected.as_ref().filter(|paths| !paths.is_empty()) {
             match state.linked.take() {
                 Some((path, slice)) if Some(&path) == single => slice,
-                _ => Slice::build(&sid, cache, Some(paths))?,
+                _ => Slice::build(&sid, cache, Some(paths), &unchanged_declarations)?,
             }
         } else {
             Slice::default()
@@ -912,7 +963,7 @@ impl Db<'_> {
         } else {
             cache.manifest = manifest;
         }
-        let mut after = Slice::build(&sid, cache, selected.as_ref())?;
+        let mut after = Slice::build(&sid, cache, selected.as_ref(), &unchanged_declarations)?;
         let mut affected: BTreeSet<_> = edits
             .iter()
             .map(|edit| edit.path.as_str())
@@ -1013,7 +1064,7 @@ impl Db<'_> {
             "cross_file_calls":cache.cross_file_calls,
             "graph_digest":cache.digest_graph()?,
         });
-        self.commit_index(req, [delta.entities, delta.relations], || {
+        self.commit_index(req, [delta.entities, delta.relations], burst, || {
             validate(&cache.manifest)?;
             self.save_project_files(
                 &sid,
@@ -1040,6 +1091,7 @@ impl Db<'_> {
         if watching {
             state.source_id = sid;
             state.hot.extend(std::mem::take(&mut cache.files));
+            state.committed = true;
         }
         Ok(stats)
     }
