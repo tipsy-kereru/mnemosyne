@@ -12,7 +12,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from mnemosyne.graph.fts import build_match_term, fts_search_ready
+from mnemosyne.graph.fts import build_match_term, fts_search_ready, ranked_from
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +80,7 @@ class BM25Strategy:
         else:
             results = self._like_fallback(query, where_clauses, where_params, limit)
 
-        # Apply title boost
-        results = self._apply_title_boost(query, results)
-
-        return results
+        return self._apply_title_boost(query, results)
 
     def _fts_search(
         self,
@@ -91,33 +88,18 @@ class BM25Strategy:
         where_clauses: List[str],
         where_params: List[Any],
         limit: int,
-    ) -> List[Tuple[str, float]]:
+    ) -> List[Tuple[str, str, float]]:
         """Search using FTS5 with BM25 ranking."""
         match_expr = build_match_term(query)
 
         if not match_expr:
             return []
 
-        clauses = ["entity_fts MATCH ?"]
-        params = [match_expr]
-        clauses.extend(where_clauses)
-        params.extend(where_params)
-
-        where_sql = " AND ".join(clauses)
-        sql = f"""
-            SELECT e.id, e.name, bm25(entity_fts) as bm25_score
-            FROM entity_fts
-            JOIN entities e ON e.rowid = entity_fts.rowid
-            WHERE {where_sql}
-            ORDER BY bm25(entity_fts) ASC
-            LIMIT ?
-        """
-        params.append(limit)
-
+        sql = "SELECT e.id, e.name, entity_fts.rank " + ranked_from(where_clauses)
         try:
-            rows = self.conn.execute(sql, params).fetchall()
+            rows = self.conn.execute(sql, (match_expr, *where_params, limit))
             # BM25 returns lower scores for better matches, so we invert
-            return [(row["id"], 1.0 / (1.0 + row["bm25_score"])) for row in rows]
+            return [(eid, name, 1.0 / (1.0 + rank)) for eid, name, rank in rows]
         except sqlite3.Error as e:
             logger.warning(f"FTS search failed: {e}")
             return []
@@ -128,7 +110,7 @@ class BM25Strategy:
         where_clauses: List[str],
         where_params: List[Any],
         limit: int,
-    ) -> List[Tuple[str, float]]:
+    ) -> List[Tuple[str, str, float]]:
         """Fallback LIKE search when FTS5 is unavailable."""
         pattern = f"%{query}%"
 
@@ -139,7 +121,7 @@ class BM25Strategy:
 
         where_sql = " AND ".join(clauses)
         sql = f"""
-            SELECT e.id
+            SELECT e.id, e.name
             FROM entities e
             WHERE {where_sql}
             LIMIT ?
@@ -147,39 +129,20 @@ class BM25Strategy:
         params.append(limit)
 
         try:
-            rows = self.conn.execute(sql, params).fetchall()
+            rows = self.conn.execute(sql, params)
             # Uniform scores for LIKE fallback
-            return [(row["id"], 0.5) for row in rows]
+            return [(eid, name, 0.5) for eid, name in rows]
         except sqlite3.Error as e:
             logger.warning(f"LIKE fallback failed: {e}")
             return []
 
     def _apply_title_boost(
-        self, query: str, results: List[Tuple[str, float]]
+        self, query: str, results: List[Tuple[str, str, float]]
     ) -> List[Tuple[str, float]]:
         """Apply title boost for exact or near-exact title matches."""
-        if not results:
-            return results
-
         query_lower = query.lower().strip()
-
-        # Fetch entity names
-        entity_ids = [eid for eid, _ in results]
-        placeholders = ",".join("?" * len(entity_ids))
-
-        rows = self.conn.execute(
-            f"""
-            SELECT id, name FROM entities
-            WHERE id IN ({placeholders})
-            """,
-            entity_ids,
-        ).fetchall()
-
-        name_map = {row["id"]: row["name"] for row in rows}
-
         boosted_results = []
-        for entity_id, score in results:
-            name = name_map.get(entity_id, "")
+        for entity_id, name, score in results:
             name_lower = name.lower() if name else ""
 
             # Exact title match gets highest boost

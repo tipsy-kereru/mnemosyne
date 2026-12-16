@@ -24,6 +24,10 @@ pub(crate) fn resolved_name(
 // Lifecycle publishes current rows here; legacy tombstones remain queryable.
 // IS NOT keeps legacy NULL channels, unlike !=.
 pub(crate) const VISIBLE_ENTITY: &str = "e.source_channel IS NOT 'work-slack'";
+// Let FTS supply rowids in BM25 order before fetching and filtering entities.
+// Pin the rank function per query, even if the table has a custom default.
+pub(crate) const RANKED_ENTITIES: &str =
+    "entity_fts(?, 'bm25()') CROSS JOIN entities e ON e.rowid=entity_fts.rowid";
 // Bind the requested ID directly: SQLite may evaluate a join-derived suffix
 // against the pair index before its cursor is positioned.
 pub(crate) const PAIR_TARGET: &str =

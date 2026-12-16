@@ -11,10 +11,13 @@ Covers:
 
 import logging
 import sqlite3
+from contextlib import closing
 
 import pytest
 
+from mnemosyne.graph.fts import ranked_search
 from mnemosyne.graph.knowledge_graph import KnowledgeGraph, Entity
+from mnemosyne.retrieval.strategies.bm25 import BM25Strategy
 
 
 @pytest.fixture
@@ -173,6 +176,35 @@ class TestFtsBackfill:
 
 
 class TestFtsRankedSearch:
+    @pytest.mark.skipif(not FTS5_AVAILABLE, reason="FTS5 not enabled in this sqlite build")
+    def test_rank_override_and_filter_before_limit(self, kg, db_path):
+        for eid, name, props, channel in [
+            ("hidden", "signal signal signal", {}, "work-slack"),
+            ("body", "other", {"text": "signal"}, "code"),
+            ("z", "signal", {}, "code"),
+            ("a", "signal", {}, "code"),
+        ]:
+            kg.add_entity(
+                Entity(id=eid, type="function", name=name, properties=props,
+                       created_at="", updated_at=""),
+                source_channel=channel,
+            )
+        with kg.conn:
+            kg.conn.execute(
+                "INSERT INTO entity_fts(entity_fts, rank) VALUES('rank','bm25(0,0,100)')"
+            )
+
+        hits = ranked_search(kg.conn, "signal", ["e.source_channel=?"], ["code"], limit=2)
+        assert [r["id"] for r in hits] == ["z", "a"]
+        with closing(BM25Strategy(db_path)) as strategy:
+            filters = {"source_channel": "code"}
+            hits = strategy.search("signal", limit=1, filters=filters)
+            assert hits[0][0] == "z" and hits[0][1] > 2.0
+            strategy.fts_ready = False
+            assert strategy.search("signal", filters=filters) == [
+                ("z", 1.0), ("a", 1.0), ("body", 0.5)
+            ]
+
     @pytest.mark.skipif(not FTS5_AVAILABLE, reason="FTS5 not enabled in this sqlite build")
     def test_search_partial_name_returns_match(self, kg):
         """AC1: search:auth returns authenticateUser despite exact-name mismatch."""

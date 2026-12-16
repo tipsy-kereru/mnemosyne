@@ -2,7 +2,10 @@
 //!
 //! Provides graph query operations using SQLite.
 
-use crate::graph_common::{bfs_path, fts_search_ready, path_nodes, search_values, table_exists, VISIBLE_ENTITY, VISIBLE_RELATIONS};
+use crate::graph_common::{
+    bfs_path, fts_search_ready, path_nodes, search_values, table_exists, RANKED_ENTITIES,
+    VISIBLE_ENTITY, VISIBLE_RELATIONS,
+};
 use crate::types::{EntityQuery, GraphStats, MnemosyneError, RelationQuery};
 use pyo3::prelude::*;
 use rusqlite::{params_from_iter, Connection, OpenFlags};
@@ -217,8 +220,7 @@ fn entity_rows(
         return Ok(Vec::new());
     }
     let mut sql = if ranked {
-        format!("SELECT e.* FROM entity_fts JOIN entities e ON e.rowid = entity_fts.rowid
-                 WHERE {VISIBLE_ENTITY} AND entity_fts MATCH ?")
+        format!("SELECT e.* FROM {RANKED_ENTITIES} WHERE {VISIBLE_ENTITY}")
     } else {
         format!("SELECT e.* FROM entities e WHERE {VISIBLE_ENTITY}")
     };
@@ -245,7 +247,7 @@ fn entity_rows(
         params.push(scope_id);
     }
     sql.push_str(if ranked {
-        " ORDER BY bm25(entity_fts), e.rowid"
+        " ORDER BY entity_fts.rank"
     } else {
         " ORDER BY e.rowid"
     });

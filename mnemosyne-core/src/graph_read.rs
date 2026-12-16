@@ -1,5 +1,7 @@
 //! SQL shared by the host SQLite callback and the standalone read-only CLI.
-use crate::graph_common::{bfs_path, fts_search_ready, path_nodes, VISIBLE_ENTITY, VISIBLE_RELATIONS};
+use crate::graph_common::{
+    bfs_path, fts_search_ready, path_nodes, RANKED_ENTITIES, VISIBLE_ENTITY, VISIBLE_RELATIONS,
+};
 use petgraph::unionfind::UnionFind;
 use rusqlite::{params_from_iter, Connection, Result as SqlResult};
 use std::collections::{HashMap, HashSet};
@@ -174,10 +176,11 @@ fn entities(conn: &Connection, filters: &Filters, op: &str, args: &[String]) -> 
         if !fts_search_ready(conn)? {
             return Ok(Output::Missing);
         }
-        sql.push_str("entity_fts JOIN entities e ON e.rowid=entity_fts.rowid WHERE ");
+        sql.push_str(RANKED_ENTITIES);
     } else {
-        sql.push_str("entities e WHERE ");
+        sql.push_str("entities e");
     }
+    sql.push_str(" WHERE ");
     sql.push_str(VISIBLE_ENTITY);
     let mut params: Vec<&str> = Vec::new();
     match (op, args) {
@@ -198,10 +201,7 @@ fn entities(conn: &Connection, filters: &Filters, op: &str, args: &[String]) -> 
             params.extend([kind.as_str(), name.as_str()]);
         }
         ("active", []) => (),
-        ("fts", [term]) => {
-            sql.push_str(" AND entity_fts MATCH ?");
-            params.push(term);
-        }
+        ("fts", [term]) => params.push(term),
         ("like", patterns) => {
             sql.push_str(" AND (");
             for (i, pattern) in patterns.iter().enumerate() {
@@ -220,7 +220,7 @@ fn entities(conn: &Connection, filters: &Filters, op: &str, args: &[String]) -> 
     }
     filters.append(&mut sql, &mut params, "e", false);
     if op == "fts" {
-        sql.push_str(" ORDER BY bm25(entity_fts) LIMIT 100");
+        sql.push_str(" ORDER BY entity_fts.rank LIMIT 100");
     }
     let mut stmt = conn.prepare_cached(&sql)?;
     if search {

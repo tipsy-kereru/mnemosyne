@@ -1193,26 +1193,28 @@ fn publish(
         "UPDATE entities SET properties=?,updated_at=?,version=?,content_hash=NULL WHERE id=?",
         entity_updates,
     )?;
-    // Sample both parities: observe + apply advances by two, but approvals
-    // advance by one. Smaller, more frequent merges spread the cost of a large run.
-    if incremental_nodes && generation % 4 < 2 && has_fts(db)? {
-        // Fit two new FTS blocks per 4 KiB leaf, allowing for cell headers and
-        // term boundaries. Existing segments need no rebuild. Keep custom settings.
-        db.exec(
-            "INSERT INTO main.entity_fts(entity_fts,rank)
-             SELECT 'pgsz',1984 WHERE NOT EXISTS (
-                 SELECT 1 FROM main.entity_fts_config WHERE k!='version')
-             AND (SELECT page_size FROM pragma_page_size)=4096",
-            (),
-        )?;
+    if incremental_nodes && has_fts(db)? {
+        // Sample both parities: observe + apply advances by two, approvals by one.
+        let scheduled = generation % 4 < 2;
+        if scheduled {
+            // Fit two new FTS blocks per 4 KiB leaf without rebuilding existing segments.
+            db.exec(
+                "INSERT INTO main.entity_fts(entity_fts,rank)
+                 SELECT 'pgsz',1984 WHERE NOT EXISTS (
+                     SELECT 1 FROM main.entity_fts_config WHERE k!='version')
+                 AND (SELECT page_size FROM pragma_page_size)=4096",
+                (),
+            )?;
+        }
         // FTS5 §9.2.2: skip the cookie and inspect only single-byte counts.
-        // On a two-level index, collect ten segments before risking a rewrite
-        // of the bulk run. Keep its first promotion moving, then batch at
-        // seven segments until the deeper tree can absorb twelve.
+        // At intermediate levels, work down a backlog between scheduled saves
+        // so SQLite's next automerge need not finish a large run all at once.
         db.exec(
             "INSERT INTO main.entity_fts(entity_fts,rank)
              SELECT 'merge',CASE WHEN NOT packed THEN 24
-                                 WHEN levels BETWEEN x'03' AND x'05' THEN 23 ELSE 20 END
+                                 WHEN levels BETWEEN x'02' AND x'03'
+                                      AND segments BETWEEN x'01' AND x'0a' THEN 18
+                                 WHEN levels BETWEEN x'02' AND x'05' THEN 23 ELSE 20 END
              FROM (
                  SELECT substr(block,5,1) AS levels,substr(block,6,1) AS segments,
                         EXISTS(SELECT 1 FROM main.entity_fts_config WHERE k='pgsz' AND v=1984) AS packed
@@ -1220,10 +1222,11 @@ fn publish(
              )
              WHERE NOT EXISTS (
                  SELECT 1 FROM main.entity_fts_config WHERE k IN ('automerge','crisismerge','usermerge'))
+             AND (?1 OR (packed AND levels BETWEEN x'03' AND x'05' AND segments BETWEEN x'07' AND x'7f'))
              AND NOT (packed AND levels=x'02' AND segments BETWEEN x'01' AND x'09')
              AND NOT (packed AND levels BETWEEN x'04' AND x'05' AND segments BETWEEN x'01' AND x'06')
              AND NOT (levels BETWEEN x'06' AND x'7f' AND segments BETWEEN x'01' AND x'0b')",
-            (),
+            (scheduled,),
         )?;
     }
     db.many(HISTORY, history)?;

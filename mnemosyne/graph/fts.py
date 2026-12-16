@@ -233,6 +233,16 @@ def build_match_term(term: str) -> str:
     return " OR ".join(f'"{token}"*' for token in individual_tokens)
 
 
+def ranked_from(where_clauses: Optional[List[str]]) -> str:
+    # Drive the join from FTS in rank order, regardless of the table's rank
+    # override. Only fetch entity rows until enough pass the filters.
+    where = " WHERE " + " AND ".join(where_clauses) if where_clauses else ""
+    return (
+        "FROM entity_fts(?, 'bm25()') CROSS JOIN entities e ON e.rowid=entity_fts.rowid"
+        f"{where} ORDER BY entity_fts.rank LIMIT ?"
+    )
+
+
 def ranked_search(
     conn: sqlite3.Connection,
     term: str,
@@ -248,21 +258,8 @@ def ranked_search(
 
     Returns rows ordered by bm25 relevance (best match first).
     """
-    where_clauses = where_clauses or []
-    where_params = list(where_params or [])
-
-    match_expr = build_match_term(term)
-    clauses = ["entity_fts MATCH ?"]
-    params: List[Any] = [match_expr]
-    clauses.extend(where_clauses)
-    params.extend(where_params)
-
-    where_sql = " AND ".join(clauses)
     sql = (
         "SELECT e.id, e.type, e.name, e.properties, e.scope_id, e.source_channel "
-        "FROM entity_fts JOIN entities e ON e.rowid = entity_fts.rowid "
-        f"WHERE {where_sql} "
-        "ORDER BY bm25(entity_fts) LIMIT ?"
+        + ranked_from(where_clauses)
     )
-    params.append(limit)
-    return conn.execute(sql, params).fetchall()
+    return conn.execute(sql, (build_match_term(term), *(where_params or ()), limit)).fetchall()
