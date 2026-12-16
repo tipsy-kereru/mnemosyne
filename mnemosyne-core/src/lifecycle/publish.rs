@@ -191,10 +191,7 @@ mod tests {
     fn graph_change_during_render_does_not_publish_or_retire_notes() {
         let conn = Connection::open_in_memory().unwrap();
         migration::initialize(&conn).unwrap();
-        let db = Db {
-            conn: &conn,
-            emit_delta: false,
-        };
+        let db = Db::new(&conn);
         let root = tempfile::tempdir().unwrap();
         let stage = tempfile::tempdir_in(root.path()).unwrap();
         let index = root.path().join("index.md");

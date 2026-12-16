@@ -194,6 +194,59 @@ impl Db<'_> {
         Ok(())
     }
 
+    fn default_project_wal(&self) -> WriteResult<bool> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA wal_autocheckpoint", (), |r| r.get::<_, i64>(0))?
+            == 1000
+            && self
+                .conn
+                .query_row("PRAGMA main.page_size", (), |r| r.get::<_, i64>(0))?
+                <= 4096
+            && self.conn.query_row("PRAGMA main.journal_mode", (), |r| {
+                Ok(r.get_ref(0)? == rusqlite::types::ValueRef::Text(b"wal"))
+            })?)
+    }
+
+    pub(super) fn project_checkpoint(&self, sql: &str) -> WriteResult<Option<(i64, i64, i64)>> {
+        use rusqlite::ErrorCode;
+        match self
+            .conn
+            .query_row(sql, (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        {
+            Ok(status) => Ok(Some(status)),
+            // An open cursor or authorizer can prevent maintenance without blocking the edit.
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(
+                        ErrorCode::DatabaseLocked
+                            | ErrorCode::DatabaseBusy
+                            | ErrorCode::AuthorizationForStatementDenied
+                    )
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(super) fn checkpoint_due(&self) -> WriteResult<bool> {
+        // Older SQLite treats an unknown checkpoint mode as PASSIVE, not a probe.
+        Ok(rusqlite::version_number() >= 3_051_000
+            && self.conn.is_autocommit()
+            && self.default_project_wal()?
+            && matches!(
+                self.project_checkpoint("PRAGMA main.wal_checkpoint(NOOP)")?,
+                Some((0, 3840..=4095, 0))
+            )
+            && self
+                .conn
+                .query_row("PRAGMA synchronous", (), |r| r.get::<_, i64>(0))?
+                > 0)
+    }
+
     pub(super) fn commit_index(
         &self,
         req: Value,
@@ -232,8 +285,12 @@ impl Db<'_> {
                 .conn
                 .query_row("PRAGMA main.cache_size", (), |r| r.get::<_, i64>(0))?
                 == -2000;
+        // Coalesce repeated writes to hot pages without changing sync or a custom WAL hook.
+        let batch_wal = !bulk && req["complete"] == false && self.default_project_wal()?;
         if bulk {
             self.conn.pragma_update(None, "cache_size", -cache_kib)?;
+        } else if batch_wal {
+            self.batch("PRAGMA wal_autocheckpoint=4096")?;
         }
         let result = self.transaction(true, || {
             self.document_scope(req["scope_id"].as_str())?;
@@ -243,6 +300,8 @@ impl Db<'_> {
         });
         if bulk {
             self.conn.pragma_update(None, "cache_size", -2000)?;
+        } else if batch_wal {
+            self.batch("PRAGMA wal_autocheckpoint=1000")?;
         }
         result
     }

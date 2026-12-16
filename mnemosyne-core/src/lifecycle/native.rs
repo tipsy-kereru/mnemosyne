@@ -96,11 +96,7 @@ pub(crate) fn ingest(action: Ingest) -> Result<Value> {
             ),
         };
     let index = |conn: &Connection| -> Result<Value> {
-        Ok(Db {
-            conn,
-            emit_delta: false,
-        }
-        .index_documents(
+        Ok(Db::new(conn).index_documents(
             &path,
             scope_id.as_deref(),
             &source_channel,
@@ -142,10 +138,7 @@ pub(crate) fn backup(path: &Path) -> Result<Value> {
 
 pub(crate) fn migrate(path: &Path) -> Result<Value> {
     let conn = writer(path)?;
-    let db = Db {
-        conn: &conn,
-        emit_delta: false,
-    };
+    let db = Db::new(&conn);
     let path = db.migrate_graph()?;
     let status = if path.is_some() {
         "migrated"
@@ -305,10 +298,7 @@ pub(crate) fn write(path: &Path, input: &Path) -> Result<Value> {
     let req = request(input)?;
     let record = record(&req)?;
     let conn = writer(path)?;
-    let db = Db {
-        conn: &conn,
-        emit_delta: false,
-    };
+    let db = Db::new(&conn);
     let metadata = db.transaction(false, || {
         db.validate_record(&record)?;
         record.write(&db)
@@ -331,11 +321,7 @@ pub(crate) fn lifecycle(action: Lifecycle) -> Result<Value> {
     let (path, target) = match action {
         Lifecycle::Rebuild { db_path, wiki_root } => {
             let conn = writer(&db_path)?;
-            return Db {
-                conn: &conn,
-                emit_delta: false,
-            }
-            .rebuild_wiki(&db_path, &wiki_root);
+            return Db::new(&conn).rebuild_wiki(&db_path, &wiki_root);
         }
         Lifecycle::Apply {
             db_path,
@@ -345,10 +331,7 @@ pub(crate) fn lifecycle(action: Lifecycle) -> Result<Value> {
             let req = request(&input)?;
             let canonical = encode(&req)?;
             let conn = writer(&db_path)?;
-            let db = Db {
-                conn: &conn,
-                emit_delta: false,
-            };
+            let db = Db::new(&conn);
             let mut result = parse(&db.apply_request(&req, &canonical)?)?;
             if let Some(root) = wiki_root {
                 match db.rebuild_wiki(&db_path, &root) {
@@ -371,10 +354,7 @@ pub(crate) fn lifecycle(action: Lifecycle) -> Result<Value> {
     };
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = conn.transaction()?;
-    let db = Db {
-        conn: &tx,
-        emit_delta: false,
-    };
+    let db = Db::new(&tx);
     Ok(match target {
         Some((kind, id)) => db.inspect(&kind, &id)?,
         None => db.state()?,

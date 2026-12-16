@@ -173,9 +173,12 @@ fn project_facts(
     Ok((parsed, bindings))
 }
 
-// One watch subscription owns at most one editor buffer. Never serialize it.
-pub(crate) struct ProjectTree {
-    path: String,
+// Only the active edit set lives in memory. Trees and source never enter SQLite.
+#[derive(Default)]
+pub(crate) struct SyntaxCache(std::sync::Mutex<std::collections::VecDeque<ProjectTree>>);
+
+struct ProjectTree {
+    path: std::path::PathBuf,
     source: Vec<u8>,
     tree: Tree,
 }
@@ -198,37 +201,54 @@ fn edit_range(old: &[u8], new: &[u8]) -> InputEdit {
         .count();
     let old_end = old.len() - suffix;
     let new_end = new.len() - suffix;
+    let start_position = point(&old[..start]);
+    let end_position = |changed: &[u8]| {
+        let mut end = point(changed);
+        if end.row == 0 {
+            end.column += start_position.column;
+        }
+        end.row += start_position.row;
+        end
+    };
     InputEdit {
         start_byte: start,
         old_end_byte: old_end,
         new_end_byte: new_end,
-        start_position: point(&old[..start]),
-        old_end_position: point(&old[..old_end]),
-        new_end_position: point(&new[..new_end]),
+        start_position,
+        old_end_position: end_position(&old[start..old_end]),
+        new_end_position: end_position(&new[start..new_end]),
     }
 }
 
 pub(crate) fn parse_edit(
-    cache: &mut Option<ProjectTree>,
-    path: &str,
+    cache: &SyntaxCache,
+    path: &std::path::Path,
     language: &'static str,
     source: Vec<u8>,
 ) -> Result<(Parsed, Bindings), &'static str> {
-    let previous = cache.take();
+    // Lock only for checkout and return, not while other files are being parsed.
+    let mut old = {
+        let mut entries = cache.0.lock().unwrap();
+        entries
+            .iter()
+            .rposition(|e| e.path == path)
+            .and_then(|i| entries.remove(i))
+    };
     if source.len() > 256 * 1024 {
         return parse_project(language, &source);
     }
-    let mut old = previous.filter(|entry| entry.path == path);
     if let Some(entry) = &mut old {
         entry.tree.edit(&edit_range(&entry.source, &source));
     }
     let tree = syntax_tree(language, &source, old.as_ref().map(|entry| &entry.tree))?;
     let facts = project_facts(language, &source, &tree)?;
-    *cache = Some(ProjectTree {
-        path: path.to_owned(),
-        source,
-        tree,
-    });
+    let path = old.map_or_else(|| path.to_owned(), |e| e.path);
+    let mut entries = cache.0.lock().unwrap();
+    let mut bytes = source.len() + entries.iter().map(|e| e.source.len()).sum::<usize>();
+    while entries.len() >= 32 || bytes > 512 * 1024 {
+        bytes -= entries.pop_front().unwrap().source.len();
+    }
+    entries.push_back(ProjectTree { path, source, tree });
     Ok(facts)
 }
 
@@ -278,11 +298,17 @@ fn extract_tree(
 }
 
 #[test]
-fn watch_edits_match_clean_parses() {
-    let mut cache = None;
+fn project_edits_match_clean_parses() {
+    let cache = SyntaxCache::default();
     for (path, lang, source) in [
         ("a.py", "python", "def 한글():\r\n    return foo()\r\n"),
         ("a.py", "python", "def 한국():\r\n    return foo()\r\n"),
+        (
+            "a.py",
+            "python",
+            "def 한국():\r\n    return foo(\r\n        42)\r\n",
+        ),
+        ("a.py", "python", "def 한국():\r\n    return foo(42)\r\n"),
         (
             "a.py",
             "python",
@@ -297,11 +323,48 @@ fn watch_edits_match_clean_parses() {
         ("a.py", "python", "def broken(:\n"),
         ("a.py", "python", "def ok(): pass\n"),
         ("b.js", "javascript", "function ok() { return f(); }"),
+        ("a.py", "python", "def ok(): return foo()\n"),
         ("b.js", "javascript", "function ok() { return g(); }"),
     ] {
         let src = source.as_bytes();
-        assert!(parse_edit(&mut cache, path, lang, src.to_vec()) == parse_project(lang, src));
+        assert!(parse_edit(&cache, path.as_ref(), lang, src.to_vec()) == parse_project(lang, src));
     }
+    let large = format!("//{}\nfunction f() {{}}", "x".repeat(256 * 1024)).into_bytes();
+    assert!(
+        parse_edit(&cache, "b.js".as_ref(), "javascript", large.clone())
+            == parse_project("javascript", &large)
+    );
+    let entries = cache.0.lock().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, std::path::Path::new("a.py"));
+}
+
+#[test]
+fn edit_cache_evicts_cold_files_by_count_and_source_bytes() {
+    let cache = SyntaxCache::default();
+    let edit = |i: usize, size: usize| {
+        let path = format!("{i}.py");
+        let src = format!("#{}\ndef f{i}(): pass\n", "x".repeat(size));
+        let result = parse_edit(&cache, path.as_ref(), "python", src.into_bytes()).unwrap();
+        assert_eq!(result.0.entities[0].name, format!("f{i}"));
+    };
+    for i in 0..32 {
+        edit(i, 1);
+    }
+    edit(0, 2);
+    edit(32, 1);
+    {
+        let entries = cache.0.lock().unwrap();
+        assert_eq!(entries.len(), 32);
+        assert_eq!(entries[0].path, std::path::Path::new("2.py"));
+        assert_eq!(entries[30].path, std::path::Path::new("0.py"));
+    }
+    for i in 0..3 {
+        edit(i, 200 * 1024);
+    }
+    let entries = cache.0.lock().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].path, std::path::Path::new("1.py"));
 }
 
 #[cfg(feature = "host-sqlite")]

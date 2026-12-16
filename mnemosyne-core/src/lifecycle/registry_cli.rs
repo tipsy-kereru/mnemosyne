@@ -76,12 +76,7 @@ fn open(
     write: bool,
     work: impl FnOnce(Db<'_>) -> Result<Value>,
 ) -> Result<Value> {
-    let run = |conn: &Connection| {
-        work(Db {
-            conn,
-            emit_delta: false,
-        })
-    };
+    let run = |conn: &Connection| work(Db::new(conn));
     if write {
         let conn = native::writer(path.as_deref().ok_or("registry writes require --db-path")?)?;
         run(&conn)

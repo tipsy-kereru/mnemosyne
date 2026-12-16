@@ -42,11 +42,16 @@ pub(super) fn sql_error(err: rusqlite::Error) -> PyErr {
 // replace it if another SQLite runtime attempts to load the same extension.
 static HOST: OnceLock<usize> = OnceLock::new();
 
+struct Session {
+    conn: Mutex<Connection>,
+    syntax: crate::code::SyntaxCache,
+}
+
 // Only the Python owner holds a strong reference between calls. Keeping the
 // cache in SQLite itself would create a cycle: unfinalized statements delay close.
 #[pyclass(frozen)]
 pub struct StatementCache {
-    _cache: Arc<Mutex<Connection>>,
+    _cache: Arc<Session>,
     _owner: PyObject,
 }
 
@@ -76,43 +81,54 @@ unsafe extern "C" fn sqlite3_extension_init(
         }
         // from_handle does not own or close the host. Only the function on
         // this handle may access the cache, while its SQLite VM is running.
-        let installed =
-            Connection::from_handle(handle).and_then(|conn| {
-                conn.set_prepared_statement_cache_capacity(64);
-                projection::register(&conn)?;
-                let cache = Arc::new(Mutex::new(conn));
-                let weak = Arc::downgrade(&cache);
-                cache
-                    .lock()
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?
-                    .create_scalar_function(
-                        "mnemosyne_dispatch",
-                        0,
-                        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
-                        move |ctx| {
-                            CALL.with(|slot| {
-                        if !matches!(*slot.borrow(), Some(Call::Pending(id, _)) if id == owner) {
-                            return Err(rusqlite::Error::InvalidQuery);
-                        }
-                        let Some(Call::Pending(_, work)) = slot.replace(Some(Call::Running)) else {
-                            return Err(rusqlite::Error::InvalidQuery);
-                        };
-                        let result = if let Some(cache) = weak.upgrade() {
-                            let conn = cache.try_lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
-                            work(&Db { conn: &conn, emit_delta: false })
-                        } else {
-                            // A direct sqlite3 caller may elect not to retain the cache.
-                            let conn = unsafe { ctx.get_connection()? };
-                            work(&Db { conn: &conn, emit_delta: false })
-                        };
-                        slot.replace(Some(Call::Finished(result)));
-                        Ok(0_i64)
-                    })
-                        },
-                    )?;
-                CACHE.set(Some(cache));
-                Ok(())
+        let installed = Connection::from_handle(handle).and_then(|conn| {
+            conn.set_prepared_statement_cache_capacity(64);
+            projection::register(&conn)?;
+            let cache = Arc::new(Session {
+                conn: Mutex::new(conn),
+                syntax: Default::default(),
             });
+            let weak = Arc::downgrade(&cache);
+            cache
+                .conn
+                .lock()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?
+                .create_scalar_function(
+                    "mnemosyne_dispatch",
+                    0,
+                    FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
+                    move |ctx| {
+                        CALL.with(|slot| {
+                            if !matches!(*slot.borrow(), Some(Call::Pending(id, _)) if id == owner)
+                            {
+                                return Err(rusqlite::Error::InvalidQuery);
+                            }
+                            let Some(Call::Pending(_, work)) = slot.replace(Some(Call::Running))
+                            else {
+                                return Err(rusqlite::Error::InvalidQuery);
+                            };
+                            let result = if let Some(cache) = weak.upgrade() {
+                                let conn = cache
+                                    .conn
+                                    .try_lock()
+                                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                                work(&Db {
+                                    syntax: Some(&cache.syntax),
+                                    ..Db::new(&conn)
+                                })
+                            } else {
+                                // A direct sqlite3 caller may elect not to retain the cache.
+                                let conn = unsafe { ctx.get_connection()? };
+                                work(&Db::new(&conn))
+                            };
+                            slot.replace(Some(Call::Finished(result)));
+                            Ok(0_i64)
+                        })
+                    },
+                )?;
+            CACHE.set(Some(cache));
+            Ok(())
+        });
         if installed.is_ok() {
             ffi::SQLITE_OK
         } else {
@@ -189,7 +205,7 @@ pub(super) enum Response {
 }
 thread_local! {
     static INSTALLING: Cell<usize> = const { Cell::new(0) };
-    static CACHE: RefCell<Option<Arc<Mutex<Connection>>>> = const { RefCell::new(None) };
+    static CACHE: RefCell<Option<Arc<Session>>> = const { RefCell::new(None) };
     static CALL: RefCell<Option<Call>> = const { RefCell::new(None) };
 }
 
@@ -310,10 +326,7 @@ pub fn render_lifecycle_wiki(
 #[pyo3(signature = (conn, request_json, *, emit_delta=true))]
 pub fn lifecycle_apply(conn: &PyAny, request_json: String, emit_delta: bool) -> PyResult<String> {
     let response = run(conn, move |db| {
-        let db = Db {
-            conn: db.conn,
-            emit_delta,
-        };
+        let db = Db { emit_delta, ..*db };
         let request = parse(&request_json)?;
         Ok(Response::Applied(
             db.apply_request(&request, &request_json)?,

@@ -136,9 +136,18 @@ fn same(a: &Value, b: &Value) -> bool {
 struct Db<'db> {
     conn: &'db Connection,
     emit_delta: bool,
+    syntax: Option<&'db crate::code::SyntaxCache>,
 }
 
-impl Db<'_> {
+impl<'db> Db<'db> {
+    fn new(conn: &'db Connection) -> Self {
+        Self {
+            conn,
+            emit_delta: false,
+            syntax: None,
+        }
+    }
+
     fn state(&self) -> WriteResult<Value> {
         let mut state = self
             .one(

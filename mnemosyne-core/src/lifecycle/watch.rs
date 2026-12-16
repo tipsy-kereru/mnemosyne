@@ -134,10 +134,7 @@ impl Watch {
     pub(super) fn run(mut self) -> crate::Result<Value> {
         use std::io::{self, Write};
         let conn = native::writer(&self.db_path)?;
-        let db = Db {
-            conn: &conn,
-            emit_delta: false,
-        };
+        let db = Db::new(&conn);
         let mut events = self.subscribe()?;
         let mut out = io::stdout().lock();
         let (mut batch, mut baseline) = (None, None);

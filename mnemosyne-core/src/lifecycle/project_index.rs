@@ -1,7 +1,7 @@
 //! The project owns both ends of every resolved edge. A failed scan cannot retire a provider.
 use super::*;
 use crate::{
-    code::{self, resolve::ReverseIndex},
+    code::{self, resolve::ReverseIndex, SyntaxCache},
     documents::{self, discover, snapshot},
     graph_common::resolved_name,
 };
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
+    sync::mpsc::{sync_channel, SyncSender},
 };
 
 mod checkpoint;
@@ -74,7 +75,7 @@ pub(super) struct Resident {
     checkpoint: Checkpoint,
     reverse: ReverseIndex,
     hot: code_index::Files,
-    syntax: Option<code::ProjectTree>,
+    syntax: SyntaxCache,
     linked: Option<(String, Slice)>,
 }
 
@@ -181,7 +182,8 @@ fn scan(
     full: bool,
     events: bool,
     mut updates: Option<&mut code_index::Files>,
-    syntax: Option<&mut Option<code::ProjectTree>>,
+    syntax: Option<&SyntaxCache>,
+    checkpoint: Option<&Db<'_>>,
 ) -> WriteResult<Scan> {
     let subset = if events && !full {
         event_files(root, excluded, forced, previous)?
@@ -214,9 +216,8 @@ fn scan(
         true
     });
     let parse = updates.is_some();
-    let read = |file: &PathBuf,
-                syntax: Option<&mut Option<code::ProjectTree>>|
-     -> WriteResult<ScannedFile> {
+    let syntax = syntax.filter(|_| !full && (!events || direct));
+    let read = |file: &PathBuf, changed: Option<&SyncSender<()>>| -> WriteResult<ScannedFile> {
         let name = file
             .strip_prefix(root)
             .map_err(|_| invalid("file outside project"))?
@@ -243,7 +244,13 @@ fn scan(
                 return Err(invalid(format!("file changed while reading: {name}")));
             }
             let facts = (parse && previous_hash != Some(&hash))
-                .then(|| parse_file(&name, bytes, syntax))
+                .then(|| {
+                    if let Some(tx) = changed {
+                        // One signal is enough; parsing must not wait for the checkpoint.
+                        let _ = tx.try_send(());
+                    }
+                    parse_file(&name, file, bytes, syntax)
+                })
                 .transpose()?;
             (hash, facts)
         };
@@ -271,19 +278,28 @@ fn scan(
     } else {
         32
     };
-    let lanes = (files.len() / grain).min(8);
-    if lanes > 1 {
+    let lanes = (files.len() / grain).clamp(1, 8);
+    if lanes > 1 || checkpoint.is_some() {
         std::thread::scope(|scope| -> WriteResult<()> {
+            let pending = checkpoint.map(|db| (db, sync_channel(1)));
             // Stripe adjacent edits in the same directory across workers. Only the
             // caller updates the ordered maps or touches the SQLite connection.
             let mut workers = Vec::with_capacity(lanes);
             for lane in 0..lanes {
                 let paths = files.iter().enumerate().skip(lane).step_by(lanes);
+                let changed = pending.as_ref().map(|(_, (tx, _))| tx.clone());
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     paths
-                        .map(|(i, file)| read(file, None).map_err(|e| (i, e)))
+                        .map(|(i, file)| read(file, changed.as_ref()).map_err(|e| (i, e)))
                         .collect::<Result<Vec<_>, _>>()
                 })?);
+            }
+            // Backfill only already committed frames, on the owner thread, before BEGIN.
+            if let Some((db, (tx, rx))) = pending {
+                drop(tx);
+                if rx.recv().is_ok() {
+                    db.project_checkpoint("PRAGMA main.wal_checkpoint(PASSIVE)")?;
+                }
             }
             // Report the first failure in discovery order, not worker order.
             let mut first = None;
@@ -301,8 +317,6 @@ fn scan(
             }
             first.map_or(Ok(()), |(_, e)| Err(e))
         })?;
-    } else if let ([file], true) = (files.as_slice(), direct) {
-        record(read(file, syntax)?);
     } else {
         for file in &files {
             record(read(file, None)?);
@@ -335,8 +349,9 @@ fn scan(
 
 fn parse_file(
     path: &str,
+    file: &Path,
     mut bytes: Vec<u8>,
-    syntax: Option<&mut Option<code::ProjectTree>>,
+    syntax: Option<&SyntaxCache>,
 ) -> WriteResult<(code::Parsed, code::Bindings)> {
     let src = document::source_text(&bytes, path)?;
     let language = code_index::language(Path::new(path))?;
@@ -345,7 +360,7 @@ fn parse_file(
         if bom != 0 {
             bytes.drain(..bom);
         }
-        code::parse_edit(cache, path, language, bytes)
+        code::parse_edit(cache, file, language, bytes)
     } else {
         code::parse_project(language, src.as_bytes())
     }
@@ -627,7 +642,13 @@ impl Db<'_> {
         let forced = file_changes::hints(root, &options.changed, options.git_changes)?;
         let mut updates = code_index::Files::new();
         let empty = Manifest::default();
-        let mut read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
+        let syntax = if watching {
+            Some(&state.syntax)
+        } else {
+            self.syntax.filter(|_| !dry_run)
+        };
+        let read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
+            let checkpoint = reuse && !dry_run && !options.full_scan && self.checkpoint_due()?;
             scan(
                 root,
                 &skip,
@@ -637,7 +658,8 @@ impl Db<'_> {
                 options.full_scan || !reuse,
                 events,
                 Some(updates),
-                Some(&mut state.syntax),
+                syntax,
+                checkpoint.then_some(self),
             )
         };
         let mut cache_reads = cache.files.len();
@@ -723,7 +745,7 @@ impl Db<'_> {
             cache.cross_file_calls = 0;
             state.reverse = ReverseIndex::default();
             state.hot.clear();
-            state.syntax = None;
+            state.syntax = SyntaxCache::default();
             state.linked = None;
             cache_hits = 0;
         }
@@ -796,6 +818,7 @@ impl Db<'_> {
                 &forced,
                 (watching && !direct) || options.full_scan,
                 direct,
+                None,
                 None,
                 None,
             )?;

@@ -281,6 +281,96 @@ def test_project_aliases_cycles_provider_deletion_and_retry(graph, tmp_path):
     assert graph.conn.execute("SELECT count(*) FROM lifecycle_versions").fetchone()[0] == 3
 
 
+def test_project_repeated_edits_restore_wal_policy_and_retry(graph, tmp_path):
+    register(graph, tmp_path)
+    path = tmp_path / "worker.py"
+    path.write_bytes(b"def work(): return first()\r\n")
+    project(graph, tmp_path)
+    conn = graph.conn
+    sync = conn.execute("PRAGMA synchronous").fetchone()[0]
+    for limit, name in ((1000, "second"), (0, "third"), (3, "fourth")):
+        conn.execute(f"PRAGMA wal_autocheckpoint={limit}")
+        path.write_bytes(f"# 한글\r\ndef work(): return {name}()\r\n".encode())
+        conn.executescript("""
+            CREATE TEMP TRIGGER reject_job BEFORE INSERT ON lifecycle_jobs
+            BEGIN SELECT RAISE(ABORT,'reject edit'); END;
+        """)
+        previous = calls(graph)
+        with pytest.raises(sqlite3.IntegrityError, match="reject edit"):
+            project(graph, tmp_path)
+        assert calls(graph) == previous
+        assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == limit
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == sync
+        conn.execute("DROP TRIGGER reject_job")
+        assert project(graph, tmp_path)["parsed_files"] == 1
+        assert calls(graph) == {("work", "call_target", name, None)}
+        assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == limit
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == sync
+
+
+def test_project_can_edit_with_a_live_reader_or_checkpoint_restriction(graph, tmp_path):
+    register(graph, tmp_path)
+    path = tmp_path / "worker.py"
+    path.write_bytes(b"def f(): return 0\ndef g(): pass\n")
+    project(graph, tmp_path)
+    conn = graph.conn
+    with closing(conn.execute("SELECT name FROM entities")) as cursor:
+        assert cursor.fetchone()
+        assert project(graph, tmp_path)["parsed_files"] == 0
+        path.write_bytes(b"def f(): return 1\ndef g(): pass\n")
+        assert project(graph, tmp_path)["parsed_files"] == 1
+        assert cursor.fetchone()
+
+    def deny_checkpoint(action, name, *_):
+        if action == sqlite3.SQLITE_PRAGMA and name == "wal_checkpoint":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(deny_checkpoint)
+    try:
+        path.write_bytes(b"def renamed(): pass\n")
+        assert project(graph, tmp_path)["parsed_files"] == 1
+    finally:
+        conn.set_authorizer(None)
+    assert graph.query("search:renamed")["count"] == 1
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 51), reason="requires a read-only WAL probe")
+def test_project_checkpoint_overlaps_only_real_edits_with_default_policy(graph, tmp_path):
+    register(graph, tmp_path)
+    path = tmp_path / "worker.py"
+    path.write_bytes(b"def f(): return 0\n")
+    project(graph, tmp_path)
+    conn = graph.conn
+
+    def wal():
+        return tuple(conn.execute("PRAGMA main.wal_checkpoint(NOOP)").fetchone())
+
+    # Seed a nearly full WAL in one transaction rather than thousands of saves.
+    conn.executescript("""
+        PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE padding(data BLOB);
+        PRAGMA wal_checkpoint(TRUNCATE);
+    """)
+    size = conn.execute("PRAGMA page_size").fetchone()[0]
+    with conn:
+        conn.execute("INSERT INTO padding VALUES(zeroblob(?))", (3900 * size,))
+    path.write_bytes(b"def f(): return 1\n")
+    assert project(graph, tmp_path)["parsed_files"] == 1
+    busy, pages, copied = wal()
+    assert busy == copied == 0 and 3840 <= pages < 4096
+
+    conn.execute("PRAGMA wal_autocheckpoint=1000")
+    assert project(graph, tmp_path)["parsed_files"] == 0
+    path.write_bytes(b"def f(): return 2\n")
+    assert project(graph, tmp_path, dry_run=True)["parsed_files"] == 1
+    assert wal() == (0, pages, 0)
+    assert project(graph, tmp_path)["parsed_files"] == 1
+    assert wal()[1] < pages
+    assert conn.execute("SELECT length(data) FROM padding").fetchone()[0] == 3900 * size
+    assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
+
+
 def test_project_job_collision_rolls_back_delta_and_allows_retry(graph, tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
