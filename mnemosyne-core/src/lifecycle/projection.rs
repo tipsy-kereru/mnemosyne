@@ -566,12 +566,11 @@ impl Initial<'_> {
             .ok_or_else(|| invalid("missing lifecycle state"))?
             .get(0)?;
         let at = timestamp.as_str();
-        let merge_search = self.entities >= 1024 && has_fts(db, true)?;
         // The (source, revision, kind, target) key supplies the same history
         // and parallel-edge order as the general merge, without a sorter.
         // Keep the writing gate open as the outer cursor: all three insert
         // triggers probe that page per row, even as dirty pages spill.
-        let insert_nodes = |limit: i64, offset: i64| {
+        let insert_nodes = |limit: i64, after: &str| {
             db.exec(
             "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
              SELECT e.target_id,json_extract(e.payload,'$.type'),json_extract(e.payload,'$.name'),
@@ -580,17 +579,22 @@ impl Initial<'_> {
              FROM lifecycle_state g CROSS JOIN lifecycle_sources s
              CROSS JOIN lifecycle_evidence e ON e.source_id=s.source_id
              WHERE g.id=1 AND g.writing=1 AND s.source_id=?1
-               AND e.revision=1 AND e.kind='entity' AND e.active=1
-             ORDER BY e.target_id LIMIT ?4 OFFSET ?5", (self.source, at, generation, limit, offset))
+               AND e.revision=1 AND e.kind='entity' AND e.active=1 AND e.target_id>?5
+             ORDER BY e.target_id LIMIT ?4", (self.source, at, generation, limit, after))
         };
-        let nodes = if merge_search {
-            // FTS5 optimize leaves a lone level-zero segment for the next edit
-            // to merge. Feed it two segments so the bulk merge finishes here.
-            let count = insert_nodes(1, 0)? + insert_nodes(-1, 1)?;
-            db.exec("INSERT INTO entity_fts(entity_fts) VALUES('optimize')", ())?;
+        let nodes = if bulk_fts(db, self.entities)? {
+            let mut count = insert_nodes((self.entities - FTS_TAIL) as i64, "")?;
+            // Seek the tail by key instead of rescanning the bulk prefix.
+            finish_bulk_fts(db, |i| {
+                let after: String = db
+                    .conn
+                    .query_row("SELECT max(id) FROM entities", (), |r| r.get(0))?;
+                count += insert_nodes(if i + 1 == FTS_TAIL { -1 } else { 1 }, &after)?;
+                Ok(())
+            })?;
             count
         } else {
-            insert_nodes(-1, 0)?
+            insert_nodes(-1, "")?
         };
         let history = db.exec(
             "INSERT INTO entity_history (entity_id,type,name,properties,changed_at,change_type,version)
@@ -630,15 +634,52 @@ impl Initial<'_> {
     }
 }
 
-fn has_fts(db: &Db<'_>, require_empty: bool) -> WriteResult<bool> {
+fn has_fts(db: &Db<'_>) -> WriteResult<bool> {
     Ok(db
         .conn
         .prepare_cached(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_fts'
-         AND sql LIKE 'CREATE VIRTUAL TABLE entity_fts USING fts5(%'
-         AND (NOT ?1 OR NOT EXISTS (SELECT 1 FROM entities))",
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='entity_fts'
+             AND sql LIKE 'CREATE VIRTUAL TABLE entity_fts USING fts5(%'",
         )?
-        .exists((require_empty,))?)
+        .exists(())?)
+}
+
+fn bulk_fts(db: &Db<'_>, count: usize) -> WriteResult<bool> {
+    Ok(count >= 1024
+        && has_fts(db)?
+        && !db
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM main.entities UNION ALL SELECT 1 FROM main.entity_fts_idx
+             UNION ALL SELECT 1 FROM main.entity_fts_config
+             WHERE k IN ('automerge','crisismerge','usermerge')",
+            )?
+            .exists(())?)
+}
+
+const FTS_TAIL: usize = 3;
+
+fn finish_bulk_fts(
+    db: &Db<'_>,
+    mut insert: impl FnMut(usize) -> WriteResult<()>,
+) -> WriteResult<()> {
+    // On a pristine index, start two one-block merges with a new segment
+    // between them. The single optimize then leaves the bulk run deep enough
+    // for several levels of small incremental merges to avoid rewriting it.
+    for i in 0..FTS_TAIL {
+        insert(i)?;
+        if i + 1 < FTS_TAIL {
+            db.exec(
+                "INSERT INTO main.entity_fts(entity_fts,rank) VALUES('merge',-1)",
+                (),
+            )?;
+        }
+    }
+    db.exec(
+        "INSERT INTO main.entity_fts(entity_fts) VALUES('optimize')",
+        (),
+    )?;
+    Ok(())
 }
 
 pub(super) fn project(db: &Db<'_>, initial: Option<Initial<'_>>) -> WriteResult<bool> {
@@ -912,16 +953,19 @@ type GraphRow<'a> = (
 );
 
 fn upsert_graph(db: &Db<'_>, sql: &str, rows: Vec<GraphRow<'_>>) -> WriteResult<()> {
+    if rows.len() < 16 {
+        return db.many(sql, rows);
+    }
+    upsert_batches(db, sql, &rows)
+}
+
+fn upsert_batches(db: &Db<'_>, sql: &str, mut pending: &[GraphRow<'_>]) -> WriteResult<()> {
     use rusqlite::{limits::Limit, params_from_iter, ToSql};
 
     // Each trigger-bearing statement journals dirty index pages for statement rollback.
     // Share that work across rows, without retaining large statements in the watcher cache.
-    if rows.len() < 16 {
-        return db.many(sql, rows);
-    }
     let variables = db.conn.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER) as usize;
     let limit = (variables / 9).clamp(1, 1024);
-    let mut pending = rows.as_slice();
     while !pending.is_empty() {
         let width = pending.len().min(limit);
         let extra = "(?,?,?,?,?,?,?,?,?),".repeat(width - 1);
@@ -1131,17 +1175,18 @@ fn publish(
     )?;
     // Finish the initial FTS merge before history and relations reuse its freed pages.
     // Never force a full compaction of an existing graph on an incremental save.
-    let merge_search = full && nodes.is_empty() && entity_rows.len() >= 1024 && has_fts(db, true)?;
-    upsert_graph(
-        db,
+    const UPSERT_ENTITY: &str =
         "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET type=excluded.type,name=excluded.name,
          properties=excluded.properties,updated_at=excluded.updated_at,version=excluded.version,
-         scope_id=excluded.scope_id,source_channel=excluded.source_channel,content_hash=NULL",
-        entity_rows,
-    )?;
-    if merge_search {
-        db.exec("INSERT INTO entity_fts(entity_fts) VALUES('optimize')", ())?;
+         scope_id=excluded.scope_id,source_channel=excluded.source_channel,content_hash=NULL";
+    if full && nodes.is_empty() && bulk_fts(db, entity_rows.len())? {
+        let (bulk, tail) = entity_rows.split_at(entity_rows.len() - FTS_TAIL);
+        upsert_batches(db, UPSERT_ENTITY, bulk)?;
+        finish_bulk_fts(db, |i| db.write_one(UPSERT_ENTITY, tail[i]))?;
+        drop(entity_rows);
+    } else {
+        upsert_graph(db, UPSERT_ENTITY, entity_rows)?;
     }
     // Naming unchanged indexed columns in SET still makes SQLite maintain their B-trees.
     db.many(
@@ -1150,7 +1195,7 @@ fn publish(
     )?;
     // Sample both parities: observe + apply advances by two, but approvals
     // advance by one. Smaller, more frequent merges spread the cost of a large run.
-    if incremental_nodes && generation % 4 < 2 && has_fts(db, false)? {
+    if incremental_nodes && generation % 4 < 2 && has_fts(db)? {
         // Fit two new FTS blocks per 4 KiB leaf, allowing for cell headers and
         // term boundaries. Existing segments need no rebuild. Keep custom settings.
         db.exec(
@@ -1160,13 +1205,24 @@ fn publish(
              AND (SELECT page_size FROM pragma_page_size)=4096",
             (),
         )?;
-        // A positive budget advances eligible merges only, in FTS blocks.
+        // FTS5 §9.2.2: skip the cookie and inspect only single-byte counts.
+        // On a two-level index, collect ten segments before risking a rewrite
+        // of the bulk run. Keep its first promotion moving, then batch at
+        // seven segments until the deeper tree can absorb twelve.
         db.exec(
             "INSERT INTO main.entity_fts(entity_fts,rank)
-             SELECT 'merge',CASE WHEN (SELECT v FROM main.entity_fts_config WHERE k='pgsz')=1984
-                                 THEN 20 ELSE 24 END
+             SELECT 'merge',CASE WHEN NOT packed THEN 24
+                                 WHEN levels BETWEEN x'03' AND x'05' THEN 23 ELSE 20 END
+             FROM (
+                 SELECT substr(block,5,1) AS levels,substr(block,6,1) AS segments,
+                        EXISTS(SELECT 1 FROM main.entity_fts_config WHERE k='pgsz' AND v=1984) AS packed
+                 FROM main.entity_fts_data WHERE id=10
+             )
              WHERE NOT EXISTS (
-                 SELECT 1 FROM main.entity_fts_config WHERE k IN ('automerge','crisismerge','usermerge'))",
+                 SELECT 1 FROM main.entity_fts_config WHERE k IN ('automerge','crisismerge','usermerge'))
+             AND NOT (packed AND levels=x'02' AND segments BETWEEN x'01' AND x'09')
+             AND NOT (packed AND levels BETWEEN x'04' AND x'05' AND segments BETWEEN x'01' AND x'06')
+             AND NOT (levels BETWEEN x'06' AND x'7f' AND segments BETWEEN x'01' AND x'0b')",
             (),
         )?;
     }

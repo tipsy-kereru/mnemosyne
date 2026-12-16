@@ -656,31 +656,55 @@ def test_active_source_suffix_collision_never_retires_another_source(graph):
     assert graph.get_entity("right-node").properties["evidence"][0]["source_id"] == right
 
 
+@pytest.mark.parametrize(("size", "edits"), [(30, 8), (1100, 14)])
 @pytest.mark.parametrize("policy", [None, "automerge", "pgsz"])
-def test_incremental_entity_merges_keep_fts_searchable_and_respect_policy(graph, policy):
+def test_incremental_entity_merges_keep_fts_searchable_and_respect_policy(graph, policy, size, edits):
     conn = graph.conn
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='entity_fts'").fetchone():
         pytest.skip("SQLite without FTS5")
-    source(graph, token("base"), [entity(f"base{i}") for i in range(30)])
     if policy:
         conn.execute(
             "INSERT INTO entity_fts(entity_fts,rank) VALUES(?,?)",
             (policy, 0 if policy == "automerge" else 3072),
         )
+        if policy == "automerge":
+            # Multiple initial batches plus the edits can trigger an independent crisis merge.
+            conn.execute("INSERT INTO entity_fts(entity_fts,rank) VALUES('crisismerge',64)")
         conn.commit()
         settings = dict(conn.execute("SELECT k,v FROM entity_fts_config"))
-    for i in range(8):
+    source(graph, token("base"), [entity(f"base{i}") for i in range(size)])
+    for i in range(edits):
         source(graph, token(f"edit{i}"), [entity(f"item{i}", status="findme")])
     segments = conn.execute("SELECT count(DISTINCT segid) FROM entity_fts_idx").fetchone()[0]
     if policy:
         assert dict(conn.execute("SELECT k,v FROM entity_fts_config")) == settings
     if policy == "automerge":
-        assert segments >= 8
+        assert segments >= edits
     else:
-        assert segments < 8
+        assert segments < edits
+    assert conn.execute("SELECT count(*) FROM entity_fts WHERE entity_fts MATCH 'base*'").fetchone()[0] == size
     source(graph, token("edit2", 2), [entity("item2", status="newtoken")])
-    assert conn.execute("SELECT count(*) FROM entity_fts WHERE entity_fts MATCH 'findme'").fetchone()[0] == 7
+    assert conn.execute("SELECT count(*) FROM entity_fts WHERE entity_fts MATCH 'findme'").fetchone()[0] == edits - 1
     assert conn.execute("SELECT name FROM entity_fts WHERE entity_fts MATCH 'newtoken'").fetchone()[0] == "item2"
+    conn.execute("INSERT INTO entity_fts(entity_fts,rank) VALUES('integrity-check',1)")
+    conn.rollback()
+
+
+def test_existing_fts_run_survives_repeated_replacements(graph):
+    conn = graph.conn
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='entity_fts'").fetchone():
+        pytest.skip("SQLite without FTS5")
+    # A compacted two-batch index predates the deeper initial projection.
+    source(graph, token("archive"), [entity(f"fixed{i}") for i in range(400)])
+    source(graph, token("live"), [entity("changing", status="word1")])
+    with conn:
+        conn.execute("INSERT INTO entity_fts(entity_fts) VALUES('optimize')")
+    search = "SELECT name FROM entity_fts WHERE entity_fts MATCH ?"
+    for revision in range(2, 41):
+        source(graph, token("live", revision), [entity("changing", status=f"word{revision}")])
+        assert not conn.execute(search, (f"word{revision - 1}",)).fetchone()
+        assert [row[0] for row in conn.execute(search, (f"word{revision}",))] == ["changing"]
+    assert conn.execute("SELECT count(*) FROM entity_fts WHERE entity_fts MATCH 'fixed*'").fetchone()[0] == 400
     conn.execute("INSERT INTO entity_fts(entity_fts,rank) VALUES('integrity-check',1)")
     conn.rollback()
 
