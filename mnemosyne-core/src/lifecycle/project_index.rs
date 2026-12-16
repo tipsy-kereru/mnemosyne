@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::mpsc::{sync_channel, SyncSender},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{sync_channel, SyncSender},
+    },
 };
 
 mod checkpoint;
@@ -72,6 +75,7 @@ struct FileEdit {
 pub(super) struct Resident {
     pub(super) version: i64,
     pub(super) committed: bool,
+    pub(super) deferred: bool,
     source_id: String,
     checkpoint: Checkpoint,
     reverse: ReverseIndex,
@@ -81,6 +85,7 @@ pub(super) struct Resident {
 }
 
 const MAX_HOT_FILES: usize = 256;
+pub(super) const BURST_CHECKPOINT: i64 = 4096;
 
 struct Scan {
     // A direct scan returns only notified names, not a copy of the full manifest.
@@ -272,9 +277,11 @@ fn scan(
         current.insert(file.name.clone(), file.stamp);
         manifest.hashes.insert(file.name, file.hash);
     };
-    // Direct notifications always read bytes. Stamp-only validation needs larger batches.
+    // A cold scan parses every file; most incremental paths need just a stamp.
     let grain = if direct {
         1
+    } else if parse && initial {
+        5
     } else if parse {
         8
     } else {
@@ -282,14 +289,20 @@ fn scan(
     };
     let lanes = (files.len() / grain).clamp(1, 8);
     if lanes > 1 || checkpoint.is_some() {
+        // Claim paths in discovery order so a slow parse doesn't hold up a whole stripe.
+        let next = AtomicUsize::new(0);
+        let paths = || {
+            std::iter::from_fn(|| {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                files.get(i).map(|file| (i, file))
+            })
+        };
         std::thread::scope(|scope| -> WriteResult<()> {
             let pending = checkpoint.map(|db| (db, sync_channel(1)));
-            // Stripe adjacent edits in the same directory across workers. Only the
-            // caller updates the ordered maps or touches the SQLite connection.
             let first_worker = usize::from(pending.is_none());
             let mut workers = Vec::with_capacity(lanes - first_worker);
-            for lane in first_worker..lanes {
-                let paths = files.iter().enumerate().skip(lane).step_by(lanes);
+            for _ in first_worker..lanes {
+                let paths = paths();
                 let changed = pending.as_ref().map(|(_, (tx, _))| tx.clone());
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     paths
@@ -306,7 +319,7 @@ fn scan(
                 }
             } else {
                 // Reuse the caller's thread-local parser and stream its lane into the maps.
-                for (i, file) in files.iter().enumerate().step_by(lanes) {
+                for (i, file) in paths() {
                     match read(file, None) {
                         Ok(file) => record(file),
                         Err(e) => {
@@ -423,21 +436,57 @@ struct Slice {
     linked: usize,
 }
 
+// A provider edit may select many importers. With one changed file and a shared
+// declaration prefix, equal link indices still identify the same symbols in every file.
+fn preview_links(
+    cache: &mut Checkpoint,
+    updates: &mut code_index::Files,
+    paths: &BTreeSet<String>,
+    unchanged: &BTreeMap<&str, usize>,
+) -> Option<Vec<Option<code::resolve::Links>>> {
+    if updates.len() != 1 {
+        return None;
+    }
+    let (path, update) = updates.iter_mut().next()?;
+    let previous = cache.files.get_mut(path)?;
+    let (old, new) = (&previous.0, &update.0);
+    let prefix = unchanged.get(path.as_str()).copied().unwrap_or(0);
+    if old.calls != new.calls
+        || old.imports != new.imports
+        || prefix != old.entities.len().min(new.entities.len())
+    {
+        return None;
+    }
+    // A new enclosing function can change the caller even when the callee is unchanged.
+    let last_call = old.calls.iter().map(|c| c.callee_line).max().unwrap_or(0);
+    if old.entities[prefix..]
+        .iter()
+        .chain(&new.entities[prefix..])
+        .any(|symbol| symbol.line_start <= last_call)
+    {
+        return None;
+    }
+    std::mem::swap(previous, update);
+    let next = code::resolve::link(
+        &cache.files,
+        cache.manifest.go_module.as_deref(),
+        Some(paths),
+    );
+    std::mem::swap(cache.files.get_mut(path).unwrap(), update);
+    Some(next)
+}
+
 impl Slice {
     fn build(
         sid: &str,
         cache: &Checkpoint,
-        selected: Option<&BTreeSet<String>>,
+        links: &[Option<code::resolve::Links>],
         unchanged: &BTreeMap<&str, usize>,
+        declarations_only: bool,
     ) -> WriteResult<Self> {
-        if selected.is_some_and(BTreeSet::is_empty) {
-            return Ok(Self::default());
-        }
-        let links =
-            code::resolve::link(&cache.files, cache.manifest.go_module.as_deref(), selected);
         let paths: Vec<_> = cache.files.keys().collect();
         let (entities, relations) =
-            code_index::project_evidence(sid, &cache.files, &links, unchanged)?;
+            code_index::project_evidence(sid, &cache.files, links, unchanged, declarations_only)?;
         let mut slice = Self {
             entities,
             relations,
@@ -670,9 +719,9 @@ impl Db<'_> {
         } else {
             None
         };
-        // A queued edit can use the last window. At 4096 frames, even a continuous
-        // burst must backfill during parsing rather than wait for another idle gap.
-        let burst = hit && previous_commit && pending.is_some_and(|frames| frames < 4096);
+        // If a batch was already due, parsing is the last chance to overlap backfill.
+        let burst =
+            hit && previous_commit && pending.is_some_and(|frames| frames < BURST_CHECKPOINT);
         let read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
             let checkpoint = reuse && pending.is_some() && !burst;
             scan(
@@ -920,9 +969,12 @@ impl Db<'_> {
             })
             .and_then(BTreeSet::first);
         // An identical prefix has identical occurrence IDs, payloads and defines edges.
-        // A resident slice, unlike a transient diff, must keep every declaration.
+        let reuse_slice = state
+            .linked
+            .as_ref()
+            .is_some_and(|(path, _)| Some(path) == single);
         let mut unchanged_declarations = BTreeMap::new();
-        if let Some(paths) = selected.as_ref().filter(|_| single.is_none()) {
+        if let Some(paths) = selected.as_ref().filter(|_| !reuse_slice) {
             for path in paths {
                 let Some((old, _)) = cache.files.get(path) else {
                     continue;
@@ -942,10 +994,34 @@ impl Db<'_> {
                 }
             }
         }
+        let mut declarations_only = false;
+        let mut next_links = None;
         let before = if let Some(paths) = selected.as_ref().filter(|paths| !paths.is_empty()) {
             match state.linked.take() {
-                Some((path, slice)) if Some(&path) == single => slice,
-                _ => Slice::build(&sid, cache, Some(paths), &unchanged_declarations)?,
+                Some((_, slice)) if reuse_slice => slice,
+                _ => {
+                    let links = code::resolve::link(
+                        &cache.files,
+                        cache.manifest.go_module.as_deref(),
+                        Some(paths),
+                    );
+                    if !module_changed && new_files == 0 && removed.is_empty() {
+                        next_links =
+                            preview_links(cache, &mut updates, paths, &unchanged_declarations);
+                        declarations_only = next_links.as_ref() == Some(&links);
+                    }
+                    // Only complete slices can serve as the next watcher baseline.
+                    if single.is_some() && !declarations_only {
+                        unchanged_declarations.clear();
+                    }
+                    Slice::build(
+                        &sid,
+                        cache,
+                        &links,
+                        &unchanged_declarations,
+                        declarations_only,
+                    )?
+                }
             }
         } else {
             Slice::default()
@@ -963,7 +1039,24 @@ impl Db<'_> {
         } else {
             cache.manifest = manifest;
         }
-        let mut after = Slice::build(&sid, cache, selected.as_ref(), &unchanged_declarations)?;
+        let mut after = if selected.as_ref().is_some_and(BTreeSet::is_empty) {
+            Slice::default()
+        } else {
+            let links = next_links.unwrap_or_else(|| {
+                code::resolve::link(
+                    &cache.files,
+                    cache.manifest.go_module.as_deref(),
+                    selected.as_ref(),
+                )
+            });
+            Slice::build(
+                &sid,
+                cache,
+                &links,
+                &unchanged_declarations,
+                declarations_only,
+            )?
+        };
         let mut affected: BTreeSet<_> = edits
             .iter()
             .map(|edit| edit.path.as_str())
@@ -1030,7 +1123,9 @@ impl Db<'_> {
             + after.calls;
         stats["relinked_files"] = after.linked.into();
         let (retired, delta) = if incremental {
-            let keep = single.filter(|_| after.entities.len() + after.relations.len() <= 4096);
+            let keep = single.filter(|_| {
+                !declarations_only && after.entities.len() + after.relations.len() <= 4096
+            });
             let changes = after.diff(before, keep.is_some());
             if let Some(path) = keep {
                 state.linked = Some((path.clone(), after));
@@ -1092,6 +1187,7 @@ impl Db<'_> {
             state.source_id = sid;
             state.hot.extend(std::mem::take(&mut cache.files));
             state.committed = true;
+            state.deferred = burst;
         }
         Ok(stats)
     }

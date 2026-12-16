@@ -231,10 +231,11 @@ pub(super) fn project_evidence(
     files: &Files,
     links: &[Option<code::resolve::Links>],
     unchanged: &BTreeMap<&str, usize>,
+    declarations_only: bool,
 ) -> WriteResult<(Vec<Claim>, Vec<Claim>)> {
     let mut graph = Graph::default();
     let mut ids = ProjectIds::default();
-    if links.iter().any(Option::is_none) {
+    if !declarations_only && links.iter().any(Option::is_none) {
         for resolved in links.iter().flatten() {
             for &target in &resolved.dependencies {
                 if links[target].is_none() {
@@ -285,6 +286,9 @@ pub(super) fn project_evidence(
                 }
             }
         }
+    }
+    if declarations_only {
+        return Ok((graph.entities, graph.relations));
     }
     // Definition edges already exist. Only filtered import paths can overestimate the rest.
     graph.relations.reserve_exact(connections);
@@ -476,7 +480,8 @@ fn repeated_calls_keep_module_local_ordinals_and_request_shape() {
         )
     }));
     let links = code::resolve::link(&files, None, None);
-    let (entities, relations) = project_evidence("src", &files, &links, &BTreeMap::new()).unwrap();
+    let (entities, relations) =
+        project_evidence("src", &files, &links, &BTreeMap::new(), false).unwrap();
     let targets = json!(entities);
     let calls = json!(relations);
     for (module, path) in ["a.py", "b.py"].into_iter().enumerate() {
@@ -509,7 +514,8 @@ fn generated_claims_match_canonical_json_and_checkpoint_bytes() {
     );
     let files = Files::from([("a\"b.py".into(), loaded)]);
     let links = code::resolve::link(&files, None, None);
-    let (entities, relations) = project_evidence("src", &files, &links, &BTreeMap::new()).unwrap();
+    let (entities, relations) =
+        project_evidence("src", &files, &links, &BTreeMap::new(), false).unwrap();
     for claim in entities.iter().chain(&relations) {
         let data = json!(claim);
         assert_eq!(serde_json::to_string(claim).unwrap(), data.to_string());
@@ -528,12 +534,13 @@ fn selected_import_preserves_external_overload_id() {
     ]);
     let mut links = [Some(code::resolve::Links::default()), None];
     links[0].as_mut().unwrap().symbols.insert((1, 1));
-    let (entities, relations) = project_evidence("src", &files, &links, &BTreeMap::new()).unwrap();
+    let (entities, relations) =
+        project_evidence("src", &files, &links, &BTreeMap::new(), false).unwrap();
     assert_eq!(entities.len(), 1);
     assert_eq!(json!(entities[0])["name"], "a.py");
     assert_eq!(relations.len(), 1);
     links[1] = Some(code::resolve::Links::default());
-    let (full, _) = project_evidence("src", &files, &links, &BTreeMap::new()).unwrap();
+    let (full, _) = project_evidence("src", &files, &links, &BTreeMap::new(), false).unwrap();
     let second = full
         .iter()
         .map(|entity| json!(entity))

@@ -185,6 +185,7 @@ struct ProjectTree {
     source: Vec<u8>,
     tree: Tree,
     nodes: usize,
+    initial: bool,
 }
 
 fn point(bytes: &[u8]) -> Point {
@@ -231,7 +232,7 @@ pub(crate) fn parse_edit(
     source: Vec<u8>,
     initial: bool,
 ) -> Result<(Parsed, Bindings), &'static str> {
-    // Retain already parsed large files on first import, never parse just to warm the cache.
+    // Only large files compete for the single speculative slot on first import.
     if initial && !(32 * 1024..=256 * 1024).contains(&source.len()) {
         return parse_project(language, &source);
     }
@@ -261,17 +262,27 @@ pub(crate) fn parse_edit(
     }
     // Drop evicted trees after unlocking: releasing a large tree walks its nodes.
     let mut evicted = Vec::new();
+    let _old_seed;
     let mut entries = cache.0.lock().unwrap();
+    // Keep the largest eligible source at the eviction end, independent of worker order.
+    let seed = entries.front().filter(|e| initial && e.initial);
+    if seed.is_some_and(|e| {
+        e.source.len() > source.len()
+            || (e.source.len() == source.len() && e.path.as_path() <= path)
+    }) {
+        return Ok(facts);
+    }
+    let replacing = usize::from(seed.is_some());
     let mut bytes = source.len();
     let mut total_nodes = nodes;
-    for entry in entries.iter() {
+    for entry in entries.iter().skip(replacing) {
         if initial && entry.path == path {
             return Ok(facts);
         }
         bytes += entry.source.len();
         total_nodes += entry.nodes;
     }
-    while entries.len() >= 32 || bytes > 512 * 1024 || total_nodes > MAX_CACHED_NODES {
+    while entries.len() - replacing >= 32 || bytes > 512 * 1024 || total_nodes > MAX_CACHED_NODES {
         if initial {
             return Ok(facts);
         }
@@ -280,12 +291,21 @@ pub(crate) fn parse_edit(
         total_nodes -= entry.nodes;
         evicted.push(entry);
     }
-    entries.push_back(ProjectTree {
+    let entry = ProjectTree {
         path: previous_path.unwrap_or_else(|| path.to_owned()),
         source,
         tree,
         nodes,
-    });
+        initial,
+    };
+    if initial {
+        if replacing != 0 {
+            _old_seed = entries.pop_front();
+        }
+        entries.push_front(entry);
+    } else {
+        entries.push_back(entry);
+    }
     Ok(facts)
 }
 
@@ -410,11 +430,12 @@ fn edit_cache_evicts_cold_files_by_count_and_source_bytes() {
 #[test]
 fn initial_trees_use_only_spare_capacity_and_match_clean_edits() {
     let cache = SyntaxCache::default();
-    let source = |name: &str| format!("#{}\ndef {name}(): return work()\n", "x".repeat(180 * 1024));
+    let source = |name: &str| format!("#{}\ndef {name}(): return work()\n", "x".repeat(64 * 1024));
     for (path, name, initial) in [
         ("a.py", "active", false),
-        ("b.py", "second", true),
         ("c.py", "third", true),
+        ("b.py", "second", true),
+        ("d.py", "fourth", true),
     ] {
         let src = source(name);
         let parsed =
@@ -424,8 +445,18 @@ fn initial_trees_use_only_spare_capacity_and_match_clean_edits() {
     {
         let entries = cache.0.lock().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].path, std::path::Path::new("a.py"));
-        assert_eq!(entries[1].path, std::path::Path::new("b.py"));
+        assert_eq!(entries[0].path, std::path::Path::new("b.py"));
+        assert_eq!(entries[1].path, std::path::Path::new("a.py"));
+    }
+    for (path, initial) in [("e.py", false), ("f.py", true)] {
+        let src = format!("#{}\n", "x".repeat(240 * 1024));
+        parse_edit(&cache, path.as_ref(), "python", src.into_bytes(), initial).unwrap();
+    }
+    {
+        let entries = cache.0.lock().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, std::path::Path::new("b.py"));
+        assert_eq!(entries[2].path, std::path::Path::new("e.py"));
     }
     let edited = source("renamed");
     let clean = parse_project("python", edited.as_bytes()).unwrap();

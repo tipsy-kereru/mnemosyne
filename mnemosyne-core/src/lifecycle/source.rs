@@ -692,12 +692,18 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         let mut stmt = db
             .conn
             .prepare_cached("INSERT INTO lifecycle_evidence VALUES (?,?,?,?,?,1)")?;
-        let mut insert = |kind: &str, id: &str, data: &RawValue| -> WriteResult<()> {
-            if stmt.execute((sid, rev, kind, id, data.get()))? != 1 {
-                return Err(invalid("incomplete lifecycle batch"));
-            }
-            Ok(())
-        };
+        // Reset keeps SQLite bindings. A local group changes only the target and payload.
+        stmt.raw_bind_parameter(1, sid)?;
+        stmt.raw_bind_parameter(2, rev)?;
+        let insert =
+            |stmt: &mut rusqlite::Statement<'_>, id: &str, data: &RawValue| -> WriteResult<()> {
+                stmt.raw_bind_parameter(4, id)?;
+                stmt.raw_bind_parameter(5, data.get())?;
+                if stmt.raw_execute()? != 1 {
+                    return Err(invalid("incomplete lifecycle batch"));
+                }
+                Ok(())
+            };
         match input.payloads {
             Payloads::Local(mut groups) => {
                 // Hash in extraction order, then share one ordering across both
@@ -712,23 +718,28 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
                     let mut owners = db
                         .conn
                         .prepare_cached("INSERT INTO lifecycle_managed VALUES (?,?,?)")?;
+                    owners.raw_bind_parameter(3, scope)?;
                     for (kind, claims) in kinds.into_iter().zip(&groups) {
+                        owners.raw_bind_parameter(1, kind)?;
                         for claim in claims {
-                            if owners.execute((kind, claim.id(), scope))? != 1 {
+                            owners.raw_bind_parameter(2, claim.id())?;
+                            if owners.raw_execute()? != 1 {
                                 return Err(invalid("incomplete lifecycle batch"));
                             }
                         }
                     }
                 }
                 for (kind, claims) in kinds.into_iter().zip(groups) {
+                    stmt.raw_bind_parameter(3, kind)?;
                     for claim in claims {
-                        insert(kind, claim.id(), &claim.data)?;
+                        insert(&mut stmt, claim.id(), &claim.data)?;
                     }
                 }
             }
             Payloads::External(items) => {
                 for (kind, id, data) in items {
-                    insert(kind, id, &data)?;
+                    stmt.raw_bind_parameter(3, kind)?;
+                    insert(&mut stmt, id, &data)?;
                 }
             }
         }

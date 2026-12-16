@@ -1,7 +1,7 @@
 //! Subscribe before taking a baseline. Only a successful batch on this connection can
 //! authorize path-only discovery; the next event after a failed batch repairs all paths.
 use super::{
-    project_index::{Resident, ScanOptions},
+    project_index::{Resident, ScanOptions, BURST_CHECKPOINT},
     watch_events::{Batch, Events},
     *,
 };
@@ -30,9 +30,30 @@ pub(crate) struct Watch {
     reconcile_secs: u64,
 }
 
+// Poll first after a deferred commit: a due batch wins, but its debounce time
+// can hide backfill once the burst has consumed the remaining WAL headroom.
+fn checkpoint_windows(
+    resident: Option<&Resident>,
+    debounce_ms: u64,
+) -> impl Iterator<Item = (Duration, i64)> {
+    let committed = resident.filter(|s| s.committed);
+    [
+        committed
+            .filter(|s| s.deferred)
+            .map(|s| (Duration::ZERO, s.version)),
+        committed.map(|s| (Duration::from_millis(debounce_ms), s.version)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 impl Db<'_> {
-    fn idle_checkpoint(&self, version: i64) -> WriteResult<()> {
-        if self.pending_checkpoint()?.is_some() && self.data_version()? == version {
+    fn watch_checkpoint(&self, version: i64, early: bool) -> WriteResult<()> {
+        if self
+            .pending_checkpoint()?
+            .is_some_and(|frames| !early || frames >= BURST_CHECKPOINT)
+            && self.data_version()? == version
+        {
             self.project_checkpoint("PRAGMA main.wal_checkpoint(PASSIVE)")?;
         }
         Ok(())
@@ -145,19 +166,18 @@ impl Watch {
         let mut events = self.subscribe()?;
         let mut out = io::stdout().lock();
         let (mut batch, mut baseline) = (None, None);
-        loop {
+        'watch: loop {
             let line;
             (line, baseline) = self.index(&db, batch, baseline)?;
             writeln!(out, "{line}")?;
             out.flush()?;
-            if let Some(state) = baseline.as_ref().filter(|state| state.committed) {
-                // Give a burst its usual debounce interval before starting any backfill.
-                batch = events.next(Duration::from_millis(self.debounce_ms))?;
+            for (wait, version) in checkpoint_windows(baseline.as_deref(), self.debounce_ms) {
+                batch = events.next(wait)?;
                 if batch.is_some() {
-                    continue;
+                    continue 'watch;
                 }
-                if events.idle() {
-                    db.idle_checkpoint(state.version)?;
+                if wait.is_zero() || events.idle() {
+                    db.watch_checkpoint(version, wait.is_zero())?;
                 }
             }
             loop {
@@ -215,23 +235,19 @@ pub fn watch_project(
         let committed = changes()?;
         emit.call1((line,))?;
         // Wait outside both the SQLite callback and the GIL, checking Ctrl-C while idle.
-        let mut idle = resident.as_ref().filter(|state| state.committed);
+        let mut windows = checkpoint_windows(resident.as_deref(), debounce_ms.min(250));
         loop {
-            let timeout = if idle.is_some() {
-                Duration::from_millis(debounce_ms.min(250))
-            } else {
-                Duration::from_millis(250)
-            };
+            let window = windows.next();
+            let timeout = window.map_or(Duration::from_millis(250), |(wait, _)| wait);
             batch = py.allow_threads(|| events.next(timeout))?;
             py.check_signals()?;
             if batch.is_some() {
                 break;
             }
-            if let Some(state) = idle.take() {
-                if events.idle() && changes()? == committed {
-                    let version = state.version;
+            if let Some((wait, version)) = window {
+                if (wait.is_zero() || events.idle()) && changes()? == committed {
                     driver::run(conn, move |db| {
-                        db.idle_checkpoint(version)?;
+                        db.watch_checkpoint(version, wait.is_zero())?;
                         Ok(driver::Response::Maintenance)
                     })?;
                 }

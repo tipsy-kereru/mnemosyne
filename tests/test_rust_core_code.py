@@ -1138,6 +1138,30 @@ def test_incremental_unresolved_ambiguity_and_reversion_match_clean_rebuild(grap
     compare(1)
     assert _project_checkpoint(graph.conn)[3]["client.py"] == ["worker.py"]
 
+    # A suffix can leave imports and calls unchanged but resolve a formerly missing name.
+    client = root / "client.py"
+    original = client.read_bytes() + b"def dispatch(): return late() + late()\n"
+    client.write_bytes(original)
+    compare(1)
+    client.write_bytes(original + b"def spare(): pass\n")
+    compare(1)
+    client.write_bytes(original + b"def spare(): pass\ndef late(): pass\n")
+    compare(1)
+    assert ("dispatch", "function", "late", "client.py") in calls(graph)
+    client.write_bytes(original)
+    compare(1)
+    assert ("dispatch", "call_target", "late", None) in calls(graph)
+
+    # A provider's unrelated export must not disturb existing callers. A competing
+    # export with the same name must still make the imported call ambiguous.
+    provider = root / "worker.py"
+    provider.write_bytes(b"def fn(): pass\ndef extra(): pass\n")
+    compare(1)
+    provider.write_bytes(provider.read_bytes() + b"def fn(): pass\n")
+    compare(0)
+    provider.write_bytes(b"def fn(): pass\n")
+    compare(1)
+
     # An unchanged declaration can gain or lose calls without moving or changing its ID.
     (root / "worker.py").write_bytes(b"def fn(): return helper()\ndef helper(): pass\n")
     compare(1)
