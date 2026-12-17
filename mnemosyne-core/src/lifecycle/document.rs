@@ -232,7 +232,7 @@ impl Db<'_> {
         }
     }
 
-    pub(super) fn pending_checkpoint(&self) -> WriteResult<Option<i64>> {
+    pub(super) fn pending_checkpoint(&self, threshold: i64) -> WriteResult<Option<i64>> {
         // Older SQLite treats an unknown checkpoint mode as PASSIVE, not a probe.
         if rusqlite::version_number() < 3_051_000
             || !self.conn.is_autocommit()
@@ -240,11 +240,13 @@ impl Db<'_> {
         {
             return Ok(None);
         }
-        let Some((0, frames @ 3840.., 0)) =
-            self.project_checkpoint("PRAGMA main.wal_checkpoint(NOOP)")?
+        let Some((0, frames, 0)) = self.project_checkpoint("PRAGMA main.wal_checkpoint(NOOP)")?
         else {
             return Ok(None);
         };
+        if frames < threshold {
+            return Ok(None);
+        }
         let sync: i64 = self
             .conn
             .query_row("PRAGMA synchronous", (), |r| r.get(0))?;

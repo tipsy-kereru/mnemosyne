@@ -76,16 +76,41 @@ pub(super) struct Resident {
     pub(super) version: i64,
     pub(super) committed: bool,
     pub(super) deferred: bool,
+    pub(super) short_wal: bool,
     source_id: String,
     checkpoint: Checkpoint,
     reverse: ReverseIndex,
     hot: code_index::Files,
     syntax: SyntaxCache,
+    pub(super) seed: Option<Seed>,
     linked: Option<(String, Slice)>,
 }
 
+pub(super) struct Seed {
+    pub(super) path: PathBuf,
+    bytes: Vec<u8>,
+    tree: Option<tree_sitter::Tree>,
+}
+
+impl Resident {
+    pub(super) fn warm_syntax(&mut self, root: &Path, seed: Seed) -> WriteResult<()> {
+        // The notification is just a hint: parse only the bytes verified at startup.
+        // The live path must still pass discovery, hashing and precommit validation.
+        let language = code_index::language(&seed.path)?;
+        if let Some(cache) =
+            SyntaxCache::seed(root.join(seed.path), language, seed.bytes, seed.tree)
+        {
+            self.syntax = cache;
+        }
+        Ok(())
+    }
+}
+
 const MAX_HOT_FILES: usize = 256;
+pub(super) const IDLE_CHECKPOINT: i64 = 3840;
 pub(super) const BURST_CHECKPOINT: i64 = 4096;
+// Leave room for a slower rollover without repeatedly copying hot pages to the database.
+pub(super) const SHORT_CHECKPOINT: i64 = 3328;
 
 struct Scan {
     // A direct scan returns only notified names, not a copy of the full manifest.
@@ -190,6 +215,7 @@ fn scan(
     mut updates: Option<&mut code_index::Files>,
     syntax: Option<&SyntaxCache>,
     checkpoint: Option<&Db<'_>>,
+    seed: Option<&std::sync::Mutex<Option<Seed>>>,
 ) -> WriteResult<Scan> {
     let subset = if events && !full {
         event_files(root, excluded, forced, previous)?
@@ -225,9 +251,10 @@ fn scan(
     let initial = previous.hashes.is_empty();
     let syntax = syntax.filter(|_| initial || (!full && (!events || direct)));
     let read = |file: &PathBuf, changed: Option<&SyncSender<()>>| -> WriteResult<ScannedFile> {
-        let name = file
+        let relative = file
             .strip_prefix(root)
-            .map_err(|_| invalid("file outside project"))?
+            .map_err(|_| invalid("file outside project"))?;
+        let name = relative
             .to_str()
             .ok_or_else(|| invalid("project path is not UTF-8"))?;
         #[cfg(windows)]
@@ -250,15 +277,29 @@ fn scan(
             if stamp.is_some() && stamp != file_changes::stamp(file)? {
                 return Err(invalid(format!("file changed while reading: {name}")));
             }
-            let facts = (parse && previous_hash != Some(&hash))
-                .then(|| {
-                    if let Some(tx) = changed {
-                        // One signal is enough; parsing must not wait for the checkpoint.
-                        let _ = tx.try_send(());
+            let facts = if parse && previous_hash != Some(&hash) {
+                if let Some(tx) = changed {
+                    // One signal is enough; parsing must not wait for the checkpoint.
+                    let _ = tx.try_send(());
+                }
+                Some(parse_file(&name, file, bytes, syntax, initial)?)
+            } else {
+                // Keep only a verified snapshot, not a speculative parse of an idle file.
+                if let Some(slot) = seed.filter(|_| code::seed_size(bytes.len())) {
+                    let mut best = slot.lock().unwrap();
+                    if best.as_ref().is_none_or(|s| {
+                        bytes.len() > s.bytes.len()
+                            || (bytes.len() == s.bytes.len() && relative < s.path.as_path())
+                    }) {
+                        *best = Some(Seed {
+                            path: relative.to_owned(),
+                            bytes,
+                            tree: None,
+                        });
                     }
-                    parse_file(&name, file, bytes, syntax, initial)
-                })
-                .transpose()?;
+                }
+                None
+            };
             (hash, facts)
         };
         Ok(ScannedFile {
@@ -672,6 +713,9 @@ impl Db<'_> {
         let mut local = Resident::default();
         let state = resident.unwrap_or(&mut local);
         let previous_commit = std::mem::take(&mut state.committed);
+        if events {
+            state.seed = None;
+        }
         if events && !state.source_id.is_empty() && state.source_id != sid {
             return Err(invalid("project registration changed while watching"));
         }
@@ -722,14 +766,19 @@ impl Db<'_> {
         } else {
             self.syntax.filter(|_| !dry_run)
         };
+        let consecutive = hit && previous_commit;
         let pending = if incremental && !dry_run && !options.full_scan {
-            self.pending_checkpoint()?
+            self.pending_checkpoint(if consecutive && state.short_wal {
+                SHORT_CHECKPOINT
+            } else {
+                IDLE_CHECKPOINT
+            })?
         } else {
             None
         };
         // If a batch was already due, parsing is the last chance to overlap backfill.
-        let burst =
-            hit && previous_commit && pending.is_some_and(|frames| frames < BURST_CHECKPOINT);
+        let burst = consecutive && pending.is_some_and(|frames| frames < BURST_CHECKPOINT);
+        let seed = std::sync::Mutex::new(None);
         let read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
             let checkpoint = reuse && pending.is_some() && !burst;
             scan(
@@ -743,6 +792,7 @@ impl Db<'_> {
                 Some(updates),
                 syntax.filter(|_| reuse || prior.is_none()),
                 checkpoint.then_some(self),
+                (watching && options.full_scan && reuse).then_some(&seed),
             )
         };
         let mut cache_reads = cache.files.len();
@@ -906,6 +956,7 @@ impl Db<'_> {
                 None,
                 None,
                 None,
+                None,
             )?;
             let matches = if verified.direct {
                 forced
@@ -946,6 +997,11 @@ impl Db<'_> {
             }
             if watching && !hit && incremental {
                 state.source_id = sid;
+                state.seed = seed.into_inner().unwrap();
+                if let (Some(seed), Some(connection)) = (&mut state.seed, self.syntax) {
+                    let path = Path::new(location.as_ref()).join(&seed.path);
+                    seed.tree = connection.verified_tree(&path, &seed.bytes);
+                }
             }
             return Ok(stats);
         }

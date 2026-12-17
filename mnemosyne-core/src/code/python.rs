@@ -359,7 +359,8 @@ pub(super) fn extract(
             continue;
         }
         let mut frame = Frame::Other;
-        match node.kind() {
+        let kind = node.kind();
+        match kind {
             "module" => frame = Frame::Module,
             "block" => {
                 if let Some(Frame::Definition { index, .. }) = stack.last() {
@@ -371,7 +372,7 @@ pub(super) fn extract(
             "decorated_definition" => frame = Frame::Decorated(node),
             "decorator" => calls_from = node.end_byte(),
             "function_definition" | "class_definition" => {
-                let function = node.kind() == "function_definition";
+                let function = kind == "function_definition";
                 let kind = if function { "function" } else { "class" };
                 let name = field(node, "name", src);
                 let mut props = properties(node, src, parent, extended);
@@ -417,7 +418,7 @@ pub(super) fn extract(
             | "except_clause" | "with_statement" | "boolean_operator" | "ternary_expression" => {
                 branches += 1;
                 if let Some(b) = bindings.as_deref_mut() {
-                    b.observe(node, src);
+                    b.observe(node, kind, src);
                 }
             }
             "import_statement" | "import_from_statement" | "future_import_statement" => {
@@ -454,7 +455,7 @@ pub(super) fn extract(
             }
             _ => {
                 if let Some(b) = bindings.as_deref_mut().filter(|_| node.is_named()) {
-                    b.observe(node, src);
+                    b.observe(node, kind, src);
                 }
             }
         }

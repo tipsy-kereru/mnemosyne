@@ -191,7 +191,7 @@ enum Call {
 pub(super) enum Response {
     Applied(String),
     Watched(String, Option<Box<project_index::Resident>>),
-    Maintenance,
+    Maintenance(bool),
     Migrated(Option<String>),
     Backup(String),
     ProjectJson(String),

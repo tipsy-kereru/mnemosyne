@@ -1,7 +1,7 @@
 //! Subscribe before taking a baseline. Only a successful batch on this connection can
 //! authorize path-only discovery; the next event after a failed batch repairs all paths.
 use super::{
-    project_index::{Resident, ScanOptions, BURST_CHECKPOINT},
+    project_index::{Resident, ScanOptions, BURST_CHECKPOINT, IDLE_CHECKPOINT, SHORT_CHECKPOINT},
     watch_events::{Batch, Events},
     *,
 };
@@ -32,31 +32,75 @@ pub(crate) struct Watch {
 
 // Poll first after a deferred commit: a due batch wins, but its debounce time
 // can hide backfill once the burst has consumed the remaining WAL headroom.
+#[derive(Clone, Copy)]
+struct Window {
+    wait: Duration,
+    version: i64,
+    short: bool,
+    quiet: Duration,
+}
+
+impl Window {
+    fn next_short(self, status: Option<(i64, i64, i64)>, elapsed: Duration) -> bool {
+        // Only a complete burst backfill measures the cost of a rollover. Use
+        // hysteresis so a single faster checkpoint does not undo the adjustment.
+        if !self.wait.is_zero() {
+            return false;
+        }
+        match status {
+            Some((0, n, done)) if n == done && n >= self.threshold() => {
+                let budget = if self.short {
+                    self.quiet / 4
+                } else {
+                    self.quiet / 2
+                };
+                elapsed >= budget
+            }
+            _ => self.short,
+        }
+    }
+
+    fn threshold(self) -> i64 {
+        match (self.wait.is_zero(), self.short) {
+            (false, _) => IDLE_CHECKPOINT,
+            (true, false) => BURST_CHECKPOINT,
+            (true, true) => SHORT_CHECKPOINT,
+        }
+    }
+}
+
 fn checkpoint_windows(
     resident: Option<&Resident>,
     debounce_ms: u64,
-) -> impl Iterator<Item = (Duration, i64)> {
+) -> impl Iterator<Item = Window> {
     let committed = resident.filter(|s| s.committed);
+    let quiet = Duration::from_millis(debounce_ms);
+    let window = |s: &Resident, wait| Window {
+        wait,
+        version: s.version,
+        short: s.short_wal,
+        quiet,
+    };
     [
         committed
             .filter(|s| s.deferred)
-            .map(|s| (Duration::ZERO, s.version)),
-        committed.map(|s| (Duration::from_millis(debounce_ms), s.version)),
+            .map(|s| window(s, Duration::ZERO)),
+        committed.map(|s| window(s, quiet)),
     ]
     .into_iter()
     .flatten()
 }
 
 impl Db<'_> {
-    fn watch_checkpoint(&self, version: i64, early: bool) -> WriteResult<()> {
-        if self
-            .pending_checkpoint()?
-            .is_some_and(|frames| !early || frames >= BURST_CHECKPOINT)
-            && self.data_version()? == version
+    fn watch_checkpoint(&self, window: Window) -> WriteResult<bool> {
+        if self.pending_checkpoint(window.threshold())?.is_none()
+            || self.data_version()? != window.version
         {
-            self.project_checkpoint("PRAGMA main.wal_checkpoint(PASSIVE)")?;
+            return Ok(window.wait.is_zero() && window.short);
         }
-        Ok(())
+        let start = Instant::now();
+        let result = self.project_checkpoint("PRAGMA main.wal_checkpoint(PASSIVE)")?;
+        Ok(window.next_short(result, start.elapsed()))
     }
 
     pub(super) fn data_version(&self) -> WriteResult<i64> {
@@ -64,6 +108,30 @@ impl Db<'_> {
             .conn
             .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
+}
+
+#[test]
+fn only_completed_burst_checkpoints_adjust_the_next_window() {
+    let mut window = Window {
+        wait: Duration::ZERO,
+        version: 1,
+        short: false,
+        quiet: Duration::from_millis(40),
+    };
+    let slow = Duration::from_millis(30);
+    let moderate = Duration::from_millis(15);
+    let complete = Some((0, 4200, 4200));
+    assert!(!window.next_short(Some((0, 4200, 900)), slow));
+    assert!(!window.next_short(Some((1, 4200, 4200)), slow));
+    assert!(!window.next_short(complete, moderate));
+    window.short = window.next_short(complete, slow);
+    assert!(window.threshold() < IDLE_CHECKPOINT);
+    assert!(window.next_short(None, Duration::ZERO));
+    let smaller = Some((0, window.threshold(), window.threshold()));
+    assert!(window.next_short(smaller, moderate));
+    assert!(!window.next_short(smaller, Duration::from_millis(5)));
+    window.wait = window.quiet;
+    assert!(!window.next_short(complete, slow));
 }
 
 impl Watch {
@@ -171,17 +239,17 @@ impl Watch {
             (line, baseline) = self.index(&db, batch, baseline)?;
             writeln!(out, "{line}")?;
             out.flush()?;
-            for (wait, version) in checkpoint_windows(baseline.as_deref(), self.debounce_ms) {
-                batch = events.next(wait)?;
+            for window in checkpoint_windows(baseline.as_deref(), self.debounce_ms) {
+                batch = events.next(window.wait, None)?;
                 if batch.is_some() {
                     continue 'watch;
                 }
-                if wait.is_zero() || events.idle() {
-                    db.watch_checkpoint(version, wait.is_zero())?;
+                if window.wait.is_zero() || events.idle() {
+                    baseline.as_mut().unwrap().short_wal = db.watch_checkpoint(window)?;
                 }
             }
             loop {
-                batch = events.next(Duration::from_secs(86400))?;
+                batch = events.next(Duration::from_secs(86400), baseline.as_deref_mut())?;
                 if batch.is_some() {
                     break;
                 }
@@ -223,7 +291,7 @@ pub fn watch_project(
     let (mut batch, mut baseline) = (None, None);
     loop {
         let watch = Arc::clone(&options);
-        let driver::Response::Watched(line, resident) = driver::run(conn, move |db| {
+        let driver::Response::Watched(line, mut resident) = driver::run(conn, move |db| {
             let (line, resident) = watch.index(db, batch, baseline)?;
             Ok(driver::Response::Watched(line, resident))
         })?
@@ -238,18 +306,21 @@ pub fn watch_project(
         let mut windows = checkpoint_windows(resident.as_deref(), debounce_ms.min(250));
         loop {
             let window = windows.next();
-            let timeout = window.map_or(Duration::from_millis(250), |(wait, _)| wait);
-            batch = py.allow_threads(|| events.next(timeout))?;
+            let timeout = window.map_or(Duration::from_millis(250), |w| w.wait);
+            batch = py.allow_threads(|| events.next(timeout, resident.as_deref_mut()))?;
             py.check_signals()?;
             if batch.is_some() {
                 break;
             }
-            if let Some((wait, version)) = window {
-                if (wait.is_zero() || events.idle()) && changes()? == committed {
-                    driver::run(conn, move |db| {
-                        db.watch_checkpoint(version, wait.is_zero())?;
-                        Ok(driver::Response::Maintenance)
-                    })?;
+            if let Some(window) = window {
+                if (window.wait.is_zero() || events.idle()) && changes()? == committed {
+                    let driver::Response::Maintenance(short) = driver::run(conn, move |db| {
+                        Ok(driver::Response::Maintenance(db.watch_checkpoint(window)?))
+                    })?
+                    else {
+                        return Err(invalid("unexpected SQLite driver response").into());
+                    };
+                    resident.as_mut().unwrap().short_wal = short;
                 }
             }
         }

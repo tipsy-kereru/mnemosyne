@@ -190,6 +190,50 @@ struct ProjectTree {
     initial: bool,
 }
 
+pub(crate) fn seed_size(bytes: usize) -> bool {
+    (32 * 1024..=256 * 1024).contains(&bytes)
+}
+
+impl SyntaxCache {
+    // Tree-sitter shares the immutable nodes. Never transfer facts or link state
+    // from the connection into a new subscription.
+    pub(crate) fn verified_tree(&self, path: &std::path::Path, bytes: &[u8]) -> Option<Tree> {
+        let source = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|entry| entry.path == path && entry.source == source)
+            .map(|entry| entry.tree.clone())
+    }
+
+    pub(crate) fn seed(
+        path: std::path::PathBuf,
+        language: &'static str,
+        mut source: Vec<u8>,
+        verified: Option<Tree>,
+    ) -> Option<Self> {
+        if source.starts_with(b"\xef\xbb\xbf") {
+            source.drain(..3);
+        }
+        let tree = verified.or_else(|| syntax_tree(language, &source, None).ok())?;
+        let nodes = tree.root_node().descendant_count();
+        if nodes > MAX_CACHED_NODES || tree.root_node().has_error() {
+            return None;
+        }
+        let entry = ProjectTree {
+            path,
+            source,
+            tree,
+            prefix: None,
+            nodes,
+            initial: true,
+        };
+        Some(Self(std::sync::Mutex::new([entry].into())))
+    }
+}
+
 fn point(bytes: &[u8]) -> Point {
     Point::new(
         bytes.iter().filter(|&&b| b == b'\n').count(),
@@ -235,7 +279,7 @@ pub(crate) fn parse_edit(
     initial: bool,
 ) -> Result<(Parsed, Bindings), &'static str> {
     // Only large files compete for the single speculative slot on first import.
-    if initial && !(32 * 1024..=256 * 1024).contains(&source.len()) {
+    if initial && !seed_size(source.len()) {
         return parse_project(language, &source);
     }
     // Lock only for checkout and return, not while other files are being parsed.
@@ -516,6 +560,38 @@ fn initial_trees_use_only_spare_capacity_and_match_clean_edits() {
         .unwrap()
             == clean
     );
+}
+
+#[test]
+fn first_edit_of_a_verified_snapshot_uses_live_text_and_rejects_errors() {
+    let path = std::path::Path::new("worker.py");
+    let head = format!(
+        "#{}\r\nclass 작업:\r\n    def call(self): return old()\r\n",
+        "x".repeat(40 * 1024)
+    );
+    let seed = format!("\u{feff}{head}");
+    let connection = SyntaxCache::default();
+    parse_edit(&connection, path, "python", head.as_bytes().to_vec(), true).unwrap();
+    assert!(connection
+        .verified_tree(path, head.replace("old", "stale").as_bytes())
+        .is_none());
+    assert!(connection
+        .verified_tree("other.py".as_ref(), seed.as_bytes())
+        .is_none());
+    for src in [
+        head.replace("old", "next"),
+        format!("{head}    def extra(self): return new()\r\n"),
+        "def broken(:".into(),
+    ] {
+        let clean = parse_project("python", src.as_bytes());
+        let verified = connection.verified_tree(path, seed.as_bytes()).unwrap();
+        for tree in [Some(verified), None] {
+            let cache =
+                SyntaxCache::seed(path.to_owned(), "python", seed.as_bytes().to_vec(), tree)
+                    .unwrap();
+            assert!(parse_edit(&cache, path, "python", src.as_bytes().to_vec(), false) == clean);
+        }
+    }
 }
 
 #[test]

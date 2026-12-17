@@ -494,21 +494,20 @@ pub(super) fn extract(
             scopes.pop();
         }
         let (_, caller, owner) = scopes.last().copied().unwrap_or((0, "<module>", None));
-        match node.kind() {
+        let kind = node.kind();
+        match kind {
             "import_statement" | "import_spec" | "import_require_clause" | "export_statement"
-                if node.kind() != "export_statement"
-                    || node.child_by_field_name("source").is_some() =>
+                if kind != "export_statement" || node.child_by_field_name("source").is_some() =>
             {
                 import(node, src, out, bindings.as_deref_mut());
-                return node.kind() == "import_statement"
-                    && node.child_by_field_name("source").is_none();
+                return kind == "import_statement" && node.child_by_field_name("source").is_none();
             }
             "use_declaration" => {
                 rust_use(node, src, out, bindings.as_deref_mut());
                 return false;
             }
             "call_expression" | "new_expression" => {
-                let key = if node.kind() == "new_expression" {
+                let key = if kind == "new_expression" {
                     "constructor"
                 } else {
                     "function"
@@ -541,7 +540,7 @@ pub(super) fn extract(
             _ => {
                 let Some((kind, name)) = declaration(node, src) else {
                     if let Some(b) = bindings.as_deref_mut() {
-                        b.observe(node, src);
+                        b.observe(node, kind, src);
                     }
                     return true;
                 };

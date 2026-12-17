@@ -104,8 +104,8 @@ impl Bindings {
         }
     }
 
-    pub(super) fn observe(&mut self, node: Node<'_>, src: &[u8]) {
-        let field_name = match node.kind() {
+    pub(super) fn observe(&mut self, node: Node<'_>, kind: &str, src: &[u8]) {
+        let field_name = match kind {
             "package_clause" => {
                 self.package = node
                     .named_children(&mut node.walk())

@@ -1,4 +1,4 @@
-use super::{invalid, WriteResult};
+use super::{invalid, project_index::Resident, WriteResult};
 use crate::{code::EXTENSIONS, documents::skip_name};
 use notify::{
     event::{CreateKind, MetadataKind, ModifyKind, RemoveKind, RenameMode},
@@ -269,7 +269,11 @@ impl Events {
         self.inbox.pending.lock().unwrap().times.is_none()
     }
 
-    pub(super) fn next(&mut self, timeout: Duration) -> WriteResult<Option<Batch>> {
+    pub(super) fn next(
+        &mut self,
+        timeout: Duration,
+        mut resident: Option<&mut Resident>,
+    ) -> WriteResult<Option<Batch>> {
         let start = Instant::now();
         let mut pending = self.inbox.pending.lock().unwrap();
         loop {
@@ -295,6 +299,16 @@ impl Events {
                 return Ok(None);
             }
             let wait = delay.min(remaining);
+            if !pending.rescan && pending.from.is_none() && pending.paths.len() == 1 {
+                if let Some(state) = resident.take() {
+                    if let Some(seed) = state.seed.take_if(|s| pending.paths.contains(&s.path)) {
+                        drop(pending);
+                        state.warm_syntax(&self.inbox.root, seed)?;
+                        pending = self.inbox.pending.lock().unwrap();
+                        continue;
+                    }
+                }
+            }
             if cfg!(windows) && pending.times.is_some() {
                 // New events can only extend this deadline. Windows timed condition
                 // waits round to scheduler ticks; sleep uses a high-resolution timer.
