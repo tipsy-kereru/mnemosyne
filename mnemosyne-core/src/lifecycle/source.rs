@@ -561,7 +561,8 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
     let [entities, relations] = counts;
     let mut bootstrap;
     let mut fresh = false;
-    let initial = if local && rev == 1 && !delta && entities + relations >= 1024 {
+    // Even small first imports can stream the graph instead of materializing a full merge.
+    let initial = if local && rev == 1 && !delta && entities != 0 {
         // Hold the publication rows and the catalog leaves spanning the lifecycle
         // tables, guards and schema tail. A spilled page rewritten by later DDL
         // makes SQLite re-checksum every WAL frame after it. Seek by rowid so
@@ -706,9 +707,8 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
             };
         match input.payloads {
             Payloads::Local(mut groups) => {
-                // Hash in extraction order, then share one ordering across both
-                // B-trees. Finish ownership before evidence can evict its pages.
-                if initial.is_some() {
+                // Only bulk loads need to cluster both B-trees after hashing.
+                if initial.is_some() && entities + relations >= 1024 {
                     for claims in &mut groups {
                         Claim::sort(claims);
                     }

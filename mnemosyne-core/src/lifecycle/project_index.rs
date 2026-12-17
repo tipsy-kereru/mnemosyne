@@ -277,11 +277,11 @@ fn scan(
         current.insert(file.name.clone(), file.stamp);
         manifest.hashes.insert(file.name, file.hash);
     };
-    // A cold scan parses every file; most incremental paths need just a stamp.
+    // Cold scans parse every file, but each extra lane can hold another full tree.
     let grain = if direct {
         1
     } else if parse && initial {
-        5
+        6
     } else if parse {
         8
     } else {
@@ -436,25 +436,22 @@ struct Slice {
     linked: usize,
 }
 
-// A provider edit may select many importers. With one changed file and a shared
-// declaration prefix, equal link indices still identify the same symbols in every file.
+// A provider edit can select many importers. Equal link indices must still
+// identify the same symbols, even if the edited file replaces its last declarations.
 fn preview_links(
     cache: &mut Checkpoint,
     updates: &mut code_index::Files,
     paths: &BTreeSet<String>,
     unchanged: &BTreeMap<&str, usize>,
+    links: &[Option<code::resolve::Links>],
 ) -> Option<Vec<Option<code::resolve::Links>>> {
     if updates.len() != 1 {
         return None;
     }
     let (path, update) = updates.iter_mut().next()?;
-    let previous = cache.files.get_mut(path)?;
-    let (old, new) = (&previous.0, &update.0);
+    let (old, new) = (&cache.files.get(path)?.0, &update.0);
     let prefix = unchanged.get(path.as_str()).copied().unwrap_or(0);
-    if old.calls != new.calls
-        || old.imports != new.imports
-        || prefix != old.entities.len().min(new.entities.len())
-    {
+    if old.calls != new.calls || old.imports != new.imports {
         return None;
     }
     // A new enclosing function can change the caller even when the callee is unchanged.
@@ -466,7 +463,18 @@ fn preview_links(
     {
         return None;
     }
-    std::mem::swap(previous, update);
+    if prefix < old.entities.len().min(new.entities.len()) {
+        let file = cache.files.keys().position(|name| name == path)?;
+        if links.iter().flatten().any(|link| {
+            link.symbols
+                .iter()
+                .chain(link.calls.iter().flatten())
+                .any(|&(target, index)| target == file && index >= prefix)
+        }) {
+            return None;
+        }
+    }
+    std::mem::swap(cache.files.get_mut(path)?, update);
     let next = code::resolve::link(
         &cache.files,
         cache.manifest.go_module.as_deref(),
@@ -1006,8 +1014,13 @@ impl Db<'_> {
                         Some(paths),
                     );
                     if !module_changed && new_files == 0 && removed.is_empty() {
-                        next_links =
-                            preview_links(cache, &mut updates, paths, &unchanged_declarations);
+                        next_links = preview_links(
+                            cache,
+                            &mut updates,
+                            paths,
+                            &unchanged_declarations,
+                            &links,
+                        );
                         declarations_only = next_links.as_ref() == Some(&links);
                     }
                     // Only complete slices can serve as the next watcher baseline.

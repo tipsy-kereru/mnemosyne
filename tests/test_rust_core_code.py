@@ -1170,6 +1170,14 @@ def test_incremental_unresolved_ambiguity_and_reversion_match_clean_rebuild(grap
     (root / "worker.py").write_bytes(b"def fn(): return other()\n\ndef helper(): pass\n")
     compare(1)
 
+    # The same symbol index can denote a different target after a default-export rename.
+    (root / "use.ts").write_bytes(b'import task from "./provider"; export function use() { task(); }')
+    provider = root / "provider.ts"
+    for name in ("first", "second"):
+        provider.write_bytes(f"export default function {name}() {{}}".encode())
+        compare(2)
+        assert ("use", "function", name, "provider.ts") in calls(graph)
+
 
 def test_body_only_delta_publishes_pending_legacy_relation(graph, tmp_path):
     register(graph, tmp_path)

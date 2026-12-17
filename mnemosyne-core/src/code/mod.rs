@@ -13,7 +13,7 @@ use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 pub(crate) const EXTENSIONS: [&str; 7] = [".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs"];
 pub(crate) const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Parsed {
     pub entities: Vec<Symbol>,
     pub imports: Vec<Import>,
@@ -24,7 +24,7 @@ pub(crate) struct Parsed {
 // field would make serde derive an implicit borrow from that buffer.
 type StaticLabel = &'static str;
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Symbol {
     #[serde(rename = "type", deserialize_with = "label")]
     pub kind: StaticLabel,
@@ -38,7 +38,7 @@ pub(crate) struct Symbol {
 
 // Checkpoint keys stay in lexical order. Only standalone extraction needs
 // the open-ended map of signatures, docstrings and language-specific fields.
-#[derive(Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Properties {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub complexity: Option<usize>,
@@ -55,14 +55,14 @@ pub(crate) struct Properties {
     extra: serde_json::Map<String, Value>,
 }
 
-#[derive(Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 enum Method {
     #[default]
     #[serde(rename = "tree-sitter")]
     TreeSitter,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Import {
     pub module_path: String,
     pub imported_names: Vec<String>,
@@ -70,7 +70,7 @@ pub(crate) struct Import {
     pub line_number: usize,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Call {
     pub caller_name: String,
     pub callee_name: String,
@@ -146,7 +146,7 @@ pub(crate) fn parse(
     extended: bool,
 ) -> Result<Parsed, &'static str> {
     let tree = syntax_tree(language, src, None)?;
-    extract_tree(language, src, &tree, extended, None)
+    extract_tree(language, src, &tree, extended, None, None)
 }
 
 pub(crate) fn parse_project(
@@ -154,16 +154,17 @@ pub(crate) fn parse_project(
     src: &[u8],
 ) -> Result<(Parsed, Bindings), &'static str> {
     let tree = syntax_tree(language, src, None)?;
-    project_facts(language, src, &tree)
+    project_facts(language, src, &tree, None)
 }
 
 fn project_facts(
     language: &'static str,
     src: &[u8],
     tree: &Tree,
+    reuse: Option<python::Reuse<'_>>,
 ) -> Result<(Parsed, Bindings), &'static str> {
     let mut bindings = Bindings::default();
-    let mut parsed = extract_tree(language, src, tree, true, Some(&mut bindings))?;
+    let mut parsed = extract_tree(language, src, tree, true, Some(&mut bindings), reuse)?;
     // Thousands of per-file vectors survive until the project has been linked.
     parsed.entities.shrink_to_fit();
     parsed.calls.shrink_to_fit();
@@ -184,6 +185,7 @@ struct ProjectTree {
     path: std::path::PathBuf,
     source: Vec<u8>,
     tree: Tree,
+    prefix: Option<Box<python::Prefix>>,
     nodes: usize,
     initial: bool,
 }
@@ -250,13 +252,29 @@ pub(crate) fn parse_edit(
         drop(old);
         return parse_project(language, &source);
     }
-    if let Some(entry) = &mut old {
-        entry.tree.edit(&edit_range(&entry.source, &source));
-    }
+    let edit = old.as_mut().map(|entry| {
+        let edit = edit_range(&entry.source, &source);
+        entry.tree.edit(&edit);
+        edit.start_byte
+    });
     let tree = syntax_tree(language, &source, old.as_ref().map(|entry| &entry.tree))?;
-    let previous_path = old.map(|entry| entry.path);
-    let facts = project_facts(language, &source, &tree)?;
     let nodes = tree.root_node().descendant_count();
+    let mut prefix = None;
+    let reuse = old
+        .as_mut()
+        .zip(edit)
+        .filter(|(_, start)| {
+            language == "python" && nodes <= MAX_CACHED_NODES && *start > python::MIN_PREFIX
+        })
+        .map(|(entry, start)| {
+            prefix = entry
+                .prefix
+                .take()
+                .filter(|p| p.matches(&entry.tree, &tree, start));
+            (start, &mut prefix)
+        });
+    let previous_path = old.map(|entry| entry.path);
+    let facts = project_facts(language, &source, &tree, reuse)?;
     if nodes > MAX_CACHED_NODES {
         return Ok(facts);
     }
@@ -295,6 +313,7 @@ pub(crate) fn parse_edit(
         path: previous_path.unwrap_or_else(|| path.to_owned()),
         source,
         tree,
+        prefix,
         nodes,
         initial,
     };
@@ -340,6 +359,7 @@ fn extract_tree(
     tree: &Tree,
     extended: bool,
     bindings: Option<&mut Bindings>,
+    reuse: Option<python::Reuse<'_>>,
 ) -> Result<Parsed, &'static str> {
     let root = tree.root_node();
     if extended && root.has_error() {
@@ -347,7 +367,7 @@ fn extract_tree(
     }
     let mut out = Parsed::default();
     if language == "python" {
-        python::extract(root, src, extended, &mut out, bindings);
+        python::extract(root, src, extended, &mut out, bindings, reuse);
     } else {
         other::extract(root, src, language, extended, &mut out, bindings);
     }
@@ -397,6 +417,31 @@ fn project_edits_match_clean_parses() {
     let entries = cache.0.lock().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, std::path::Path::new("a.py"));
+}
+
+#[test]
+fn python_edits_preserve_scope_imports_and_statement_boundaries() {
+    let cache = SyntaxCache::default();
+    let head = format!(
+        "from pkg import run as go\r\n#{}\r\n@decorator\r\nclass 도구:\r\n    def call(self, arg): return go(arg)\r\n",
+        "x".repeat(40 * 1024)
+    );
+    let edit = |body: &str| {
+        let src = body.as_bytes();
+        let incremental = parse_edit(&cache, "a.py".as_ref(), "python", src.to_vec(), false);
+        assert!(incremental == parse_project("python", src));
+    };
+    for name in ["first", "other", "third"] {
+        edit(&format!(
+            "{head}\r\ndef {name}(): return go(1)\r\nfrom pkg import run as go\r\n"
+        ));
+    }
+    // Extend the previous class without changing the bytes of its first method.
+    edit(&format!("{head}\r\n    def added(self): return go(2)\r\n"));
+    edit(&format!("{head}\r\n    def added(self): return go(3)\r\n"));
+    edit(&head.replace("arg", "go"));
+    edit(&format!("{head}\r\ndef broken(:"));
+    edit(&head);
 }
 
 #[test]

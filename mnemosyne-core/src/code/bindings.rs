@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-#[derive(Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Bindings {
     pub imports: Vec<Binding>,
     pub exports: Vec<(String, String)>,
@@ -10,7 +10,7 @@ pub(crate) struct Bindings {
     pub package: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Binding {
     pub module: String,
     pub name: Option<String>,

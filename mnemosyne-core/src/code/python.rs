@@ -229,22 +229,111 @@ enum Frame<'tree, 'src> {
     },
 }
 
+// Cache only complete top-level statements, where lexical and complexity state resets.
+pub(super) const MIN_PREFIX: usize = 32 * 1024;
+pub(super) type Reuse<'a> = (usize, &'a mut Option<Box<Prefix>>);
+
+pub(super) struct Prefix {
+    end: usize,
+    parsed: Parsed,
+    bindings: Bindings,
+}
+
+impl Prefix {
+    pub(super) fn matches(&self, old: &Tree, new: &Tree, start: usize) -> bool {
+        // Identical bytes can acquire a new enclosing statement. Conversely, a
+        // rename can preserve syntax, so neither changed_ranges nor bytes alone suffice.
+        let mut cursor = new.root_node().walk();
+        self.end < start
+            && cursor.goto_first_child_for_byte(self.end - 1).is_some()
+            && cursor.node().end_byte() == self.end
+            && old
+                .changed_ranges(new)
+                .next()
+                .is_none_or(|r| self.end < r.start_byte)
+    }
+
+    fn capture(end: usize, parsed: &Parsed, bindings: &Bindings) -> Option<Box<Self>> {
+        if end < MIN_PREFIX {
+            return None;
+        }
+        // One long name can be repeated in thousands of calls, methods or imports.
+        let repeated = parsed
+            .calls
+            .iter()
+            .map(|c| c.caller_name.len())
+            .sum::<usize>()
+            + parsed
+                .entities
+                .iter()
+                .filter_map(|s| s.properties.parent.as_ref())
+                .map(|p| p.len())
+                .sum::<usize>()
+            + parsed
+                .imports
+                .iter()
+                .map(|i| i.module_path.len())
+                .sum::<usize>()
+            + bindings
+                .imports
+                .iter()
+                .map(|i| i.module.len())
+                .sum::<usize>();
+        (repeated <= end).then(|| {
+            Box::new(Self {
+                end,
+                parsed: parsed.clone(),
+                bindings: bindings.clone(),
+            })
+        })
+    }
+}
+
 pub(super) fn extract(
     root: Node<'_>,
     src: &[u8],
     extended: bool,
     out: &mut Parsed,
     mut bindings: Option<&mut Bindings>,
+    reuse: Option<Reuse<'_>>,
 ) {
     let mut cursor = root.walk();
     let mut stack = Vec::new();
     let mut seen = HashSet::new();
+    let mut capture = None;
+    if let Some((start, slot)) = reuse {
+        match slot {
+            Some(prefix) => {
+                *out = prefix.parsed.clone();
+                *bindings.as_deref_mut().unwrap() = prefix.bindings.clone();
+                // Imports are deduplicated across the whole file, including this prefix.
+                for import in &prefix.parsed.imports {
+                    seen.insert((
+                        import.module_path.as_str(),
+                        import.imported_names.first().map_or("", String::as_str),
+                    ));
+                }
+                if cursor.goto_first_child_for_byte(prefix.end).is_none() {
+                    return;
+                }
+                stack.push(Frame::Module);
+            }
+            None => capture = Some((start, slot)),
+        }
+    }
     let mut parent = None;
     let mut caller = "<module>";
     let mut calls_from = 0;
     let mut branches = 0;
     loop {
         let node = cursor.node();
+        if stack.len() == 1 {
+            if let Some((_, slot)) = capture.take_if(|(start, _)| node.end_byte() >= *start) {
+                if let Some(previous) = node.prev_sibling() {
+                    *slot = Prefix::capture(previous.end_byte(), out, bindings.as_deref().unwrap());
+                }
+            }
+        }
         // Only composite nodes contribute facts; skip kind and binding lookups for tokens.
         if !cursor.goto_first_child() {
             while !cursor.goto_next_sibling() {

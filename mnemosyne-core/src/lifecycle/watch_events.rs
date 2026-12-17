@@ -294,12 +294,16 @@ impl Events {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            pending = self
-                .inbox
-                .wake
-                .wait_timeout(pending, delay.min(remaining))
-                .unwrap()
-                .0;
+            let wait = delay.min(remaining);
+            if cfg!(windows) && pending.times.is_some() {
+                // New events can only extend this deadline. Windows timed condition
+                // waits round to scheduler ticks; sleep uses a high-resolution timer.
+                drop(pending);
+                std::thread::sleep(wait);
+                pending = self.inbox.pending.lock().unwrap();
+            } else {
+                pending = self.inbox.wake.wait_timeout(pending, wait).unwrap().0;
+            }
         }
     }
 }
