@@ -423,7 +423,8 @@ def test_watcher_backfills_after_queued_edits_without_another_save(graph, tmp_pa
         )
 
 
-def test_watch_large_file_checks_damaged_parse_only_on_content_change(graph, tmp_path):
+@pytest.mark.parametrize("damage", [b"bad", b"bad" * 16384], ids=["small", "large"])
+def test_watch_large_file_checks_damaged_parse_only_on_content_change(graph, tmp_path, damage):
     root = tmp_path / "workspace"
     root.mkdir()
     register(graph, root)
@@ -435,7 +436,7 @@ def test_watch_large_file_checks_damaged_parse_only_on_content_change(graph, tmp
     project(graph, root)
     conn = graph.conn
     with conn:
-        conn.execute("UPDATE lifecycle_project_facts SET facts=? WHERE path='lib.py'", (b"bad",))
+        conn.execute("UPDATE lifecycle_project_facts SET facts=? WHERE path='lib.py'", (damage,))
 
     class Finished(Exception):
         pass

@@ -29,6 +29,9 @@ const KIND: &str = "local-code-project";
 type Edges = BTreeSet<(String, String)>;
 type Stamps = BTreeMap<String, Option<String>>;
 
+// The SQLite owner can start the reader once it knows the stored parse size.
+type Prepare<'a> = dyn FnMut(Option<&mut dyn FnMut()>) + 'a;
+
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 pub(crate) struct ScanOptions {
     /// Always hash this root-relative file. Repeat for a watcher change list.
@@ -219,7 +222,7 @@ fn scan(
     syntax: Option<&SyntaxCache>,
     checkpoint: Option<&Db<'_>>,
     seed: Option<&std::sync::Mutex<Option<Seed>>>,
-    prepare: Option<&mut dyn FnMut()>,
+    prepare: Option<&mut Prepare<'_>>,
 ) -> WriteResult<Scan> {
     let subset = if events && !full {
         event_files(root, excluded, forced, previous)?
@@ -258,7 +261,7 @@ fn scan(
     let syntax = syntax.filter(|_| initial || (!full && (!events || direct)));
     let read = |file: &PathBuf,
                 changed: Option<&SyncSender<()>>,
-                prepare: Option<&mut dyn FnMut()>|
+                prepare: Option<&mut Prepare<'_>>|
      -> WriteResult<ScannedFile> {
         let relative = file
             .strip_prefix(root)
@@ -286,10 +289,13 @@ fn scan(
             let (hash, bytes) = if let Some(prepare) = prepare {
                 // Keep the thread-local parser warm. Only the bounded snapshot crosses threads.
                 std::thread::scope(|scope| -> WriteResult<_> {
-                    let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, input) else {
+                    let mut worker = None;
+                    prepare(Some(&mut || {
+                        worker = std::thread::Builder::new().spawn_scoped(scope, input).ok();
+                    }));
+                    let Some(worker) = worker else {
                         return Ok(input()?);
                     };
-                    prepare();
                     Ok(worker
                         .join()
                         .map_err(|_| invalid("project reader panicked"))??)
@@ -377,7 +383,8 @@ fn scan(
             let mut first = None;
             if let Some((db, (tx, rx))) = pending {
                 if let Some(prepare) = prepare {
-                    prepare();
+                    // The checkpoint lane is already reading this file.
+                    prepare(None);
                 }
                 // Backfill only already committed frames, on the owner thread, before BEGIN.
                 drop(tx);
@@ -639,6 +646,7 @@ impl Db<'_> {
         previous: &Manifest,
         files: &mut code_index::Files,
         paths: impl IntoIterator<Item = String>,
+        mut start_reader: Option<&mut dyn FnMut()>,
     ) -> WriteResult<bool> {
         let sql = if crate::graph_common::table_exists(self.conn, "lifecycle_project_facts")? {
             "SELECT CASE WHEN f.facts='' THEN
@@ -654,7 +662,13 @@ impl Db<'_> {
             let Some(row) = rows.next()? else {
                 return Ok(false);
             };
-            let Some(facts) = checkpoint::decode_facts(row.get_ref(0)?) else {
+            let value = row.get_ref(0)?;
+            if let Some(start) = start_reader.take() {
+                if checkpoint::costly_parse(value) {
+                    start();
+                }
+            }
+            let Some(facts) = checkpoint::decode_facts(value) else {
                 return Ok(false);
             };
             if row.get_ref(1)?.as_str().ok() != Some(sha256(&facts).as_str()) {
@@ -811,7 +825,7 @@ impl Db<'_> {
         let read = |previous: &Manifest,
                     updates: &mut code_index::Files,
                     reuse: bool,
-                    prepare: Option<&mut dyn FnMut()>| {
+                    prepare: Option<&mut Prepare<'_>>| {
             let checkpoint = reuse && pending.is_some() && !burst;
             scan(
                 root,
@@ -838,10 +852,15 @@ impl Db<'_> {
                 !state.hot.contains_key(path) && cache.manifest.hashes.contains_key(path)
             });
         let mut prepared = None;
-        let mut prepare = || {
+        let mut prepare = |start_reader: Option<&mut dyn FnMut()>| {
             let mut files = code_index::Files::new();
-            let intact =
-                self.project_facts(&sid, &cache.manifest, &mut files, forced.iter().cloned());
+            let intact = self.project_facts(
+                &sid,
+                &cache.manifest,
+                &mut files,
+                forced.iter().cloned(),
+                start_reader,
+            );
             prepared = Some((intact, files));
         };
         let mut scanned = read(
@@ -892,7 +911,7 @@ impl Db<'_> {
                 if paths.is_empty() {
                     return Ok(true);
                 }
-                self.project_facts(&sid, &cache.manifest, files, paths)
+                self.project_facts(&sid, &cache.manifest, files, paths, None)
             };
             // Compare the edited files before expanding to importers or whole packages.
             let module_changed =

@@ -10,6 +10,15 @@ const INLINE_BYTES: usize = 640;
 // SQLite TEXT is the original JSON format; BLOB is zlib. Never inflate unbounded cache data.
 const MAX_INFLATED_BYTES: usize = 16 * 1024 * 1024;
 
+// Estimate verification work from the borrowed row, without a size query or trial inflate.
+pub(super) fn costly_parse(value: ValueRef<'_>) -> bool {
+    match value {
+        ValueRef::Blob(zlib) => zlib.len() >= 32 * 1024,
+        ValueRef::Text(json) => json.len() >= 512 * 1024,
+        _ => false,
+    }
+}
+
 pub(super) fn decode_facts(value: ValueRef<'_>) -> Option<Cow<'_, str>> {
     match value {
         ValueRef::Text(raw) => Some(Cow::Borrowed(std::str::from_utf8(raw).ok()?)),
