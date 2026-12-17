@@ -127,11 +127,12 @@ fn event_files(
     excluded: &[PathBuf],
     names: &BTreeSet<String>,
     previous: &Manifest,
-) -> WriteResult<Option<Vec<PathBuf>>> {
+) -> WriteResult<Option<(Vec<PathBuf>, bool)>> {
     let skip = documents::filters(root, excluded)?
         .ok_or_else(|| invalid("cannot index a filtered or linked project root"))?;
     let canonical = root.canonicalize()?;
     let mut files = Vec::with_capacity(names.len());
+    let mut large = false;
     'file: for name in names {
         let relative = Path::new(name);
         let ext = relative
@@ -181,6 +182,8 @@ fn event_files(
             let expected_type = if parts.peek().is_some() {
                 meta.is_dir()
             } else {
+                // For smaller edits, starting a reader can cost more than decoding the old parse.
+                large = names.len() == 1 && (192 * 1024..=code::MAX_BYTES).contains(&meta.len());
                 meta.is_file()
             };
             if documents::is_link(&meta) || !expected_type {
@@ -193,7 +196,7 @@ fn event_files(
         }
         files.push(path);
     }
-    Ok(Some(files))
+    Ok(Some((files, large)))
 }
 
 struct ScannedFile {
@@ -216,6 +219,7 @@ fn scan(
     syntax: Option<&SyntaxCache>,
     checkpoint: Option<&Db<'_>>,
     seed: Option<&std::sync::Mutex<Option<Seed>>>,
+    prepare: Option<&mut dyn FnMut()>,
 ) -> WriteResult<Scan> {
     let subset = if events && !full {
         event_files(root, excluded, forced, previous)?
@@ -223,14 +227,16 @@ fn scan(
         None
     };
     let direct = subset.is_some();
-    let mut files = if let Some(files) = subset {
-        files
+    let (mut files, large) = if let Some(subset) = subset {
+        subset
     } else {
         let mut extensions = Vec::from(code::EXTENSIONS.map(String::from));
         extensions.push(".mod".into());
-        discover(root, &extensions, excluded, true)?
-            .ok_or_else(|| invalid("cannot index a filtered or linked project root"))?
+        let files = discover(root, &extensions, excluded, true)?
+            .ok_or_else(|| invalid("cannot index a filtered or linked project root"))?;
+        (files, false)
     };
+    let mut prepare = prepare.filter(|_| large);
     let mut manifest = Manifest::default();
     let mut current = Stamps::new();
     let mut hashed = 0;
@@ -250,7 +256,10 @@ fn scan(
     let parse = updates.is_some();
     let initial = previous.hashes.is_empty();
     let syntax = syntax.filter(|_| initial || (!full && (!events || direct)));
-    let read = |file: &PathBuf, changed: Option<&SyncSender<()>>| -> WriteResult<ScannedFile> {
+    let read = |file: &PathBuf,
+                changed: Option<&SyncSender<()>>,
+                prepare: Option<&mut dyn FnMut()>|
+     -> WriteResult<ScannedFile> {
         let relative = file
             .strip_prefix(root)
             .map_err(|_| invalid("file outside project"))?;
@@ -273,7 +282,21 @@ fn scan(
         let (hash, facts) = if let Some(hash) = cached {
             (hash.clone(), None)
         } else {
-            let (hash, bytes) = snapshot(file, Some(code::MAX_BYTES))?;
+            let input = || snapshot(file, Some(code::MAX_BYTES));
+            let (hash, bytes) = if let Some(prepare) = prepare {
+                // Keep the thread-local parser warm. Only the bounded snapshot crosses threads.
+                std::thread::scope(|scope| -> WriteResult<_> {
+                    let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, input) else {
+                        return Ok(input()?);
+                    };
+                    prepare();
+                    Ok(worker
+                        .join()
+                        .map_err(|_| invalid("project reader panicked"))??)
+                })?
+            } else {
+                input()?
+            };
             if stamp.is_some() && stamp != file_changes::stamp(file)? {
                 return Err(invalid(format!("file changed while reading: {name}")));
             }
@@ -347,12 +370,15 @@ fn scan(
                 let changed = pending.as_ref().map(|(_, (tx, _))| tx.clone());
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     paths
-                        .map(|(i, file)| read(file, changed.as_ref()).map_err(|e| (i, e)))
+                        .map(|(i, file)| read(file, changed.as_ref(), None).map_err(|e| (i, e)))
                         .collect::<Result<Vec<_>, _>>()
                 })?);
             }
             let mut first = None;
             if let Some((db, (tx, rx))) = pending {
+                if let Some(prepare) = prepare {
+                    prepare();
+                }
                 // Backfill only already committed frames, on the owner thread, before BEGIN.
                 drop(tx);
                 if rx.recv().is_ok() {
@@ -361,7 +387,7 @@ fn scan(
             } else {
                 // Reuse the caller's thread-local parser and stream its lane into the maps.
                 for (i, file) in paths() {
-                    match read(file, None) {
+                    match read(file, None, None) {
                         Ok(file) => record(file),
                         Err(e) => {
                             first = Some((i, e));
@@ -387,7 +413,7 @@ fn scan(
         })?;
     } else {
         for file in &files {
-            record(read(file, None)?);
+            record(read(file, None, prepare.take())?);
         }
     }
     if let Some(file) = go_mod.filter(|_| has_go) {
@@ -612,7 +638,7 @@ impl Db<'_> {
         sid: &str,
         previous: &Manifest,
         files: &mut code_index::Files,
-        paths: BTreeSet<String>,
+        paths: impl IntoIterator<Item = String>,
     ) -> WriteResult<bool> {
         let sql = if crate::graph_common::table_exists(self.conn, "lifecycle_project_facts")? {
             "SELECT CASE WHEN f.facts='' THEN
@@ -782,7 +808,10 @@ impl Db<'_> {
         // If a batch was already due, parsing is the last chance to overlap backfill.
         let burst = consecutive && pending.is_some_and(|frames| frames < BURST_CHECKPOINT);
         let seed = std::sync::Mutex::new(None);
-        let read = |previous: &Manifest, updates: &mut code_index::Files, reuse: bool| {
+        let read = |previous: &Manifest,
+                    updates: &mut code_index::Files,
+                    reuse: bool,
+                    prepare: Option<&mut dyn FnMut()>| {
             let checkpoint = reuse && pending.is_some() && !burst;
             scan(
                 root,
@@ -796,11 +825,31 @@ impl Db<'_> {
                 syntax.filter(|_| reuse || prior.is_none()),
                 checkpoint.then_some(self),
                 (watching && options.full_scan && reuse).then_some(&seed),
+                prepare,
             )
         };
         let mut cache_reads = cache.files.len();
         let mut cache_hits = 0;
-        let mut scanned = read(&cache.manifest, &mut updates, incremental)?;
+        let cold = hit
+            && !inline
+            && forced.len() == 1
+            && cache.files.is_empty()
+            && forced.first().is_some_and(|path| {
+                !state.hot.contains_key(path) && cache.manifest.hashes.contains_key(path)
+            });
+        let mut prepared = None;
+        let mut prepare = || {
+            let mut files = code_index::Files::new();
+            let intact =
+                self.project_facts(&sid, &cache.manifest, &mut files, forced.iter().cloned());
+            prepared = Some((intact, files));
+        };
+        let mut scanned = read(
+            &cache.manifest,
+            &mut updates,
+            incremental,
+            cold.then_some(&mut prepare),
+        )?;
         let deleted = |scan: &Scan| {
             let absent = |p: &&String| !scan.manifest.hashes.contains_key(*p);
             if scan.direct {
@@ -848,12 +897,18 @@ impl Db<'_> {
             // Compare the edited files before expanding to importers or whole packages.
             let module_changed =
                 !scanned.direct && cache.manifest.go_module != scanned.manifest.go_module;
-            let edited = updates
-                .keys()
-                .filter(|p| cache.manifest.hashes.contains_key(*p))
-                .cloned()
-                .collect();
-            let mut intact = load(&mut cache.files, edited)?;
+            // Ignore speculative results (including errors) for unchanged notifications.
+            let mut intact = if let Some((intact, files)) = prepared {
+                cache.files = files;
+                intact?
+            } else {
+                let edited = updates
+                    .keys()
+                    .filter(|p| cache.manifest.hashes.contains_key(*p))
+                    .cloned()
+                    .collect();
+                load(&mut cache.files, edited)?
+            };
             if intact && (module_changed || !removed.is_empty() || updates != cache.files) {
                 let paths = code::resolve::cache_paths(
                     &cache.manifest.hashes,
@@ -871,7 +926,7 @@ impl Db<'_> {
                 // A missing or damaged derived cache cannot authorize a partial replacement.
                 incremental = false;
                 updates.clear();
-                scanned = read(&cache.manifest, &mut updates, false)?;
+                scanned = read(&cache.manifest, &mut updates, false, None)?;
                 removed = deleted(&scanned);
             }
         }
@@ -956,6 +1011,7 @@ impl Db<'_> {
                 &forced,
                 (watching && !direct) || options.full_scan,
                 direct,
+                None,
                 None,
                 None,
                 None,

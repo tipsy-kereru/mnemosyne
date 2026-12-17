@@ -423,6 +423,47 @@ def test_watcher_backfills_after_queued_edits_without_another_save(graph, tmp_pa
         )
 
 
+def test_watch_large_file_checks_damaged_parse_only_on_content_change(graph, tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    register(graph, root)
+    path = root / "lib.py"
+    source = b"#" + b"x" * (192 * 1024) + b"\n"
+    source += b"".join(f"def f{i}(): pass\n".encode() for i in range(80))
+    path.write_bytes(source)
+    (root / "use.py").write_bytes(b"from lib import f0\ndef use(): f0()\n")
+    project(graph, root)
+    conn = graph.conn
+    with conn:
+        conn.execute("UPDATE lifecycle_project_facts SET facts=? WHERE path='lib.py'", (b"bad",))
+
+    class Finished(Exception):
+        pass
+
+    resaved = False
+
+    def emit(line):
+        nonlocal resaved
+        event = json.loads(line)
+        assert event["event"] != "error", event
+        stats = event["stats"]
+        if event["event"] == "ready":
+            assert stats["unchanged"] == 2
+            path.write_bytes(source)
+        elif not resaved:
+            assert event["mode"] == "paths" and stats["parsed_files"] == 0
+            assert calls(graph) == {("use", "function", "f0", "lib.py")}
+            resaved = True
+            path.write_bytes(source.replace(b"def f0(", b"def renamed("))
+        else:
+            assert event["reason"] == "change" and stats["parsed_files"] == 2
+            assert calls(graph) == {("use", "call_target", "f0", None)}
+            raise Finished
+
+    with pytest.raises(Finished):
+        lifecycle._native.watch_project(conn, root, graph.db_path, None, "cli", [], 25, 2, emit)
+
+
 def test_project_job_collision_rolls_back_delta_and_allows_retry(graph, tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
@@ -1351,7 +1392,7 @@ def test_watch_rewire_rollback_and_rebuild(graph, tmp_path):
     left, right, worker, view = (root / f"{name}.py" for name in ("a", "b", "worker", "view"))
     left.write_bytes(b"def run(): return 1\n")
     right.write_bytes(b"def run(): return 2\n")
-    use_a = b"from a import run\ndef work(): run()\n"
+    use_a = b"from a import run\ndef work(): run()\n#" + b"x" * (192 * 1024) + b"\n"
     use_b = use_a.replace(b"from a", b"from b")
     worker.write_bytes(use_a)
     view.write_bytes(b"from worker import work\ndef show(): work()\n")

@@ -265,8 +265,14 @@ impl Events {
         })
     }
 
-    pub(super) fn idle(&self) -> bool {
-        self.inbox.pending.lock().unwrap().times.is_none()
+    pub(super) fn checkpoint_deadline(&self, burst: bool) -> Option<Instant> {
+        let pending = self.inbox.pending.lock().unwrap();
+        if !burst && pending.times.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        let budget = pending.remaining(now, self.debounce).min(self.debounce);
+        (!budget.is_zero()).then_some(now + budget)
     }
 
     pub(super) fn next(
