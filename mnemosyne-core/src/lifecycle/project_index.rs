@@ -76,7 +76,7 @@ pub(super) struct Resident {
     pub(super) version: i64,
     pub(super) committed: bool,
     pub(super) deferred: bool,
-    pub(super) short_wal: bool,
+    pub(super) wal: watch::Backfill,
     source_id: String,
     checkpoint: Checkpoint,
     reverse: ReverseIndex,
@@ -767,8 +767,11 @@ impl Db<'_> {
             self.syntax.filter(|_| !dry_run)
         };
         let consecutive = hit && previous_commit;
-        let pending = if incremental && !dry_run && !options.full_scan {
-            self.pending_checkpoint(if consecutive && state.short_wal {
+        // A complete backfill covers the previous commit. Only a verified
+        // same-connection batch can consume that observation, and only once.
+        let backfilled = consecutive && std::mem::take(&mut state.wal.complete);
+        let pending = if incremental && !dry_run && !options.full_scan && !backfilled {
+            self.pending_checkpoint(if consecutive && state.wal.short {
                 SHORT_CHECKPOINT
             } else {
                 IDLE_CHECKPOINT

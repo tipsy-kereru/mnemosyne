@@ -231,7 +231,10 @@ enum Frame<'tree, 'src> {
 
 // Cache only complete top-level statements, where lexical and complexity state resets.
 pub(super) const MIN_PREFIX: usize = 32 * 1024;
-pub(super) type Reuse<'a> = (usize, &'a mut Option<Box<Prefix>>);
+pub(super) enum Reuse<'a> {
+    Warm(usize),
+    Edit(usize, &'a mut Option<Box<Prefix>>),
+}
 
 pub(super) struct Prefix {
     end: usize,
@@ -240,6 +243,30 @@ pub(super) struct Prefix {
 }
 
 impl Prefix {
+    pub(super) fn warm(root: Node<'_>, src: &[u8]) -> Option<Box<Self>> {
+        // No live file access during debounce: a read handle can block atomic saves.
+        let mut cursor = root.walk();
+        cursor.goto_first_child_for_byte(MIN_PREFIX - 1)?;
+        let end = cursor.node().end_byte();
+        let mut parsed = Parsed::default();
+        let mut bindings = Bindings::default();
+        extract(
+            root,
+            src,
+            true,
+            &mut parsed,
+            Some(&mut bindings),
+            Some(Reuse::Warm(end)),
+        );
+        Self::fits(end, &parsed, &bindings).then(|| {
+            Box::new(Self {
+                end,
+                parsed,
+                bindings,
+            })
+        })
+    }
+
     pub(super) fn matches(&self, old: &Tree, new: &Tree, start: usize) -> bool {
         // Identical bytes can acquire a new enclosing statement. Conversely, a
         // rename can preserve syntax, so neither changed_ranges nor bytes alone suffice.
@@ -253,9 +280,9 @@ impl Prefix {
                 .is_none_or(|r| self.end < r.start_byte)
     }
 
-    fn capture(end: usize, parsed: &Parsed, bindings: &Bindings) -> Option<Box<Self>> {
+    fn fits(end: usize, parsed: &Parsed, bindings: &Bindings) -> bool {
         if end < MIN_PREFIX {
-            return None;
+            return false;
         }
         // One long name can be repeated in thousands of calls, methods or imports.
         let repeated = parsed
@@ -279,13 +306,7 @@ impl Prefix {
                 .iter()
                 .map(|i| i.module.len())
                 .sum::<usize>();
-        (repeated <= end).then(|| {
-            Box::new(Self {
-                end,
-                parsed: parsed.clone(),
-                bindings: bindings.clone(),
-            })
-        })
+        repeated <= end
     }
 }
 
@@ -301,9 +322,11 @@ pub(super) fn extract(
     let mut stack = Vec::new();
     let mut seen = HashSet::new();
     let mut capture = None;
-    if let Some((start, slot)) = reuse {
-        match slot {
-            Some(prefix) => {
+    let mut stop = None;
+    if let Some(mode) = reuse {
+        match mode {
+            Reuse::Warm(end) => stop = Some(end),
+            Reuse::Edit(_, Some(prefix)) => {
                 *out = prefix.parsed.clone();
                 *bindings.as_deref_mut().unwrap() = prefix.bindings.clone();
                 // Imports are deduplicated across the whole file, including this prefix.
@@ -318,7 +341,7 @@ pub(super) fn extract(
                 }
                 stack.push(Frame::Module);
             }
-            None => capture = Some((start, slot)),
+            Reuse::Edit(start, slot) => capture = Some((start, slot)),
         }
     }
     let mut parent = None;
@@ -328,9 +351,20 @@ pub(super) fn extract(
     loop {
         let node = cursor.node();
         if stack.len() == 1 {
+            if stop.is_some_and(|end| node.start_byte() >= end) {
+                return;
+            }
             if let Some((_, slot)) = capture.take_if(|(start, _)| node.end_byte() >= *start) {
                 if let Some(previous) = node.prev_sibling() {
-                    *slot = Prefix::capture(previous.end_byte(), out, bindings.as_deref().unwrap());
+                    let end = previous.end_byte();
+                    let bindings = bindings.as_deref().unwrap();
+                    if Prefix::fits(end, out, bindings) {
+                        *slot = Some(Box::new(Prefix {
+                            end,
+                            parsed: out.clone(),
+                            bindings: bindings.clone(),
+                        }));
+                    }
                 }
             }
         }

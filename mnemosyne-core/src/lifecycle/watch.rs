@@ -40,24 +40,30 @@ struct Window {
     quiet: Duration,
 }
 
+#[derive(Default)]
+pub(super) struct Backfill {
+    pub(super) short: bool,
+    pub(super) complete: bool,
+}
+
 impl Window {
-    fn next_short(self, status: Option<(i64, i64, i64)>, elapsed: Duration) -> bool {
-        // Only a complete burst backfill measures the cost of a rollover. Use
-        // hysteresis so a single faster checkpoint does not undo the adjustment.
-        if !self.wait.is_zero() {
-            return false;
-        }
-        match status {
-            Some((0, n, done)) if n == done && n >= self.threshold() => {
-                let budget = if self.short {
-                    self.quiet / 4
-                } else {
-                    self.quiet / 2
-                };
-                elapsed >= budget
-            }
-            _ => self.short,
-        }
+    fn finish(self, status: Option<(i64, i64, i64)>, elapsed: Duration) -> Backfill {
+        let complete = matches!(status, Some((0, n, done)) if n == done && n >= self.threshold());
+        // Only completed burst checkpoints adjust the threshold. Hysteresis
+        // prevents one moderately fast backfill from undoing the adjustment.
+        let short = if !self.wait.is_zero() {
+            false
+        } else if complete {
+            let budget = if self.short {
+                self.quiet / 4
+            } else {
+                self.quiet / 2
+            };
+            elapsed >= budget
+        } else {
+            self.short
+        };
+        Backfill { complete, short }
     }
 
     fn threshold(self) -> i64 {
@@ -78,7 +84,7 @@ fn checkpoint_windows(
     let window = |s: &Resident, wait| Window {
         wait,
         version: s.version,
-        short: s.short_wal,
+        short: s.wal.short,
         quiet,
     };
     [
@@ -92,15 +98,15 @@ fn checkpoint_windows(
 }
 
 impl Db<'_> {
-    fn watch_checkpoint(&self, window: Window) -> WriteResult<bool> {
+    fn watch_checkpoint(&self, window: Window) -> WriteResult<Backfill> {
         if self.pending_checkpoint(window.threshold())?.is_none()
             || self.data_version()? != window.version
         {
-            return Ok(window.wait.is_zero() && window.short);
+            return Ok(window.finish(None, Duration::ZERO));
         }
         let start = Instant::now();
         let result = self.project_checkpoint("PRAGMA main.wal_checkpoint(PASSIVE)")?;
-        Ok(window.next_short(result, start.elapsed()))
+        Ok(window.finish(result, start.elapsed()))
     }
 
     pub(super) fn data_version(&self) -> WriteResult<i64> {
@@ -121,17 +127,21 @@ fn only_completed_burst_checkpoints_adjust_the_next_window() {
     let slow = Duration::from_millis(30);
     let moderate = Duration::from_millis(15);
     let complete = Some((0, 4200, 4200));
-    assert!(!window.next_short(Some((0, 4200, 900)), slow));
-    assert!(!window.next_short(Some((1, 4200, 4200)), slow));
-    assert!(!window.next_short(complete, moderate));
-    window.short = window.next_short(complete, slow);
+    for status in [Some((0, 4200, 900)), Some((1, 4200, 4200)), None] {
+        let pending = window.finish(status, slow);
+        assert!(!pending.complete && !pending.short);
+    }
+    let fast = window.finish(complete, moderate);
+    assert!(fast.complete && !fast.short);
+    window.short = window.finish(complete, slow).short;
     assert!(window.threshold() < IDLE_CHECKPOINT);
-    assert!(window.next_short(None, Duration::ZERO));
+    assert!(window.finish(None, Duration::ZERO).short);
     let smaller = Some((0, window.threshold(), window.threshold()));
-    assert!(window.next_short(smaller, moderate));
-    assert!(!window.next_short(smaller, Duration::from_millis(5)));
+    assert!(window.finish(smaller, moderate).short);
+    assert!(!window.finish(smaller, Duration::from_millis(5)).short);
     window.wait = window.quiet;
-    assert!(!window.next_short(complete, slow));
+    let idle = window.finish(complete, slow);
+    assert!(idle.complete && !idle.short);
 }
 
 impl Watch {
@@ -245,7 +255,7 @@ impl Watch {
                     continue 'watch;
                 }
                 if window.wait.is_zero() || events.idle() {
-                    baseline.as_mut().unwrap().short_wal = db.watch_checkpoint(window)?;
+                    baseline.as_mut().unwrap().wal = db.watch_checkpoint(window)?;
                 }
             }
             loop {
@@ -314,13 +324,13 @@ pub fn watch_project(
             }
             if let Some(window) = window {
                 if (window.wait.is_zero() || events.idle()) && changes()? == committed {
-                    let driver::Response::Maintenance(short) = driver::run(conn, move |db| {
+                    let driver::Response::Maintenance(wal) = driver::run(conn, move |db| {
                         Ok(driver::Response::Maintenance(db.watch_checkpoint(window)?))
                     })?
                     else {
                         return Err(invalid("unexpected SQLite driver response").into());
                     };
-                    resident.as_mut().unwrap().short_wal = short;
+                    resident.as_mut().unwrap().wal = wal;
                 }
             }
         }

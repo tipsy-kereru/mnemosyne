@@ -217,16 +217,22 @@ impl SyntaxCache {
         if source.starts_with(b"\xef\xbb\xbf") {
             source.drain(..3);
         }
+        let warm = verified.is_some() && language == "python";
         let tree = verified.or_else(|| syntax_tree(language, &source, None).ok())?;
         let nodes = tree.root_node().descendant_count();
         if nodes > MAX_CACHED_NODES || tree.root_node().has_error() {
             return None;
         }
+        let prefix = if warm {
+            python::Prefix::warm(tree.root_node(), &source)
+        } else {
+            None
+        };
         let entry = ProjectTree {
             path,
             source,
             tree,
-            prefix: None,
+            prefix,
             nodes,
             initial: true,
         };
@@ -315,7 +321,7 @@ pub(crate) fn parse_edit(
                 .prefix
                 .take()
                 .filter(|p| p.matches(&entry.tree, &tree, start));
-            (start, &mut prefix)
+            python::Reuse::Edit(start, &mut prefix)
         });
     let previous_path = old.map(|entry| entry.path);
     let facts = project_facts(language, &source, &tree, reuse)?;
@@ -566,7 +572,7 @@ fn initial_trees_use_only_spare_capacity_and_match_clean_edits() {
 fn first_edit_of_a_verified_snapshot_uses_live_text_and_rejects_errors() {
     let path = std::path::Path::new("worker.py");
     let head = format!(
-        "#{}\r\nclass 작업:\r\n    def call(self): return old()\r\n",
+        "class 작업:\r\n    #{}\r\n    def call(self): return old()\r\n",
         "x".repeat(40 * 1024)
     );
     let seed = format!("\u{feff}{head}");
@@ -580,7 +586,9 @@ fn first_edit_of_a_verified_snapshot_uses_live_text_and_rejects_errors() {
         .is_none());
     for src in [
         head.replace("old", "next"),
+        head.replacen("작업", "도구", 1),
         format!("{head}    def extra(self): return new()\r\n"),
+        format!("{head}\r\ndef standalone(): return old()\r\n"),
         "def broken(:".into(),
     ] {
         let clean = parse_project("python", src.as_bytes());
