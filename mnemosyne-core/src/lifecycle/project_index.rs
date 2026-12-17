@@ -89,20 +89,24 @@ pub(super) struct Resident {
     linked: Option<(String, Slice)>,
 }
 
+// Keep the ordinary candidate if the larger one is too dense or cannot fit compressed.
+type SeedCandidates = [Option<(PathBuf, Vec<u8>)>; 2];
+
 pub(super) struct Seed {
     pub(super) path: PathBuf,
-    bytes: Vec<u8>,
-    tree: Option<tree_sitter::Tree>,
+    // Started while the watcher is idle after startup, so the first save rarely waits.
+    warm: std::thread::JoinHandle<Option<SyntaxCache>>,
 }
 
 impl Resident {
-    pub(super) fn warm_syntax(&mut self, root: &Path, seed: Seed) -> WriteResult<()> {
-        // The notification is just a hint: parse only the bytes verified at startup.
+    pub(super) fn warm_syntax(&mut self, seed: Seed) -> WriteResult<()> {
+        // The notification is just a hint: the tree covers only bytes verified at startup.
         // The live path must still pass discovery, hashing and precommit validation.
-        let language = code_index::language(&seed.path)?;
-        if let Some(cache) =
-            SyntaxCache::seed(root.join(seed.path), language, seed.bytes, seed.tree)
-        {
+        let warm = seed
+            .warm
+            .join()
+            .map_err(|_| invalid("syntax warmup panicked"))?;
+        if let Some(cache) = warm {
             self.syntax = cache;
         }
         Ok(())
@@ -221,7 +225,7 @@ fn scan(
     mut updates: Option<&mut code_index::Files>,
     syntax: Option<&SyntaxCache>,
     checkpoint: Option<&Db<'_>>,
-    seed: Option<&std::sync::Mutex<Option<Seed>>>,
+    seed: Option<&std::sync::Mutex<SeedCandidates>>,
     prepare: Option<&mut Prepare<'_>>,
 ) -> WriteResult<Scan> {
     let subset = if events && !full {
@@ -314,17 +318,16 @@ fn scan(
                 Some(parse_file(&name, file, bytes, syntax, initial)?)
             } else {
                 // Keep only a verified snapshot, not a speculative parse of an idle file.
-                if let Some(slot) = seed.filter(|_| code::seed_size(bytes.len())) {
-                    let mut best = slot.lock().unwrap();
-                    if best.as_ref().is_none_or(|s| {
-                        bytes.len() > s.bytes.len()
-                            || (bytes.len() == s.bytes.len() && relative < s.path.as_path())
+                if let Some(slot) =
+                    seed.filter(|_| (32 * 1024..=1024 * 1024).contains(&bytes.len()))
+                {
+                    let mut candidates = slot.lock().unwrap();
+                    let best = &mut candidates[usize::from(code::seed_size(bytes.len()))];
+                    if best.as_ref().is_none_or(|(path, old)| {
+                        bytes.len() > old.len()
+                            || (bytes.len() == old.len() && relative < path.as_path())
                     }) {
-                        *best = Some(Seed {
-                            path: relative.to_owned(),
-                            bytes,
-                            tree: None,
-                        });
+                        *best = Some((relative.to_owned(), bytes));
                     }
                 }
                 None
@@ -682,6 +685,52 @@ impl Db<'_> {
         Ok(true)
     }
 
+    fn watch_seed(
+        &self,
+        sid: &str,
+        location: &Path,
+        root: &Path,
+        path: PathBuf,
+        mut bytes: Vec<u8>,
+    ) -> WriteResult<Option<Seed>> {
+        let tree = self
+            .syntax
+            .and_then(|connection| connection.verified_tree(&location.join(&path), &bytes));
+        // A dense speculative parse wastes startup CPU and can exceed the node budget.
+        // Probe just the selected snapshot at startup; length(BLOB) skips overflow pages.
+        if tree.is_none() && !code::seed_size(bytes.len()) {
+            let name = path
+                .to_str()
+                .ok_or_else(|| invalid("project path is not UTF-8"))?;
+            #[cfg(windows)]
+            let name = name.replace('\\', "/");
+            if !crate::graph_common::table_exists(self.conn, "lifecycle_project_facts")?
+                || !self
+                    .conn
+                    .prepare_cached(
+                        "SELECT 1 FROM lifecycle_project_facts WHERE source_id=? AND path=?
+                     AND typeof(facts)='blob' AND length(facts)<?",
+                    )?
+                    .exists((sid, name, checkpoint::LARGE_BLOB))?
+            {
+                return Ok(None);
+            }
+        }
+        if bytes.starts_with(b"\xef\xbb\xbf") {
+            bytes.drain(..3);
+        }
+        let language = code_index::language(&path)?;
+        let Some(source) = code::CachedSource::new(bytes) else {
+            return Ok(None);
+        };
+        let file = root.join(&path);
+        // Without a thread, the first save simply parses the live file.
+        Ok(std::thread::Builder::new()
+            .spawn(move || SyntaxCache::seed(file, language, source, tree))
+            .ok()
+            .map(|warm| Seed { path, warm }))
+    }
+
     pub(super) fn check_index_mode(&self, scope: Option<&str>, other: &str) -> WriteResult<()> {
         if let Some(scope) = scope {
             if self
@@ -821,7 +870,7 @@ impl Db<'_> {
         };
         // If a batch was already due, parsing is the last chance to overlap backfill.
         let burst = consecutive && pending.is_some_and(|frames| frames < BURST_CHECKPOINT);
-        let seed = std::sync::Mutex::new(None);
+        let seed = std::sync::Mutex::new([None, None]);
         let read = |previous: &Manifest,
                     updates: &mut code_index::Files,
                     reuse: bool,
@@ -1075,10 +1124,17 @@ impl Db<'_> {
             }
             if watching && !hit && incremental {
                 state.source_id = sid;
-                state.seed = seed.into_inner().unwrap();
-                if let (Some(seed), Some(connection)) = (&mut state.seed, self.syntax) {
-                    let path = Path::new(location.as_ref()).join(&seed.path);
-                    seed.tree = connection.verified_tree(&path, &seed.bytes);
+                for (path, bytes) in seed.into_inner().unwrap().into_iter().flatten() {
+                    state.seed = self.watch_seed(
+                        &state.source_id,
+                        Path::new(location.as_ref()),
+                        root,
+                        path,
+                        bytes,
+                    )?;
+                    if state.seed.is_some() {
+                        break;
+                    }
                 }
             }
             return Ok(stats);

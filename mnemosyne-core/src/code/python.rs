@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 fn docstring<'a>(node: Node<'_>, src: &'a [u8]) -> Option<&'a str> {
@@ -106,14 +107,14 @@ fn imports<'a>(
     src: &'a [u8],
     extended: bool,
     top_level: bool,
-    seen: &mut HashSet<(&'a str, &'a str)>,
+    seen: &mut HashSet<(Cow<'a, str>, Cow<'a, str>)>,
     out: &mut Vec<Import>,
     mut bindings: Option<&mut Bindings>,
 ) {
     let module = node.child_by_field_name("module_name");
     let local = module.is_some_and(|m| m.kind() == "relative_import");
     let mut push = |path: &'a str, name: &'a str, line: usize| {
-        if seen.insert((path, name)) {
+        if seen.insert((path.into(), name.into())) {
             out.push(Import {
                 module_path: path.to_owned(),
                 imported_names: if name.is_empty() {
@@ -280,6 +281,41 @@ impl Prefix {
                 .is_none_or(|r| self.end < r.start_byte)
     }
 
+    pub(super) fn end(&self) -> usize {
+        self.end
+    }
+
+    pub(super) fn items(&self) -> usize {
+        self.parsed.entities.len() + self.parsed.calls.len() + self.parsed.imports.len()
+    }
+
+    // Bytes before `start` are unchanged. The rest can be parsed alone only when the
+    // prefix line ends in a comment and the next statement cannot extend the prefix.
+    pub(super) fn resumes(&self, src: &[u8], start: usize) -> bool {
+        if self.end >= start || self.end > src.len() {
+            return false;
+        }
+        let mut lines = src[self.end..].split(|&b| b == b'\n');
+        let tail = lines.next().unwrap_or_default().trim_ascii();
+        if !tail.is_empty() && tail[0] != b'#' {
+            return false;
+        }
+        for line in lines {
+            let text = line.trim_ascii();
+            if text.is_empty() || text[0] == b'#' {
+                continue;
+            }
+            let word = text
+                .iter()
+                .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80))
+                .map_or(text, |end| &text[..end]);
+            return !line[0].is_ascii_whitespace()
+                && text[0] != b'\\'
+                && !matches!(word, b"else" | b"elif" | b"except" | b"finally");
+        }
+        true
+    }
+
     fn fits(end: usize, parsed: &Parsed, bindings: &Bindings) -> bool {
         if end < MIN_PREFIX {
             return false;
@@ -306,7 +342,7 @@ impl Prefix {
                 .iter()
                 .map(|i| i.module.len())
                 .sum::<usize>();
-        repeated <= end
+        repeated <= end.min(MAX_CACHED_SOURCE)
     }
 }
 
@@ -326,22 +362,28 @@ pub(super) fn extract(
     if let Some(mode) = reuse {
         match mode {
             Reuse::Warm(end) => stop = Some(end),
-            Reuse::Edit(_, Some(prefix)) => {
+            Reuse::Edit(start, slot) if slot.is_none() => capture = Some((start, slot)),
+            Reuse::Edit(start, slot) => {
+                let prefix = slot.as_deref().unwrap();
                 *out = prefix.parsed.clone();
                 *bindings.as_deref_mut().unwrap() = prefix.bindings.clone();
                 // Imports are deduplicated across the whole file, including this prefix.
                 for import in &prefix.parsed.imports {
                     seen.insert((
-                        import.module_path.as_str(),
-                        import.imported_names.first().map_or("", String::as_str),
+                        Cow::Owned(import.module_path.clone()),
+                        Cow::Owned(import.imported_names.first().cloned().unwrap_or_default()),
                     ));
                 }
-                if cursor.goto_first_child_for_byte(prefix.end).is_none() {
+                let end = prefix.end;
+                if cursor.goto_first_child_for_byte(end).is_none() {
                     return;
                 }
                 stack.push(Frame::Module);
+                // Move the prefix to a repeated edit instead of re-extracting a long gap each time.
+                if start.saturating_sub(end) >= MIN_PREFIX {
+                    capture = Some((start, slot));
+                }
             }
-            Reuse::Edit(start, slot) => capture = Some((start, slot)),
         }
     }
     let mut parent = None;

@@ -309,7 +309,7 @@ impl Events {
                 if let Some(state) = resident.take() {
                     if let Some(seed) = state.seed.take_if(|s| pending.paths.contains(&s.path)) {
                         drop(pending);
-                        state.warm_syntax(&self.inbox.root, seed)?;
+                        state.warm_syntax(seed)?;
                         pending = self.inbox.pending.lock().unwrap();
                         continue;
                     }
