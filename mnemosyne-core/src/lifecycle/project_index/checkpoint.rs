@@ -163,6 +163,64 @@ impl Db<'_> {
         Ok((stamps.len() == cache.manifest.hashes.len()).then_some(stamps))
     }
 
+    // Parse failures keyed by content hash. Derived data: a missing or stale row only
+    // costs one more parse, so older writers may ignore the table.
+    pub(super) fn load_skipped(&self, sid: &str) -> WriteResult<Known> {
+        if !crate::graph_common::table_exists(self.conn, "lifecycle_project_skipped")? {
+            return Ok(Known::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT path,content_hash,error FROM lifecycle_project_skipped
+             WHERE source_id=? AND parser=?",
+        )?;
+        let rows = stmt.query_map((sid, PARSER_ID), |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // `only` limits the rewrite to files a direct scan visited.
+    pub(super) fn save_skipped(
+        &self,
+        sid: &str,
+        only: Option<&BTreeSet<String>>,
+        skipped: &Skips,
+    ) -> WriteResult<()> {
+        if !crate::graph_common::table_exists(self.conn, "lifecycle_project_skipped")? {
+            self.batch(
+                "CREATE TABLE IF NOT EXISTS lifecycle_project_skipped (
+                    source_id TEXT NOT NULL, path TEXT NOT NULL, parser TEXT NOT NULL,
+                    content_hash TEXT NOT NULL, error TEXT NOT NULL,
+                    PRIMARY KEY(source_id,path)) WITHOUT ROWID",
+            )?;
+        }
+        match only {
+            None => {
+                self.exec(
+                    "DELETE FROM lifecycle_project_skipped WHERE source_id=?",
+                    [sid],
+                )?;
+            }
+            Some(paths) => {
+                for path in paths {
+                    self.exec(
+                        "DELETE FROM lifecycle_project_skipped WHERE source_id=? AND path=?",
+                        (sid, path),
+                    )?;
+                }
+            }
+        }
+        for (path, (hash, error)) in skipped {
+            if let Some(hash) = hash {
+                self.write_one(
+                    "INSERT INTO lifecycle_project_skipped VALUES (?,?,?,?,?)",
+                    (sid, path, PARSER_ID, hash, error),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn save_project_files(
         &self,
         sid: &str,

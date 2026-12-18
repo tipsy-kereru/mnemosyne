@@ -27,7 +27,13 @@ const ONTOLOGY: &str = "code-project-v1";
 const KIND: &str = "local-code-project";
 
 type Edges = BTreeSet<(String, String)>;
+// Path to (content hash if it was read, error) for files that could not be indexed.
+type Skips = BTreeMap<String, (Option<String>, String)>;
+// Parse failures recorded by an earlier scan, keyed by path, with content hash and error.
+type Known = BTreeMap<String, (String, String)>;
 type Stamps = BTreeMap<String, Option<String>>;
+// A new release may parse more files, so it retries every recorded failure once.
+const PARSER_ID: &str = concat!("tree-sitter-project-v4/", env!("CARGO_PKG_VERSION"));
 
 // The SQLite owner can start the reader once it knows the stored parse size.
 type Prepare<'a> = dyn FnMut(Option<&mut dyn FnMut()>) + 'a;
@@ -126,7 +132,7 @@ struct Scan {
     hashed: usize,
     direct: bool,
     // Files that cannot be indexed keep their previous facts or stay out of the graph.
-    skipped: BTreeMap<String, String>,
+    skipped: Skips,
 }
 
 // Some(files) is a complete inventory of the notified names only. Never descend through
@@ -215,7 +221,7 @@ struct ScannedFile {
     hash: Option<String>,
     hashed: bool,
     facts: Option<(code::Parsed, code::Bindings)>,
-    skipped: Option<String>,
+    skipped: Option<(Option<String>, String)>,
 }
 
 fn scan(
@@ -231,6 +237,7 @@ fn scan(
     checkpoint: Option<&Db<'_>>,
     seed: Option<&std::sync::Mutex<SeedCandidates>>,
     prepare: Option<&mut Prepare<'_>>,
+    known: &Known,
 ) -> WriteResult<Scan> {
     let subset = if events && !full {
         event_files(root, excluded, forced, previous)?
@@ -284,13 +291,13 @@ fn scan(
         let stamp = file_changes::stamp(file)?;
         let previous_hash = previous.hashes.get(&name);
         // Keep the previous revision, but without a stamp so the next scan retries it.
-        let skip = |name: String, error: String| ScannedFile {
+        let skip = |name: String, hash: Option<String>, error: String| ScannedFile {
             name,
             stamp: None,
             hash: previous_hash.cloned(),
             hashed: true,
             facts: None,
-            skipped: Some(error),
+            skipped: Some((hash, error)),
         };
         let cached = previous_hash.filter(|_| {
             !events
@@ -323,10 +330,8 @@ fn scan(
             let (hash, bytes) = match read {
                 // Only an oversized file; any other read error may be transient.
                 Err(WriteError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    return Ok(skip(
-                        name,
-                        format!("file exceeds {} bytes", code::MAX_BYTES),
-                    ));
+                    let error = format!("file exceeds {} bytes", code::MAX_BYTES);
+                    return Ok(skip(name, None, error));
                 }
                 read => read?,
             };
@@ -334,6 +339,10 @@ fn scan(
                 return Err(invalid(format!("file changed while reading: {name}")));
             }
             let facts = if parse && previous_hash != Some(&hash) {
+                // The same bytes already failed under this parser. A full scan retries them.
+                if let Some((_, error)) = known.get(&name).filter(|(h, _)| *h == hash && !full) {
+                    return Ok(skip(name, Some(hash), error.clone()));
+                }
                 if let Some(tx) = changed {
                     // One signal is enough; parsing must not wait for the checkpoint.
                     let _ = tx.try_send(());
@@ -342,7 +351,7 @@ fn scan(
                     Ok(facts) => Some(facts),
                     Err(WriteError::Invalid(error)) => {
                         let error = error.strip_prefix(&format!("{name}: ")).unwrap_or(&error);
-                        return Ok(skip(name.clone(), error.to_owned()));
+                        return Ok(skip(name.clone(), Some(hash), error.to_owned()));
                     }
                     Err(e) => return Err(e),
                 }
@@ -379,8 +388,8 @@ fn scan(
             files.insert(file.name.clone(), facts);
         }
         hashed += usize::from(file.hashed);
-        if let Some(error) = file.skipped {
-            skipped.insert(file.name.clone(), error);
+        if let Some(entry) = file.skipped {
+            skipped.insert(file.name.clone(), entry);
         }
         if let Some(hash) = file.hash {
             current.insert(file.name.clone(), file.stamp);
@@ -909,6 +918,7 @@ impl Db<'_> {
         // If a batch was already due, parsing is the last chance to overlap backfill.
         let burst = consecutive && pending.is_some_and(|frames| frames < BURST_CHECKPOINT);
         let seed = std::sync::Mutex::new([None, None]);
+        let known = self.load_skipped(&sid)?;
         let read = |previous: &Manifest,
                     updates: &mut code_index::Files,
                     reuse: bool,
@@ -927,6 +937,7 @@ impl Db<'_> {
                 checkpoint.then_some(self),
                 (watching && options.full_scan && reuse).then_some(&seed),
                 prepare,
+                &known,
             )
         };
         let mut cache_reads = cache.files.len();
@@ -1089,7 +1100,7 @@ impl Db<'_> {
         }
         let mut stats = json!({"total":total,"new_files":new_files,"changed":total-new_files-unchanged,"unchanged":unchanged,
             "removed":removed.len(),"parsed_files":updates.len(),"skipped":skipped.len(),
-            "skipped_files":skipped.iter().map(|(path, error)| json!({"path":path,"error":error})).collect::<Vec<_>>(),
+            "skipped_files":skipped.iter().map(|(path, (_, error))| json!({"path":path,"error":error})).collect::<Vec<_>>(),
             "entities":0,"relations":0,
             "dependencies":cache.edges.len(),"cross_file_calls":cache.cross_file_calls,"affected":[],
             "relinked_files":0,"retired":0,"hashed_files":hashed,"cache_reads":cache_reads,
@@ -1125,6 +1136,7 @@ impl Db<'_> {
                 None,
                 None,
                 None,
+                &Known::new(),
             )?;
             // A skipped file was hashed but is still indexed at its previous revision.
             let indexed = |(path, _): &(&String, &String)| !skipped.contains_key(*path);
@@ -1147,6 +1159,19 @@ impl Db<'_> {
             }
             Ok(())
         };
+        // Only files this scan visited can change their record.
+        let visited = |path: &String| !direct || forced.contains(path);
+        let failed = || {
+            skipped.iter().filter_map(|(path, (hash, error))| {
+                Some((path.as_str(), hash.as_deref()?, error.as_str()))
+            })
+        };
+        let skips_changed = known
+            .iter()
+            .filter(|(path, _)| visited(path))
+            .map(|(path, (hash, error))| (path.as_str(), hash.as_str(), error.as_str()))
+            .ne(failed());
+        let record_skips = || self.save_skipped(&sid, direct.then_some(&forced), &skipped);
         let touched: Vec<_> = current_stamps
             .iter()
             .filter(|(path, stamp)| {
@@ -1163,6 +1188,10 @@ impl Db<'_> {
             Ok(())
         };
         if !changed && (!reset || revision == 1) {
+            // The record is keyed by content hash, so it needs no source revision check.
+            if !dry_run && skips_changed {
+                self.transaction(false, record_skips)?;
+            }
             if !dry_run && !touched.is_empty() {
                 self.transaction(false,|| {
                     validate(&cache.manifest)?;
@@ -1433,6 +1462,9 @@ impl Db<'_> {
             }
             if !reset {
                 refresh()?;
+            }
+            if skips_changed {
+                record_skips()?;
             }
             Ok(())
         })?;

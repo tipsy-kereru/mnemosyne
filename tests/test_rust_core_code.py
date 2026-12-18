@@ -885,6 +885,44 @@ def test_bulk_enrollment_rolls_back_missing_owner_and_rejects_existing_scope(gra
     )
 
 
+def test_skipped_file_is_parsed_again_only_when_its_content_changes(graph, tmp_path):
+    register(graph, tmp_path)
+    (tmp_path / "ok.py").write_bytes(b"def ok(): pass\n")
+    bad = tmp_path / "bad.py"
+    bad.write_bytes(b"def first(:\n")
+    conn = graph.conn
+
+    def errors(**kwargs):
+        return [f["error"] for f in project(graph, tmp_path, **kwargs)["skipped_files"]]
+
+    def stored():
+        return conn.execute("SELECT parser, content_hash FROM lifecycle_project_skipped").fetchall()
+
+    assert "syntax error" in errors()[0] and len(stored()) == 1
+    # Relabel the record: only a scan that reuses it reports the label.
+    conn.execute("UPDATE lifecycle_project_skipped SET error='remembered'")
+    conn.commit()
+    assert errors() == ["remembered"]
+    # A full scan retries and replaces the record.
+    assert "syntax error" in errors(full_scan=True)[0]
+    assert "syntax error" in errors()[0]
+    conn.execute("UPDATE lifecycle_project_skipped SET error='remembered'")
+    conn.commit()
+    # Another parser build retries once and records its own result.
+    conn.execute("UPDATE lifecycle_project_skipped SET parser='old'")
+    conn.commit()
+    assert "syntax error" in errors()[0]
+    assert stored()[0][0] != "old"
+    conn.execute("UPDATE lifecycle_project_skipped SET error='remembered'")
+    conn.commit()
+    bad.write_bytes(b"def second(:\n")
+    assert "syntax error" in errors()[0]
+    bad.write_bytes(b"def fixed(): pass\n")
+    fixed = project(graph, tmp_path)
+    assert fixed["skipped"] == 0 and fixed["new_files"] == 1 and not stored()
+    assert project(graph, tmp_path)["unchanged"] == 2
+
+
 def test_bulk_scan_skips_invalid_files_and_retries_them(graph, tmp_path):
     register(graph, tmp_path)
     paths = [tmp_path / f"part{i:03}.py" for i in range(80)]
