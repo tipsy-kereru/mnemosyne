@@ -101,7 +101,7 @@ def smoke_local_llm(run, root: Path) -> str:
         server.shutdown()
         server.server_close()
 
-    # Server down: nothing extracted, no hosted/`claude` fallback, failure reported.
+    # Server down: the snapshot is rejected (exit 1), no hosted/`claude` fallback.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         closed = sock.getsockname()[1]
@@ -109,10 +109,8 @@ def smoke_local_llm(run, root: Path) -> str:
         "ingest", "add", "--text", LOCAL_LLM_CASES["daily"][0], "--domain", "daily",
         "--db-path", root / "local-down.db", "--no-wiki",
         extra_env={**local, "MNEMOSYNE_LLM_BASE_URL": f"http://127.0.0.1:{closed}/v1"},
-        stderr=True,
+        expected=1, stderr=True,
     )
-    result = json.loads(stdout)
-    assert (result["entities_added"], result["relations_added"]) == (0, 0), result
     assert f"127.0.0.1:{closed} unreachable" in stderr, stderr
     assert "claude" not in stderr.lower(), stderr
     assert not any(key in stdout + stderr for key in HOSTED_KEYS.values())
