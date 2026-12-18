@@ -371,6 +371,7 @@ impl Db<'_> {
             )
         };
         let (mut new_files, mut changed, mut unchanged, mut skipped) = (0, 0, 0, 0);
+        let mut skipped_files = Vec::new();
         let (mut nodes, mut edges) = (0, 0);
         for file in &files {
             let canonical = file.canonicalize()?;
@@ -403,10 +404,20 @@ impl Db<'_> {
             } else {
                 1
             };
-            let text = source_text(&bytes, &location)?;
+            let text = source_text(&bytes, &location);
             let (entities, relations) = if code {
-                code_index::evidence(&sid, file, text)?
+                match text.and_then(|text| code_index::evidence(&sid, file, text)) {
+                    Ok(claims) => claims,
+                    // The previous revision, if any, stays indexed.
+                    Err(WriteError::Invalid(error)) => {
+                        skipped += 1;
+                        skipped_files.push(json!({"path":location,"error":error}));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
+                let text = text?;
                 if text.contains("<!-- MNEMOSYNE:GENERATED:START -->") {
                     skipped += 1;
                     continue;
@@ -447,10 +458,12 @@ impl Db<'_> {
                 Ok(())
             })?;
         }
-        Ok(
-            json!({"total":files.len(),"new_files":new_files,"changed":changed,"unchanged":unchanged,
-                  "skipped":skipped,"entities":nodes,"relations":edges}),
-        )
+        let mut stats = json!({"total":files.len(),"new_files":new_files,"changed":changed,
+            "unchanged":unchanged,"skipped":skipped,"entities":nodes,"relations":edges});
+        if code {
+            stats["skipped_files"] = skipped_files.into();
+        }
+        Ok(stats)
     }
 }
 

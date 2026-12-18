@@ -132,7 +132,9 @@ def smoke_code(run, root):
     def index(*args, code=0):
         return run('ingest', 'index', *paths, '--code', '--db-path', db, *args, code=code)
 
-    expected = dict(total=1, new_files=1, changed=0, unchanged=0, skipped=0, entities=5, relations=5)
+    expected = dict(
+        total=1, new_files=1, changed=0, unchanged=0, skipped=0, entities=5, relations=5, skipped_files=[]
+    )
     assert index('--dry-run') == expected
     index('--source-channel', 'work-slack', code=1)
     index('--scope-id', 'missing', code=1)
@@ -140,7 +142,7 @@ def smoke_code(run, root):
     assert index()['unchanged'] == 1
     assert run('graph', 'query', 'relation:calls', '--db-path', db)['count'] == 2
     file.write_bytes(b'def broken(:\n')
-    index(code=1)
+    assert 'syntax error' in index()['skipped_files'][0]['error']
     assert run('graph', 'search', 'helper', '--db-path', db)['count']
     file.write_bytes(b'def renamed(): pass\n')
     assert index()['changed'] == 1
@@ -171,7 +173,7 @@ def smoke_code(run, root):
     for kind in ('depends_on', 'calls', 'imports_symbol'):
         assert run('graph', 'query', 'relation:' + kind, *query)['count'] == 1
     file.write_bytes(b'def broken(:\n')
-    run(*project, code=1)
+    assert [f['path'] for f in run(*project)['skipped_files']] == ['entry.py']
     assert run('graph', 'query', 'relation:imports_symbol', *query)['count'] == 1
     file.unlink()
     diff = run(*project)
@@ -253,11 +255,12 @@ def smoke_watch(run, exe, root, env):
         assert edited['stats']['affected'] == ['client.py', 'entry.py']
         verify(2, 0)
         provider.write_bytes(b'def broken(:')
-        assert 'syntax' in receive('error')['message']
+        skipped = receive()['stats']['skipped_files']
+        assert [f['path'] for f in skipped] == ['entry.py'] and 'syntax' in skipped[0]['error']
         assert run('graph', 'search', 'edit', '--db-path', db)['count']
         provider.write_bytes(original)
         recovered = receive()
-        assert recovered['reason'] == 'recovery' and recovered['stats']['hashed_files'] == 2
+        assert recovered['mode'] == 'paths' and recovered['stats']['skipped'] == 0, recovered
         verify(2, 1)
         moved = folder / 'moved.py'
         provider.rename(moved)

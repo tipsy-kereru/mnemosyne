@@ -285,7 +285,8 @@ class TestFtsLineNumbers:
         return [r["id"] for r in ranked_search(kg.conn, f'"{term}"')]
 
     def test_line_numbers_are_not_indexed_and_moves_skip_the_index(self, kg):
-        evidence = [{"excerpt": "quokka", "locator": "L4321-L4330", "revision": 77}]
+        evidence = [{"excerpt": "quokka", "locator": "L4321-L4330", "revision": 77},
+                    {"locator": "notes/wombat.md#2", "revision": 3}]
         props = {"file_path": "pkg/mover.py", "line_start": 4321, "line_end": 4330,
                  "evidence": evidence}
         entity = Entity(id="mv", type="function", name="mover", properties=props,
@@ -297,10 +298,10 @@ class TestFtsLineNumbers:
         kg.conn.commit()
         assert self._ids(kg, "4321") == ["bad"]
         assert self._ids(kg, "L4321") == self._ids(kg, "77") == []
-        assert self._ids(kg, "mover") == self._ids(kg, "quokka") == ["mv"]
+        assert self._ids(kg, "mover") == self._ids(kg, "quokka") == self._ids(kg, "wombat") == ["mv"]
 
         (before,) = kg.conn.execute("SELECT count(*) FROM entity_fts_data").fetchone()
-        moved = [{**evidence[0], "locator": "L9999-L10008", "revision": 78}]
+        moved = [{**evidence[0], "locator": "L9999-L10008", "revision": 78}, evidence[1]]
         entity.properties = {**props, "line_start": 9999, "line_end": 10008, "evidence": moved}
         kg.update_entity(entity)
         assert kg.conn.execute("SELECT count(*) FROM entity_fts_data").fetchone()[0] == before

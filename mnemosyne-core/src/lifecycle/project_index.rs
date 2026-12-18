@@ -125,6 +125,8 @@ struct Scan {
     stamps: Stamps,
     hashed: usize,
     direct: bool,
+    // Files that cannot be indexed keep their previous facts or stay out of the graph.
+    skipped: BTreeMap<String, String>,
 }
 
 // Some(files) is a complete inventory of the notified names only. Never descend through
@@ -209,9 +211,11 @@ fn event_files(
 struct ScannedFile {
     name: String,
     stamp: Option<String>,
-    hash: String,
+    // None only for a skipped file that has no previous revision.
+    hash: Option<String>,
     hashed: bool,
     facts: Option<(code::Parsed, code::Bindings)>,
+    skipped: Option<String>,
 }
 
 fn scan(
@@ -279,6 +283,15 @@ fn scan(
         let name = name.to_owned();
         let stamp = file_changes::stamp(file)?;
         let previous_hash = previous.hashes.get(&name);
+        // Keep the previous revision, but without a stamp so the next scan retries it.
+        let skip = |name: String, error: String| ScannedFile {
+            name,
+            stamp: None,
+            hash: previous_hash.cloned(),
+            hashed: true,
+            facts: None,
+            skipped: Some(error),
+        };
         let cached = previous_hash.filter(|_| {
             !events
                 && !full
@@ -290,7 +303,7 @@ fn scan(
             (hash.clone(), None)
         } else {
             let input = || snapshot(file, Some(code::MAX_BYTES));
-            let (hash, bytes) = if let Some(prepare) = prepare {
+            let read = if let Some(prepare) = prepare {
                 // Keep the thread-local parser warm. Only the bounded snapshot crosses threads.
                 std::thread::scope(|scope| -> WriteResult<_> {
                     let mut worker = None;
@@ -303,9 +316,19 @@ fn scan(
                     Ok(worker
                         .join()
                         .map_err(|_| invalid("project reader panicked"))??)
-                })?
+                })
             } else {
-                input()?
+                input().map_err(Into::into)
+            };
+            let (hash, bytes) = match read {
+                // Only an oversized file; any other read error may be transient.
+                Err(WriteError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Ok(skip(
+                        name,
+                        format!("file exceeds {} bytes", code::MAX_BYTES),
+                    ));
+                }
+                read => read?,
             };
             if stamp.is_some() && stamp != file_changes::stamp(file)? {
                 return Err(invalid(format!("file changed while reading: {name}")));
@@ -315,7 +338,14 @@ fn scan(
                     // One signal is enough; parsing must not wait for the checkpoint.
                     let _ = tx.try_send(());
                 }
-                Some(parse_file(&name, file, bytes, syntax, initial)?)
+                match parse_file(&name, file, bytes, syntax, initial) {
+                    Ok(facts) => Some(facts),
+                    Err(WriteError::Invalid(error)) => {
+                        let error = error.strip_prefix(&format!("{name}: ")).unwrap_or(&error);
+                        return Ok(skip(name.clone(), error.to_owned()));
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
                 // Keep only a verified snapshot, not a speculative parse of an idle file.
                 if let Some(slot) =
@@ -337,18 +367,25 @@ fn scan(
         Ok(ScannedFile {
             name,
             stamp,
-            hash,
+            hash: Some(hash),
             hashed: cached.is_none(),
             facts,
+            skipped: None,
         })
     };
+    let mut skipped = BTreeMap::new();
     let mut record = |file: ScannedFile| {
         if let (Some(files), Some(facts)) = (&mut updates, file.facts) {
             files.insert(file.name.clone(), facts);
         }
         hashed += usize::from(file.hashed);
-        current.insert(file.name.clone(), file.stamp);
-        manifest.hashes.insert(file.name, file.hash);
+        if let Some(error) = file.skipped {
+            skipped.insert(file.name.clone(), error);
+        }
+        if let Some(hash) = file.hash {
+            current.insert(file.name.clone(), file.stamp);
+            manifest.hashes.insert(file.name, hash);
+        }
     };
     // Cold scans parse every file, but each extra lane can hold another full tree.
     let grain = if direct {
@@ -448,6 +485,7 @@ fn scan(
         stamps: current,
         hashed,
         direct,
+        skipped,
     })
 }
 
@@ -1015,6 +1053,7 @@ impl Db<'_> {
             stamps: current_stamps,
             hashed,
             direct,
+            skipped,
         } = scanned;
         let module_changed = !direct && cache.manifest.go_module != manifest.go_module;
         let previous_count = cache.manifest.hashes.len();
@@ -1049,7 +1088,9 @@ impl Db<'_> {
             }
         }
         let mut stats = json!({"total":total,"new_files":new_files,"changed":total-new_files-unchanged,"unchanged":unchanged,
-            "removed":removed.len(),"parsed_files":updates.len(),"skipped":0,"entities":0,"relations":0,
+            "removed":removed.len(),"parsed_files":updates.len(),"skipped":skipped.len(),
+            "skipped_files":skipped.iter().map(|(path, error)| json!({"path":path,"error":error})).collect::<Vec<_>>(),
+            "entities":0,"relations":0,
             "dependencies":cache.edges.len(),"cross_file_calls":cache.cross_file_calls,"affected":[],
             "relinked_files":0,"retired":0,"hashed_files":hashed,"cache_reads":cache_reads,
             "cache_writes":if reset {total} else {updates.len()},"fact_writes":0});
@@ -1085,12 +1126,21 @@ impl Db<'_> {
                 None,
                 None,
             )?;
+            // A skipped file was hashed but is still indexed at its previous revision.
+            let indexed = |(path, _): &(&String, &String)| !skipped.contains_key(*path);
             let matches = if verified.direct {
                 forced
                     .iter()
+                    .filter(|path| !skipped.contains_key(*path))
                     .all(|path| verified.manifest.hashes.get(path) == expected.hashes.get(path))
             } else {
-                verified.manifest == *expected
+                verified.manifest.go_module == expected.go_module
+                    && verified
+                        .manifest
+                        .hashes
+                        .iter()
+                        .filter(indexed)
+                        .eq(expected.hashes.iter().filter(indexed))
             };
             if !matches {
                 return Err(invalid("project changed while indexing"));

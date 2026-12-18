@@ -174,8 +174,9 @@ def test_code_replacement_and_failure_retry(graph, tmp_path):
     index_documents(graph, path, code=True)
     assert index_documents(graph, path, code=True)["unchanged"] == 1
     path.write_bytes(b"def broken(:\n")
-    with pytest.raises(ValueError, match="syntax error"):
-        index_documents(graph, path, code=True)
+    result = index_documents(graph, path, code=True)
+    assert result["skipped"] == 1 and "syntax error" in result["skipped_files"][0]["error"]
+    assert graph.query("search:oldname")["count"]
     path.write_bytes(b"def newname(): return 2\n")
     os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     graph.conn.executescript("""CREATE TRIGGER fail_job BEFORE INSERT ON lifecycle_jobs
@@ -255,8 +256,16 @@ def test_project_aliases_cycles_provider_deletion_and_retry(graph, tmp_path):
     ).fetchone()
     stamp = provider.stat()
     provider.write_bytes(b"def broken(:\n")
-    with pytest.raises(ValueError, match="syntax error"):
-        project(graph, tmp_path)
+    broken = project(graph, tmp_path)
+    assert [f["path"] for f in broken["skipped_files"]] == [provider.relative_to(tmp_path).as_posix()]
+    assert "syntax error" in broken["skipped_files"][0]["error"] and broken["changed"] == 0
+    assert calls(graph) == original
+    # Only the skipped file's stamp is cleared, so the next scan retries it.
+    after = graph.conn.execute(cache_sql).fetchall()
+    assert [tuple(r) for r in after] == [
+        (r[0], None, *r[2:]) if r[0] == "pkg/lib.py" else tuple(r) for r in cached
+    ]
+    cached = after
     provider.write_bytes(b"def renamed(): return 2\n")
     os.utime(provider, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     graph.conn.executescript("""CREATE TRIGGER fail_project BEFORE INSERT ON lifecycle_jobs
@@ -876,33 +885,37 @@ def test_bulk_enrollment_rolls_back_missing_owner_and_rejects_existing_scope(gra
     )
 
 
-def test_bulk_scan_reports_first_path_and_retries_without_partial_results(graph, tmp_path):
+def test_bulk_scan_skips_invalid_files_and_retries_them(graph, tmp_path):
     register(graph, tmp_path)
     paths = [tmp_path / f"part{i:03}.py" for i in range(80)]
     for i, path in enumerate(paths):
         path.write_bytes(f"def f{i}(): pass\n".encode())
     paths[9].write_bytes(b"def first(:\n")
-    paths[71].write_bytes(b"def second(:\n")
-    with pytest.raises(ValueError, match=r"part009\.py: Tree-sitter syntax error"):
-        project(graph, tmp_path)
-    assert not graph.conn.execute("SELECT 1 FROM lifecycle_sources").fetchone()
-    paths[9].write_bytes(b"def f9(): pass\n")
     paths[71].write_bytes(b"from part009 import f9\ndef f71(): f9()\n")
-    assert project(graph, tmp_path)["parsed_files"] == len(paths)
+    paths[72].write_bytes(b"def second(:\n")
+    first = project(graph, tmp_path)
+    assert [f["path"] for f in first["skipped_files"]] == ["part009.py", "part072.py"]
+    assert first["parsed_files"] == len(paths) - 2 and first["total"] == len(paths) - 2
+    assert calls(graph) == {("f71", "call_target", "f9", None)}
+    assert graph.conn.execute("SELECT count(*) FROM lifecycle_project_files").fetchone()[0] == 78
+    paths[9].write_bytes(b"def f9(): pass\n")
+    retry = project(graph, tmp_path)
+    assert retry["new_files"] == 1 and retry["skipped"] == 1
     assert calls(graph) == {("f71", "function", "f9", "part009.py")}
-    replay = project(graph, tmp_path, full_scan=True)
-    assert replay["hashed_files"] == len(paths) and replay["parsed_files"] == 0
-    # The later broken file is assigned to an earlier worker.
-    paths[72].write_bytes(b"def later(:\n")
+    # A previously indexed file keeps its facts while broken, and is retried without a stamp.
     paths[9].write_bytes(b"def earlier(:\n")
-    with pytest.raises(ValueError, match=r"part009\.py: Tree-sitter syntax error"):
-        project(graph, tmp_path)
-    assert graph.conn.execute("SELECT revision FROM lifecycle_sources").fetchone()[0] == 1
+    broken = project(graph, tmp_path)
+    assert broken["skipped"] == 2 and broken["changed"] == 0 and broken["unchanged"] == 79
     assert calls(graph) == {("f71", "function", "f9", "part009.py")}
+    assert graph.conn.execute(
+        "SELECT stamp FROM lifecycle_project_files WHERE path='part009.py'"
+    ).fetchone()[0] is None
     paths[72].write_bytes(b"def f72(): pass\n")
     paths[9].write_bytes(b"def renamed(): pass\n")
-    diff = project(graph, tmp_path, full_scan=True)
-    assert diff["parsed_files"] == 1 and diff["affected"] == ["part009.py", "part071.py"]
+    diff = project(graph, tmp_path)
+    assert diff["skipped"] == 0 and diff["parsed_files"] == 2
+    assert diff["affected"] == ["part009.py", "part071.py", "part072.py"]
+    assert graph.query("search:renamed")["count"]
     assert calls(graph) == {("f71", "call_target", "f9", None)}
 
 

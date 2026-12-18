@@ -501,7 +501,12 @@ fn extract_tree(
     bindings: Option<&mut Bindings>,
     reuse: Option<python::Reuse<'_>>,
 ) -> Result<Parsed, &'static str> {
-    let root = tree.root_node();
+    let masked = if tree.root_node().has_error() {
+        import_types_masked(language, src, tree)
+    } else {
+        None
+    };
+    let root = masked.as_ref().unwrap_or(tree).root_node();
     if extended && root.has_error() {
         return Err("Tree-sitter syntax error; not replacing indexed evidence");
     }
@@ -512,6 +517,117 @@ fn extract_tree(
         other::extract(root, src, language, extended, &mut out, bindings);
     }
     Ok(out)
+}
+
+// tree-sitter-typescript 0.23 rejects valid import types such as
+// `f<typeof import("m")>()` and `import("m").T<U>` (upstream issue #367). Reparse
+// with each one-line `import("m")` replaced by a same-length identifier, so rows and
+// byte offsets still match `src`. Cleanly parsed dynamic imports on rows without a
+// syntax error stay.
+// shortcut: the masked type-only dependencies are not recorded; drop once the grammar is fixed.
+fn import_types_masked(language: &'static str, src: &[u8], tree: &Tree) -> Option<Tree> {
+    if !matches!(language, "typescript" | "tsx") {
+        return None;
+    }
+    let mut dynamic = std::collections::HashSet::new();
+    let mut error_rows = Vec::new();
+    let mut cursor = tree.walk();
+    'walk: loop {
+        let node = cursor.node();
+        if node.is_error() || node.is_missing() {
+            error_rows.push(node.start_position().row..=node.end_position().row);
+        } else if node.kind() == "import" {
+            let call = node.parent().filter(|p| p.kind() == "call_expression");
+            // `typeof import("m")` is misread as a runtime `typeof` of the call.
+            let typeof_ = call.and_then(|c| c.parent()).is_some_and(|p| {
+                p.kind() == "unary_expression" && p.child(0).is_some_and(|o| o.kind() == "typeof")
+            });
+            if call.is_some_and(|c| {
+                !typeof_ && !std::iter::successors(Some(c), |n| n.parent()).any(|n| n.is_error())
+            }) {
+                dynamic.insert(node.start_byte());
+            }
+        }
+        if cursor.goto_first_child() || cursor.goto_next_sibling() {
+            continue;
+        }
+        while cursor.goto_parent() {
+            if cursor.goto_next_sibling() {
+                continue 'walk;
+            }
+        }
+        break;
+    }
+    let mut masked = src.to_vec();
+    let mut changed = false;
+    let (mut at, mut row, mut counted) = (0, 0, 0);
+    while let Some(found) = src[at..].windows(6).position(|w| w == b"import") {
+        let start = at + found;
+        at = start + 6;
+        row += src[counted..start].iter().filter(|&&b| b == b'\n').count();
+        counted = start;
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        if start > 0 && (word(src[start - 1]) || src[start - 1] == b'.')
+            || dynamic.contains(&start) && !error_rows.iter().any(|r| r.contains(&row))
+        {
+            continue;
+        }
+        let skip = |mut i: usize| {
+            while src.get(i).is_some_and(|&b| b == b' ' || b == b'\t') {
+                i += 1;
+            }
+            i
+        };
+        let open = skip(at);
+        let quote = skip(open + 1);
+        if src.get(open) != Some(&b'(') || !matches!(src.get(quote), Some(b'"' | b'\'')) {
+            continue;
+        }
+        let mut i = quote + 1;
+        while let Some(&b) = src.get(i) {
+            match b {
+                b'\\' => i += 2,
+                b'\n' => break,
+                b if b == src[quote] => break,
+                _ => i += 1,
+            }
+        }
+        let close = skip(i + 1);
+        if src.get(i) != Some(&src[quote]) || src.get(close) != Some(&b')') {
+            continue;
+        }
+        masked[start..=close].fill(b'_');
+        changed = true;
+        at = close + 1;
+    }
+    if !changed {
+        return None;
+    }
+    let tree = syntax_tree(language, &masked, None).ok()?;
+    (!tree.root_node().has_error()).then_some(tree)
+}
+
+#[test]
+fn typescript_import_types_parse() {
+    let src = "export async function load() {\n  const m = await importOriginal<typeof import(\"./api.js\")>();\n  const d = await import('./dyn.js');\n  return m;\n}\nexport type R = import(\"./r.js\").Result<\n  { ok: boolean }\n>;\nexport function after() { return load(); }\n";
+    let parsed = parse("typescript", src.as_bytes(), true).unwrap();
+    let names: Vec<_> = parsed
+        .entities
+        .iter()
+        .map(|e| (e.name.as_str(), e.line_start))
+        .collect();
+    assert!(
+        names.contains(&("load", 1)) && names.contains(&("after", 9)),
+        "{names:?}"
+    );
+    // The cleanly parsed dynamic import is kept; masked import types are not imports.
+    let imports: Vec<_> = parsed
+        .imports
+        .iter()
+        .map(|i| i.module_path.as_str())
+        .collect();
+    assert_eq!(imports, ["./dyn.js"]);
+    assert!(parse("typescript", b"function broken( {\n", true).is_err());
 }
 
 #[test]

@@ -69,7 +69,7 @@ fn upgrade_fts(conn: &Connection) -> WriteResult<()> {
          (type='table' AND name='entity_fts' AND instr(sql,'entity_fts_content'))
          OR (type='view' AND name='entity_fts_content')
          OR (type='trigger' AND name IN ('entity_ai','entity_ad','entity_au')
-             AND tbl_name='entities' AND instr(sql,'$.evidence[3].revision'))",
+             AND tbl_name='entities' AND instr(sql,'$.evidence[3].locator'' ELSE'))",
         (),
         |r| r.get(0),
     )?;

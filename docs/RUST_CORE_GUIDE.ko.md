@@ -46,7 +46,7 @@ mnemosyne-core/target/release/mnemosyne-native graph path 시작 끝 --db-path .
 
 Evidence·경험 DB가 아닌 로컬 지식 그래프 DB를 지정하세요. 그래프 조회는 기존 DB를 읽기 전용으로 열고, FTS 색인이 없으면 LIKE로 검색합니다. 기본 경로는 `~/mnemosyne/graph/knowledge.db`이고 기존 앱과 같이 이전 경로도 확인합니다. 조회 한 건은 커밋된 WAL 변경을 포함해 같은 읽기 트랜잭션에서 처리합니다. SQLite가 WAL 보조 파일에 접근해야 할 수 있습니다.
 
-`graph query`는 `entity:`, `relation:`, `path:`, `scope:`, `search:`를 지원합니다. `search:`는 개체 속성의 `line_start`, `line_end`와 처음 네 `evidence` 항목의 `locator`, `revision`을 색인하지 않으며, 이전 색인은 `graph migrate`가 한 번 다시 만듭니다. 현재 프로젝트를 **지정한 DB**에서 찾으며 `--project 이름`으로 직접 지정하거나 `--global`로 자동 감지를 끕니다. `search`와 `path` 단축 명령은 자동 감지하지 않습니다. 통계는 전체 그래프 기준입니다. 필터는 권한 부여가 아닙니다. `@channel:work-slack`은 `slack_isolated`와 종료 코드 2를 반환하고, 잘못된 필터는 조회 범위를 넓히지 않고 실패합니다.
+`graph query`는 `entity:`, `relation:`, `path:`, `scope:`, `search:`를 지원합니다. `search:`는 개체 속성의 `line_start`, `line_end`와 처음 네 `evidence` 항목의 `revision`, `L10-L20` 같은 코드 줄 `locator`를 색인하지 않으며, 이전 색인은 `graph migrate`가 한 번 다시 만듭니다. 현재 프로젝트를 **지정한 DB**에서 찾으며 `--project 이름`으로 직접 지정하거나 `--global`로 자동 감지를 끕니다. `search`와 `path` 단축 명령은 자동 감지하지 않습니다. 통계는 전체 그래프 기준입니다. 필터는 권한 부여가 아닙니다. `@channel:work-slack`은 `slack_isolated`와 종료 코드 2를 반환하고, 잘못된 필터는 조회 범위를 넓히지 않고 실패합니다.
 
 ### 로컬 쓰기와 생명주기
 
@@ -112,7 +112,7 @@ mnemosyne-native ingest index ./src --code --exclude ./src/vendor --db-path ./co
 mnemosyne-native graph query 'relation:calls' --db-path ./code.db
 ```
 
-`ingest extract`는 DB 없이 선언을 JSON으로 출력합니다. 시그니처·기본값·문서 문자열을 포함할 수 있으므로 원본처럼 보호하세요. `--code`는 텍스트 대신 `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.go`, `.rs`만 색인합니다. 디렉터리 순회에서 점 경로, 링크, `node_modules`, `target`, `venv`, `__pycache__`는 제외합니다. 소스 실행이나 모델 호출은 없습니다. 독립 추출과 색인은 파일당 UTF-8 2 MiB까지 지원합니다. 문법 오류 또는 선언·가져오기·호출 합계 5,000개 초과 시 해당 파일을 교체하지 않고 이전 버전을 유지합니다. 파일별 커밋·스코프·이력·백업 규칙은 문서 색인과 같습니다.
+`ingest extract`는 DB 없이 선언을 JSON으로 출력합니다. 시그니처·기본값·문서 문자열을 포함할 수 있으므로 원본처럼 보호하세요. `--code`는 텍스트 대신 `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.go`, `.rs`만 색인합니다. 디렉터리 순회에서 점 경로, 링크, `node_modules`, `target`, `venv`, `__pycache__`는 제외합니다. 소스 실행이나 모델 호출은 없습니다. 독립 추출과 색인은 파일당 UTF-8 2 MiB까지 지원합니다. 문법 오류 또는 선언·가져오기·호출 합계 5,000개 초과 시 해당 파일을 교체하지 않고 이전 버전을 유지하며, 그 파일은 `skipped_files`에 보고하고 나머지 파일은 계속 색인합니다. 프로젝트 그래프는 2 MiB 초과 파일도 같은 방식으로 건너뛰고, 처음 보는 파일은 그래프에 넣지 않으며, 건너뛴 파일을 다음 검사 때 다시 시도합니다. 내장 문법이 잘못 읽는 `f<typeof import("m")>()` 같은 TypeScript import 타입은 import를 가린 채 파싱하며 import로 기록하지 않습니다. 파일별 커밋·스코프·이력·백업 규칙은 문서 색인과 같습니다.
 
 그래프에는 경로·식별자·의존성 이름·행 번호를 저장하며 본문·문서 문자열·인자 값은 저장하지 않습니다. `module`이 `defines`와 `imports`의 출발점입니다. `calls`는 같은 파일에서 이름이 유일한 일반 함수를 우선 연결하고, 판단할 수 없으면 `call_target` 참조를 남깁니다. 정적 구문 관계로, 실행 시 호출이나 파일 간 연결을 확정하지 않습니다. 서로 다른 파일의 동명 심벌은 합치지 않습니다.
 
@@ -170,7 +170,7 @@ mnemosyne-native ingest watch ./repo --db-path ./project.db --exclude ./repo/ven
 
 감시를 시작한 뒤 전체 파일을 해시합니다. 연속 저장은 `--debounce-ms`(기본 25, 범위 1–5000) 동안 모아 알림에 포함된 경로만 다시 확인합니다. 파일 이름 변경은 확인 가능한 양쪽 경로를 반영합니다. 디렉터리 이동·불명확한 알림·버퍼 초과·외부 DB 쓰기·재시작 시에는 전체를 대조합니다. 알림 없이 누락된 변경도 `--reconcile-secs`(기본 300, 범위 1–86400)마다 전체 내용을 검사해 복구합니다. 모든 중간 저장을 기록하는 방식은 아니며, 누락된 변경은 다음 대조까지 보이지 않을 수 있습니다. 감시 루트 자체를 이동·교체했다면 다시 시작하세요.
 
-표준 출력은 줄마다 JSON 한 건입니다. 최초 색인이 끝나면 `ready`를 출력하고 시작 실패 시 종료합니다. 이후 `indexed`에는 `mode`(`paths` 또는 `full`), 사유 `reason`, 통계 `stats`, 병합 대기를 뺀 처리 시간 `index_ms`가 담깁니다. 갱신 실패 시 `error`와 원인을 출력하고 이전 그래프를 유지하며 다음 알림이나 주기 검사에서 전체를 재시도합니다. `python scripts/bench/native_project_watch.py NATIVE`는 독립 CLI와 상주 감시의 저장부터 응답까지 걸린 시간을 비교하고 활성 근거를 대조합니다.
+표준 출력은 줄마다 JSON 한 건입니다. 최초 색인이 끝나면 `ready`를 출력하고 시작 실패 시 종료합니다. 이후 `indexed`에는 `mode`(`paths` 또는 `full`), 사유 `reason`, 통계 `stats`, 병합 대기를 뺀 처리 시간 `index_ms`가 담깁니다. 갱신 실패 시 `error`와 원인을 출력하고 이전 그래프를 유지하며 다음 알림이나 주기 검사에서 전체를 재시도합니다. 파싱할 수 없는 파일은 갱신 실패가 아니며 `stats.skipped_files`에 보고합니다. `python scripts/bench/native_project_watch.py NATIVE`는 독립 CLI와 상주 감시의 저장부터 응답까지 걸린 시간을 비교하고 활성 근거를 대조합니다.
 
 감시기마다 프로젝트 파일 해시, 의존 관계와 역의존성 인덱스를 메모리에 유지합니다. 최근 사용한 파일 구조는 최대 256개까지 보관하며, 한 번에 한도를 넘는 구조는 보관하지 않습니다. `stats.graph_cache_hit`는 직전 그래프 재사용 여부, `cache_hits`는 메모리에서 꺼낸 파일 구조 수, `cache_reads`는 DB에서 읽어 해석한 구조 수입니다. 같은 내용을 다시 저장하면 그래프는 재사용해도 두 파일 구조 카운터는 모두 0일 수 있습니다.
 
