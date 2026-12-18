@@ -176,7 +176,8 @@ jobs:
       - name: verify the installed native wheel against Python contracts
         run: |
           # The native contract suite also exercises the optional compatibility view.
-          python -m pip install pytest ".[networkx]"
+          # numpy: the retrieval package imports its vector strategy eagerly.
+          python -m pip install pytest numpy ".[networkx]"
           python -m pytest -q tests/test_rust_core_db.py tests/test_rust_core_graph.py tests/test_rust_core_integration.py tests/test_rust_core_lifecycle.py tests/test_rust_core_code.py tests/test_lifecycle.py
       - name: build and verify standalone graph CLI
         shell: bash

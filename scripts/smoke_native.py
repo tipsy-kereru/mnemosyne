@@ -73,7 +73,10 @@ def smoke(binary, root):
             kg.add_relation(Relation(key, a, b, kind, {}, ''), sid, channel)
 
         def snapshot():
-            return {p.name: p.read_bytes() for p in (db, Path(str(db) + '-wal')) if p.exists()}
+            # Never open a database file that kg holds: closing any descriptor on POSIX drops
+            # SQLite's locks, so the CLI would see no other connection and delete the WAL.
+            return {p.name: (p.stat().st_size, p.stat().st_mtime_ns)
+                    for p in (db, Path(str(db) + '-wal')) if p.exists()}
 
         before = snapshot()
         for expression in (
@@ -786,7 +789,8 @@ def smoke_writes(run, db, expected_schema):
         assert apply(dict(delete, deletion={'kind': 'explicit'}))['status'] == 'applied'
         assert kg.get_entity('n') is None
         assert inspect('source', 's') == store.inspect('source', 's')
-        assert kg.conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+        checked = [row[0] for row in kg.conn.execute('PRAGMA integrity_check')]
+        assert checked == ['ok'], (sqlite3.sqlite_version, checked[:5])
         kg.conn.execute('DROP TRIGGER lifecycle_guard_entities_update')
         kg.conn.commit()
         write(dict(update, source_content='거부'), 1)
