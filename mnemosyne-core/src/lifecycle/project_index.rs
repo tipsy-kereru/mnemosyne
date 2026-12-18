@@ -32,7 +32,8 @@ type Skips = BTreeMap<String, (Option<String>, String)>;
 // Parse failures recorded by an earlier scan, keyed by path, with content hash and error.
 type Known = BTreeMap<String, (String, String)>;
 type Stamps = BTreeMap<String, Option<String>>;
-// A new release may parse more files, so it retries every recorded failure once.
+// Bump mnemosyne-core's version whenever a parser change can accept files that failed
+// before: a different id retries every recorded failure once.
 const PARSER_ID: &str = concat!("tree-sitter-project-v4/", env!("CARGO_PKG_VERSION"));
 
 // The SQLite owner can start the reader once it knows the stored parse size.
