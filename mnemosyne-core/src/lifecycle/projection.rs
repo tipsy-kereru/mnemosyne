@@ -1079,11 +1079,7 @@ fn publish(
         };
         let (kind, name, props) = (kind.as_str(), name.as_str(), data.properties.as_ref());
         history.push((id, kind, name, props, at, "projected", version));
-        if properties_only {
-            entity_updates.push((props, at, version, id));
-            continue;
-        }
-        entity_rows.push((
+        let row = (
             id,
             kind,
             name,
@@ -1093,7 +1089,12 @@ fn publish(
             version,
             data.origin.scope.as_str(),
             data.origin.channel()?,
-        ));
+        );
+        if properties_only {
+            entity_updates.push(row);
+        } else {
+            entity_rows.push(row);
+        }
     }
     let mut relation_rows = Vec::with_capacity(relations.len().saturating_sub(old_edges.len()));
     let mut relation_updates = Vec::new();
@@ -1124,11 +1125,7 @@ fn publish(
                 }
             }
         }
-        if properties_only {
-            relation_updates.push((props, version, id));
-            continue;
-        }
-        relation_rows.push((
+        let row = (
             id,
             source,
             target,
@@ -1138,7 +1135,12 @@ fn publish(
             version,
             data.origin.scope.as_str(),
             data.origin.channel()?,
-        ));
+        );
+        if properties_only {
+            relation_updates.push(row);
+        } else {
+            relation_rows.push(row);
+        }
     }
 
     if db.emit_delta {
@@ -1219,8 +1221,13 @@ fn publish(
         upsert_graph(db, UPSERT_ENTITY, entity_rows)?;
     }
     // Naming unchanged indexed columns in SET still makes SQLite maintain their B-trees.
-    db.many(
-        "UPDATE entities SET properties=?,updated_at=?,version=?,content_hash=NULL WHERE id=?",
+    // Every row exists, so each upsert updates. Batches share one FTS5 flush per
+    // statement instead of writing a tiny segment for every shifted line number.
+    upsert_graph(
+        db,
+        "INSERT INTO entities (id,type,name,properties,created_at,updated_at,version,scope_id,source_channel)
+         VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET properties=excluded.properties,
+         updated_at=excluded.updated_at,version=excluded.version,content_hash=NULL",
         entity_updates,
     )?;
     if incremental_nodes && has_fts(db)? {
@@ -1261,8 +1268,10 @@ fn publish(
         )?;
     }
     db.many(HISTORY, history)?;
-    db.many(
-        "UPDATE relations SET properties=?,version=? WHERE id=?",
+    upsert_graph(
+        db,
+        "INSERT INTO relations (id,source_id,target_id,relation_type,properties,created_at,version,scope_id,source_channel)
+         VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET properties=excluded.properties,version=excluded.version",
         relation_updates,
     )?;
     // On an empty table, a sorted build packs endpoint indexes more tightly and
