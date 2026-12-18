@@ -46,7 +46,7 @@ The separate release asset is named `mnemosyne-native-<platform>` (`.exe` on Win
 
 Use a local knowledge graph, not an evidence or experience DB. Graph queries open an existing file read-only, defaulting to `~/mnemosyne/graph/knowledge.db` with the legacy path fallback. Each query sees one snapshot including committed WAL changes. SQLite may need access to WAL sidecars. An absent FTS index uses LIKE.
 
-`graph query` supports `entity:`, `relation:`, `path:`, `scope:` and `search:`. It detects the current project in the **selected DB**; `--project NAME` overrides detection and `--global` disables it. The `search` and `path` shortcuts do not auto-select a project. Statistics are global. Filters are not authorization. Explicit `@channel:work-slack` returns `slack_isolated` and exit 2; invalid modifiers fail instead of broadening the query.
+`graph query` supports `entity:`, `relation:`, `path:`, `scope:` and `search:`. `search:` does not index `line_start`, `line_end`, or the `locator` and `revision` of the first four `evidence` entries in entity properties; `graph migrate` rebuilds an older index once. It detects the current project in the **selected DB**; `--project NAME` overrides detection and `--global` disables it. The `search` and `path` shortcuts do not auto-select a project. Statistics are global. Filters are not authorization. Explicit `@channel:work-slack` returns `slack_isolated` and exit 2; invalid modifiers fail instead of broadening the query.
 
 ### Local writes and lifecycle
 

@@ -46,7 +46,7 @@ mnemosyne-core/target/release/mnemosyne-native graph path 시작 끝 --db-path .
 
 Evidence·경험 DB가 아닌 로컬 지식 그래프 DB를 지정하세요. 그래프 조회는 기존 DB를 읽기 전용으로 열고, FTS 색인이 없으면 LIKE로 검색합니다. 기본 경로는 `~/mnemosyne/graph/knowledge.db`이고 기존 앱과 같이 이전 경로도 확인합니다. 조회 한 건은 커밋된 WAL 변경을 포함해 같은 읽기 트랜잭션에서 처리합니다. SQLite가 WAL 보조 파일에 접근해야 할 수 있습니다.
 
-`graph query`는 `entity:`, `relation:`, `path:`, `scope:`, `search:`를 지원합니다. 현재 프로젝트를 **지정한 DB**에서 찾으며 `--project 이름`으로 직접 지정하거나 `--global`로 자동 감지를 끕니다. `search`와 `path` 단축 명령은 자동 감지하지 않습니다. 통계는 전체 그래프 기준입니다. 필터는 권한 부여가 아닙니다. `@channel:work-slack`은 `slack_isolated`와 종료 코드 2를 반환하고, 잘못된 필터는 조회 범위를 넓히지 않고 실패합니다.
+`graph query`는 `entity:`, `relation:`, `path:`, `scope:`, `search:`를 지원합니다. `search:`는 개체 속성의 `line_start`, `line_end`와 처음 네 `evidence` 항목의 `locator`, `revision`을 색인하지 않으며, 이전 색인은 `graph migrate`가 한 번 다시 만듭니다. 현재 프로젝트를 **지정한 DB**에서 찾으며 `--project 이름`으로 직접 지정하거나 `--global`로 자동 감지를 끕니다. `search`와 `path` 단축 명령은 자동 감지하지 않습니다. 통계는 전체 그래프 기준입니다. 필터는 권한 부여가 아닙니다. `@channel:work-slack`은 `slack_isolated`와 종료 코드 2를 반환하고, 잘못된 필터는 조회 범위를 넓히지 않고 실패합니다.
 
 ### 로컬 쓰기와 생명주기
 

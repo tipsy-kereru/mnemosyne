@@ -278,25 +278,22 @@ impl Db<'_> {
             fields.insert("relations", Field::Claims(&groups[1]));
             digest(&fields)?
         };
-        // A first projection writes evidence, graph, history and indexes together.
-        // Overwriting a spilled frame makes SQLite re-checksum the rest of the WAL.
+        // A projection writes evidence, graph, history and indexes together. Overwriting
+        // a spilled frame makes SQLite re-checksum the rest of the WAL, and a moved block
+        // of declarations otherwise spills to temporary statement journals.
         let claims = groups[0].len() + groups[1].len();
-        let cache_kib = if req["revision"] == 1 {
-            claims * 3
-        } else {
-            claims / 2
-        }
-        .min(128 * 1024) as i64;
+        let cache_kib = (claims * 3).min(128 * 1024) as i64;
         let bulk = cache_kib > 2000
             && self
                 .conn
                 .query_row("PRAGMA main.cache_size", (), |r| r.get::<_, i64>(0))?
                 == -2000;
         // Coalesce repeated writes to hot pages without changing sync or a custom WAL hook.
-        let batch_wal = !bulk && req["complete"] == false && self.default_project_wal()?;
+        let batch_wal = req["complete"] == false && self.default_project_wal()?;
         if bulk {
             self.conn.pragma_update(None, "cache_size", -cache_kib)?;
-        } else if batch_wal {
+        }
+        if batch_wal {
             // Keep the same 256-frame safety margin when the watcher defers to idle.
             self.batch(if burst {
                 "PRAGMA wal_autocheckpoint=4352"
@@ -312,7 +309,8 @@ impl Db<'_> {
         });
         if bulk {
             self.conn.pragma_update(None, "cache_size", -2000)?;
-        } else if batch_wal {
+        }
+        if batch_wal {
             self.batch("PRAGMA wal_autocheckpoint=1000")?;
         }
         result

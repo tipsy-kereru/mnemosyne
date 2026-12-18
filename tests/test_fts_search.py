@@ -279,6 +279,67 @@ class TestFtsRankedSearch:
         assert "sc_global" not in ids
 
 
+@pytest.mark.skipif(not FTS5_AVAILABLE, reason="SQLite lacks FTS5")
+class TestFtsLineNumbers:
+    def _ids(self, kg, term):
+        return [r["id"] for r in ranked_search(kg.conn, f'"{term}"')]
+
+    def test_line_numbers_are_not_indexed_and_moves_skip_the_index(self, kg):
+        evidence = [{"excerpt": "quokka", "locator": "L4321-L4330", "revision": 77}]
+        props = {"file_path": "pkg/mover.py", "line_start": 4321, "line_end": 4330,
+                 "evidence": evidence}
+        entity = Entity(id="mv", type="function", name="mover", properties=props,
+                        created_at="", updated_at="")
+        kg.add_entity(entity)
+        kg.add_entity(Entity(id="bad", type="note", name="raw", properties={},
+                             created_at="", updated_at=""))
+        kg.conn.execute("UPDATE entities SET properties='not json 4321' WHERE id='bad'")
+        kg.conn.commit()
+        assert self._ids(kg, "4321") == ["bad"]
+        assert self._ids(kg, "L4321") == self._ids(kg, "77") == []
+        assert self._ids(kg, "mover") == self._ids(kg, "quokka") == ["mv"]
+
+        (before,) = kg.conn.execute("SELECT count(*) FROM entity_fts_data").fetchone()
+        moved = [{**evidence[0], "locator": "L9999-L10008", "revision": 78}]
+        entity.properties = {**props, "line_start": 9999, "line_end": 10008, "evidence": moved}
+        kg.update_entity(entity)
+        assert kg.conn.execute("SELECT count(*) FROM entity_fts_data").fetchone()[0] == before
+        assert self._ids(kg, "9999") == []
+        assert self._ids(kg, "quokka") == ["mv"]
+
+        entity.properties = {**props, "file_path": "pkg/renamed.py", "line_start": 1}
+        kg.update_entity(entity)
+        assert self._ids(kg, "renamed") == ["mv"]
+        assert self._ids(kg, "mover") == ["mv"]
+        kg.conn.execute("INSERT INTO entity_fts(entity_fts, rank) VALUES('integrity-check', 1)")
+
+    def test_old_index_is_rebuilt_on_open(self, db_path):
+        kg = KnowledgeGraph(db_path=db_path)
+        kg.add_entity(Entity(id="old", type="function", name="legacy",
+                             properties={"line_start": 777, "path": "x.py"},
+                             created_at="", updated_at=""))
+        kg.conn.executescript(
+            "DROP TRIGGER entity_ai; DROP TRIGGER entity_ad; DROP TRIGGER entity_au;"
+            "DROP TABLE entity_fts; DROP VIEW entity_fts_content;"
+            "CREATE VIRTUAL TABLE entity_fts USING fts5(name, type, properties,"
+            " content='entities', content_rowid='rowid');"
+            "INSERT INTO entity_fts(entity_fts, rank) VALUES('pgsz', 1984);"
+            "INSERT INTO entity_fts(entity_fts) VALUES('rebuild');"
+        )
+        assert self._ids(kg, "777") == ["old"]
+        kg.close()
+
+        kg = KnowledgeGraph(db_path=db_path)
+        try:
+            assert self._ids(kg, "777") == []
+            assert self._ids(kg, "legacy") == ["old"]
+            assert kg.conn.execute(
+                "SELECT v FROM entity_fts_config WHERE k='pgsz'").fetchone()[0] == 1984
+            kg.conn.execute("INSERT INTO entity_fts(entity_fts, rank) VALUES('integrity-check', 1)")
+        finally:
+            kg.close()
+
+
 # -- AC11: graceful fallback when entity_fts is absent --
 
 

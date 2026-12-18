@@ -88,84 +88,112 @@ def entity_fts_exists(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
-def _trigger_exists(conn: sqlite3.Connection, name: str) -> bool:
-    row = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='trigger' AND name=?", (name,)
+# Keep identical to mnemosyne-core/src/lifecycle/fts.sql.
+_SCHEMA = """
+-- Line numbers and evidence locators and revisions change on every edit above a
+-- declaration and are not useful search terms; excerpts and locations stay indexed.
+-- Only the first four evidence entries are trimmed. The view is the external content,
+-- so rebuild and integrity-check agree with the triggers.
+CREATE VIEW IF NOT EXISTS entity_fts_content(rowid, name, type, properties) AS
+    SELECT rowid, name, type,
+        CASE WHEN json_valid(properties) THEN json_remove(properties,
+            '$.line_start','$.line_end','$.evidence[0].locator','$.evidence[0].revision','$.evidence[1].locator','$.evidence[1].revision','$.evidence[2].locator','$.evidence[2].revision','$.evidence[3].locator','$.evidence[3].revision') ELSE properties END
+    FROM entities;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS entity_fts USING fts5(
+        name, type, properties,
+        content='entity_fts_content', content_rowid='rowid'
+    );
+
+CREATE TRIGGER IF NOT EXISTS entity_ai AFTER INSERT ON entities BEGIN
+        INSERT INTO entity_fts(rowid, name, type, properties)
+        VALUES (new.rowid, new.name, new.type,
+        CASE WHEN json_valid(new.properties) THEN json_remove(new.properties,
+            '$.line_start','$.line_end','$.evidence[0].locator','$.evidence[0].revision','$.evidence[1].locator','$.evidence[1].revision','$.evidence[2].locator','$.evidence[2].revision','$.evidence[3].locator','$.evidence[3].revision') ELSE new.properties END);
+    END;
+
+CREATE TRIGGER IF NOT EXISTS entity_ad AFTER DELETE ON entities BEGIN
+        INSERT INTO entity_fts(entity_fts, rowid, name, type, properties)
+        VALUES ('delete', old.rowid, old.name, old.type,
+        CASE WHEN json_valid(old.properties) THEN json_remove(old.properties,
+            '$.line_start','$.line_end','$.evidence[0].locator','$.evidence[0].revision','$.evidence[1].locator','$.evidence[1].revision','$.evidence[2].locator','$.evidence[2].revision','$.evidence[3].locator','$.evidence[3].revision') ELSE old.properties END);
+    END;
+
+-- Skip the index when only those positions changed.
+CREATE TRIGGER IF NOT EXISTS entity_au AFTER UPDATE ON entities
+    WHEN old.rowid IS NOT new.rowid OR old.name IS NOT new.name OR old.type IS NOT new.type
+        OR (CASE WHEN json_valid(old.properties) THEN json_remove(old.properties,
+            '$.line_start','$.line_end','$.evidence[0].locator','$.evidence[0].revision','$.evidence[1].locator','$.evidence[1].revision','$.evidence[2].locator','$.evidence[2].revision','$.evidence[3].locator','$.evidence[3].revision') ELSE old.properties END)
+        IS NOT (CASE WHEN json_valid(new.properties) THEN json_remove(new.properties,
+            '$.line_start','$.line_end','$.evidence[0].locator','$.evidence[0].revision','$.evidence[1].locator','$.evidence[1].revision','$.evidence[2].locator','$.evidence[2].revision','$.evidence[3].locator','$.evidence[3].revision') ELSE new.properties END)
+    BEGIN
+        INSERT INTO entity_fts(entity_fts, rowid, name, type, properties)
+        VALUES ('delete', old.rowid, old.name, old.type,
+        CASE WHEN json_valid(old.properties) THEN json_remove(old.properties,
+            '$.line_start','$.line_end','$.evidence[0].locator','$.evidence[0].revision','$.evidence[1].locator','$.evidence[1].revision','$.evidence[2].locator','$.evidence[2].revision','$.evidence[3].locator','$.evidence[3].revision') ELSE old.properties END);
+        INSERT INTO entity_fts(rowid, name, type, properties)
+        VALUES (new.rowid, new.name, new.type,
+        CASE WHEN json_valid(new.properties) THEN json_remove(new.properties,
+            '$.line_start','$.line_end','$.evidence[0].locator','$.evidence[0].revision','$.evidence[1].locator','$.evidence[1].revision','$.evidence[2].locator','$.evidence[2].revision','$.evidence[3].locator','$.evidence[3].revision') ELSE new.properties END);
+    END;
+"""
+
+
+def _current(conn: sqlite3.Connection) -> bool:
+    (count,) = conn.execute(
+        "SELECT count(*) FROM sqlite_master WHERE "
+        "(type='table' AND name='entity_fts' AND instr(sql,'entity_fts_content')) "
+        "OR (type='view' AND name='entity_fts_content') "
+        "OR (type='trigger' AND name IN ('entity_ai','entity_ad','entity_au') "
+        "AND tbl_name='entities' AND instr(sql,'$.evidence[3].revision'))"
     ).fetchone()
-    return row is not None
+    return count == 5
 
 
 def create_entity_fts(conn: sqlite3.Connection) -> bool:
-    """Create the entity_fts virtual table, sync triggers, and backfill.
+    """Create or upgrade the entity_fts index, its content view and sync triggers.
 
-    Idempotent: safe to call on every schema init. Returns True if the FTS
-    table is available after the call (created or pre-existing), False if the
-    runtime sqlite3 lacks FTS5 support (REQ-004 graceful degradation).
+    Idempotent: safe to call on every schema init. An older index (including
+    line numbers) or a partial trigger set is replaced and rebuilt once from
+    ``entities``. Returns False if the runtime sqlite3 lacks FTS5 support
+    (REQ-004 graceful degradation).
     """
     if not fts5_compile_available(conn):
         logger.warning(
             "FTS5 not enabled in this sqlite3 build; entity search will use LIKE fallback"
         )
         return False
-
-    if entity_fts_exists(conn):
-        # Ensure triggers exist even if the table was created out-of-band
-        _create_triggers(conn)
-        conn.commit()
+    if entity_fts_exists(conn) and _current(conn):
         return True
 
-    cursor = conn.cursor()
-    # REQ-001: FTS5 external-content table over entities (default unicode61 tokenizer).
-    cursor.execute(
-        """CREATE VIRTUAL TABLE entity_fts USING fts5(
-            name, type, properties,
-            content='entities', content_rowid='rowid'
-        )"""
-    )
-
-    _create_triggers(conn)
-
-    # REQ-00ROOM: first-time backfill from pre-existing entities rows.
-    cursor.execute("INSERT INTO entity_fts(rowid, name, type, properties) "
-                   "SELECT rowid, name, type, properties FROM entities")
-
-    conn.commit()
-    logger.info("entity_fts created and backfilled from %d existing entities",
-                _count(conn, "entities"))
+    # REQ-001/002: external-content FTS5 table (default unicode61 tokenizer) kept in
+    # sync by AFTER INSERT/UPDATE/DELETE triggers. The index is derived data, but keep
+    # page size and merge settings across the rebuild.
+    config = ""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_fts_config'"
+    ).fetchone():
+        config = "".join(row[0] for row in conn.execute(
+            "SELECT 'INSERT INTO entity_fts(entity_fts, rank) VALUES('"
+            " || quote(k) || ',' || quote(v) || ');'"
+            " FROM entity_fts_config WHERE k != 'version'"
+        ))
+    try:
+        conn.executescript(
+            "BEGIN IMMEDIATE;"
+            "DROP TRIGGER IF EXISTS entity_ai; DROP TRIGGER IF EXISTS entity_ad;"
+            "DROP TRIGGER IF EXISTS entity_au; DROP TABLE IF EXISTS entity_fts;"
+            "DROP VIEW IF EXISTS entity_fts_content;"
+            + _SCHEMA
+            + config
+            + "INSERT INTO entity_fts(entity_fts) VALUES('rebuild'); COMMIT;"
+        )
+    except sqlite3.Error:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    logger.info("entity_fts built from %d entities", _count(conn, "entities"))
     return True
-
-
-def _create_triggers(conn: sqlite3.Connection) -> None:
-    """Create the AFTER INSERT/UPDATE/DELETE sync triggers, idempotently.
-
-    REQ-002: the AFTER UPDATE trigger issues a DELETE-then-INSERT on the FTS
-    table because FTS5 external-content tables do not support in-place UPDATE.
-    """
-    cursor = conn.cursor()
-
-    if not _trigger_exists(conn, "entity_ai"):
-        cursor.execute(
-            """CREATE TRIGGER entity_ai AFTER INSERT ON entities BEGIN
-                INSERT INTO entity_fts(rowid, name, type, properties)
-                VALUES (new.rowid, new.name, new.type, new.properties);
-            END"""
-        )
-    if not _trigger_exists(conn, "entity_ad"):
-        cursor.execute(
-            """CREATE TRIGGER entity_ad AFTER DELETE ON entities BEGIN
-                INSERT INTO entity_fts(entity_fts, rowid, name, type, properties)
-                VALUES ('delete', old.rowid, old.name, old.type, old.properties);
-            END"""
-        )
-    if not _trigger_exists(conn, "entity_au"):
-        cursor.execute(
-            """CREATE TRIGGER entity_au AFTER UPDATE ON entities BEGIN
-                INSERT INTO entity_fts(entity_fts, rowid, name, type, properties)
-                VALUES ('delete', old.rowid, old.name, old.type, old.properties);
-                INSERT INTO entity_fts(rowid, name, type, properties)
-                VALUES (new.rowid, new.name, new.type, new.properties);
-            END"""
-        )
 
 
 def _count(conn: sqlite3.Connection, table: str) -> int:

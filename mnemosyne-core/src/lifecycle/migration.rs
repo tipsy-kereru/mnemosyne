@@ -56,19 +56,55 @@ fn extend_rows(conn: &Connection, table: &str) -> WriteResult<()> {
 // Keep target order for streaming projection; the source tail only locates candidates.
 const EVIDENCE_KEY: &str = "CREATE INDEX lifecycle_evidence_key ON lifecycle_evidence(substr(source_id,-12),revision,kind,target_id)";
 
-pub(super) fn initialize(conn: &Connection) -> WriteResult<()> {
-    conn.execute_batch(include_str!("graph.sql"))?;
-    if conn.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", (), |r| {
+// Older indexes include line numbers. The index is derived, so replace it whole.
+fn upgrade_fts(conn: &Connection) -> WriteResult<()> {
+    if !conn.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", (), |r| {
         r.get::<_, bool>(0)
     })? {
-        let backfill = !table_exists(conn, "entity_fts")?;
-        conn.execute_batch(include_str!("fts.sql"))?;
-        if backfill {
-            conn.execute("INSERT INTO entity_fts(rowid,name,type,properties) SELECT rowid,name,type,properties FROM entities", ())?;
-        } else {
-            conn.prepare("SELECT entity_fts,name,type,properties FROM entity_fts LIMIT 0")?;
-        }
+        return Ok(());
     }
+    let existing = table_exists(conn, "entity_fts")?;
+    let current: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE
+         (type='table' AND name='entity_fts' AND instr(sql,'entity_fts_content'))
+         OR (type='view' AND name='entity_fts_content')
+         OR (type='trigger' AND name IN ('entity_ai','entity_ad','entity_au')
+             AND tbl_name='entities' AND instr(sql,'$.evidence[3].revision'))",
+        (),
+        |r| r.get(0),
+    )?;
+    if existing && current == 5 {
+        conn.prepare("SELECT entity_fts,name,type,properties FROM entity_fts LIMIT 0")?;
+        return Ok(());
+    }
+    // Keep page size and merge settings, such as the packed 1984-byte pages.
+    let config: Vec<(String, rusqlite::types::Value)> = if table_exists(conn, "entity_fts_config")?
+    {
+        conn.prepare("SELECT k,v FROM entity_fts_config WHERE k!='version'")?
+            .query_map((), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS entity_ai; DROP TRIGGER IF EXISTS entity_ad;
+         DROP TRIGGER IF EXISTS entity_au; DROP TABLE IF EXISTS entity_fts;
+         DROP VIEW IF EXISTS entity_fts_content;",
+    )?;
+    conn.execute_batch(include_str!("fts.sql"))?;
+    for (key, value) in config {
+        conn.execute(
+            "INSERT INTO entity_fts(entity_fts,rank) VALUES(?,?)",
+            (key, value),
+        )?;
+    }
+    conn.execute("INSERT INTO entity_fts(entity_fts) VALUES('rebuild')", ())?;
+    Ok(())
+}
+
+pub(super) fn initialize(conn: &Connection) -> WriteResult<()> {
+    conn.execute_batch(include_str!("graph.sql"))?;
+    upgrade_fts(conn)?;
     conn.execute_batch(include_str!("init.sql"))?;
     conn.execute_batch(include_str!("history.sql"))?;
     conn.execute_batch(EVIDENCE_KEY)?;
@@ -281,6 +317,7 @@ impl Db<'_> {
                 // A history rebuild replaces both evidence indexes itself.
                 let backup = rekey_history(self)?;
                 projection::compact_indexes(self, true)?;
+                upgrade_fts(conn)?;
                 return Ok(backup);
             }
             if conn

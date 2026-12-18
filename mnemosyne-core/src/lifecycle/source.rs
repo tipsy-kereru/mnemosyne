@@ -526,6 +526,8 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
     let rev = revision(req)?;
     let scope = row["scope_id"].as_str();
     let applied = row["applied_revision"] == rev;
+    // Keys retired below have no active row left; re-asserting them needs no probe.
+    let mut inactive = HashSet::new();
     if delta {
         projection::track_retirements(db)?;
         let retired = req["retired"]
@@ -534,6 +536,8 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
         // Unary + excludes the source-only index from both target probes. A project can
         // have millions of active rows for a single source; both operands are text.
         // Keep the 16-byte probe usable on databases awaiting explicit migration.
+        // One row per statement: a multi-row IN() spills an ephemeral table and a
+        // statement journal to temp files, writing more than it saves.
         if !retired.is_empty() {
             let mut deactivate = db.conn.prepare_cached(
                 "UPDATE lifecycle_evidence SET active=0 WHERE active=1 AND kind=?1 AND target_id=?2 AND +source_id=?3
@@ -541,14 +545,18 @@ pub(super) fn replace(db: &Db<'_>, req: &Value, mode: Replacement) -> WriteResul
                  AND substr(CAST(target_id AS BLOB),-16)=substr(CAST(?2 AS BLOB),-16)",
             )?;
             for key in retired {
-                if deactivate.execute((key[0].as_str(), key[1].as_str(), sid))? != 1 {
+                let (kind, id) = (key[0].as_str(), key[1].as_str());
+                if deactivate.execute((kind, id, sid))? != 1 {
                     return Err(invalid("project evidence differs from its checkpoint"));
+                }
+                if let (Some(kind), Some(id)) = (kind, id) {
+                    inactive.insert((kind, id));
                 }
             }
         }
     }
     let retained = |kind: &str, id: &str| -> WriteResult<bool> {
-        Ok(delta && db.conn.prepare_cached(
+        Ok(delta && !inactive.contains(&(kind, id)) && db.conn.prepare_cached(
             "SELECT 1 FROM lifecycle_evidence WHERE active=1 AND kind=?1 AND target_id=?2 AND +source_id=?3
              AND substr(CAST(target_id AS BLOB),-8)=substr(CAST(?2 AS BLOB),-8)
              AND substr(CAST(target_id AS BLOB),-16)=substr(CAST(?2 AS BLOB),-16)",

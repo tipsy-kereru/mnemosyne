@@ -5,6 +5,12 @@ All notable changes to the Mnemosyne Knowledge Graph project will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- `search:` no longer matches line numbers in entity properties: `line_start`, `line_end`, and the `locator` and `revision` of the first four `evidence` entries. Names, types, file paths, evidence excerpts and other properties are still searched. Inserting code high in a large file therefore no longer rewrites the search index for every declaration below it. Opening the graph from Python or running `graph migrate` rebuilds an older search index once.
+- Large incremental project commits temporarily use a larger SQLite page cache (3 KiB per changed claim, up to 128 MiB), as first imports already did, so a moved block of declarations no longer spills to temporary files.
+
 ## [0.15.1] - 2026-12-16
 
 ### Fixed
