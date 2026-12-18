@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-19
+
+### Fixed
+- `PRAGMA integrity_check` and `quick_check` on SQLite 3.40 (Debian 12, the system Python of macOS runners) no longer report `NULL value in lifecycle_jobs.…` for every job of a v0.16.0 database. That version declared `id_size`, a key column of the `WITHOUT ROWID` table `lifecycle_jobs`, after the value columns, which SQLite 3.40 misreads; 3.41 and later were not affected. New databases declare the key columns first. Run `mnemosyne-native graph migrate --db-path FILE` to rebuild an existing table once: it runs in the migration transaction, is verified row for row and makes no backup copy of the database. A table that has a view or trigger of your own attached is left as it is and keeps working. Do not run a v0.16.0 binary against a database that was upgraded: its jobs cannot be written in the new column order.
+
 ## [0.16.0] - 2026-12-18
 
 ### Added

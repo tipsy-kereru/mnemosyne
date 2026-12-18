@@ -489,11 +489,17 @@ def test_project_job_collision_rolls_back_delta_and_allows_retry(graph, tmp_path
     path.write_bytes(b"def replacement(): pass\n")
     index_path(clone, root, code=True, project_graph=True)
     with closing(sqlite3.connect(clone)) as copy:
-        job = copy.execute("SELECT * FROM lifecycle_jobs WHERE job_id LIKE '%:2'").fetchone()
+        job = copy.execute(
+            "SELECT job_id,request_digest,result,completed_at,id_size FROM lifecycle_jobs"
+            " WHERE job_id LIKE '%:2'"
+        ).fetchone()
 
     for digest, error in [(job[1], "job already exists"), ("different", "job_id reused")]:
         with conn:
-            conn.execute("INSERT INTO lifecycle_jobs VALUES (?,?,?,?,?)", (job[0], digest, *job[2:]))
+            conn.execute(
+                "INSERT INTO lifecycle_jobs(job_id,request_digest,result,completed_at,id_size)"
+                " VALUES (?,?,?,?,?)", (job[0], digest, *job[2:]),
+            )
         with pytest.raises(ValueError, match=error):
             project(graph, root)
         assert tuple(conn.execute("SELECT generation,writing FROM lifecycle_state").fetchone()) == (

@@ -775,6 +775,84 @@ def test_history_rekey_after_project_indexing(graph, tmp_path, edited):
     assert c.execute("SELECT 1 FROM entities WHERE name='updated'").fetchone()
 
 
+V16_JOBS = """CREATE TABLE lifecycle_jobs (
+    job_id TEXT NOT NULL, request_digest TEXT NOT NULL, result TEXT NOT NULL,
+    completed_at TEXT NOT NULL, id_size INTEGER NOT NULL CHECK(id_size=length(job_id)),
+    PRIMARY KEY(id_size,job_id)) WITHOUT ROWID"""
+
+
+def v16_jobs(c):
+    c.execute("DROP TABLE lifecycle_jobs")
+    c.execute(V16_JOBS)
+    c.executemany(
+        "INSERT INTO lifecycle_jobs(job_id,request_digest,result,completed_at,id_size)"
+        " VALUES (?,?,?,?,length(?1))",
+        [(job, f"digest-{job}", "{}", "then") for job in ("a:9", "a:10", "a:2", "z")],
+    )
+    return c.execute(
+        "SELECT job_id,request_digest,result,completed_at,id_size FROM lifecycle_jobs ORDER BY job_id"
+    ).fetchall()
+
+
+def job_columns(c):
+    return [r[0] for r in c.execute("SELECT name FROM pragma_table_info('lifecycle_jobs') ORDER BY cid")]
+
+
+def test_jobs_move_key_columns_first_in_one_transaction(graph):
+    c = graph.conn
+    before = v16_jobs(c)
+    c.commit()
+    assert job_columns(c)[-1] == "id_size"
+    c.set_authorizer(lambda op, name, *args: sqlite3.SQLITE_DENY if (
+        op == sqlite3.SQLITE_DROP_TABLE and name == "lifecycle_jobs_v16"
+    ) else sqlite3.SQLITE_OK)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="authorized"):
+            lifecycle._native.migrate_graph(c)
+    finally:
+        c.set_authorizer(None)
+    assert job_columns(c)[-1] == "id_size"
+    assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='lifecycle_jobs_v16'").fetchone()
+    assert lifecycle._native.migrate_graph(c) is None  # no backup of the whole database
+    assert job_columns(c)[0] == "id_size"
+    assert c.execute(
+        "SELECT job_id,request_digest,result,completed_at,id_size FROM lifecycle_jobs ORDER BY job_id"
+    ).fetchall() == before
+    assert [r[0] for r in c.execute("PRAGMA integrity_check")] == ["ok"]
+    version = c.execute("PRAGMA schema_version").fetchone()[0]
+    lifecycle._native.migrate_graph(c)
+    assert c.execute("PRAGMA schema_version").fetchone()[0] == version
+    source(graph, token(), [entity()])
+    assert graph.get_entity("project").name == "project"
+
+
+def test_jobs_with_dependents_keep_working_in_old_column_order(graph):
+    c = graph.conn
+    before = v16_jobs(c)
+    c.execute("CREATE VIEW user_jobs AS SELECT job_id FROM lifecycle_jobs")
+    c.commit()
+    lifecycle._native.migrate_graph(c)
+    assert job_columns(c)[-1] == "id_size"
+    assert c.execute("SELECT count(*) FROM user_jobs").fetchone()[0] == len(before)
+    source(graph, token(), [entity()])
+    assert graph.get_entity("project").name == "project"
+
+
+@pytest.mark.parametrize("use_native", [True, False])
+def test_without_rowid_tables_declare_key_columns_first(tmp_path, monkeypatch, use_native):
+    # SQLite 3.40 reports NULLs that are not there when a NOT NULL value column
+    # precedes a key column of a WITHOUT ROWID table; the check is version independent.
+    monkeypatch.setattr(lifecycle, "_native", lifecycle._native if use_native else None)
+    with closing(KnowledgeGraph(str(tmp_path / f"{use_native}.db"))) as kg:
+        misplaced = kg.conn.execute(
+            """SELECT name FROM sqlite_master m WHERE type='table' AND sql LIKE '%WITHOUT ROWID%'
+               AND (SELECT max(cid)+1-count(*) FROM pragma_table_info(m.name) WHERE pk>0)!=0"""
+        ).fetchall()
+        assert not misplaced
+        assert kg.conn.execute("SELECT count(*) FROM sqlite_master WHERE name='lifecycle_jobs'").fetchone()[0] == 1
+        assert job_columns(kg.conn)[0] == "id_size"
+
+
 @pytest.mark.parametrize(("temp_store", "scratch"), [
     ("DEFAULT", False), ("DEFAULT", True), ("FILE", False), ("MEMORY", False),
 ])
@@ -824,7 +902,7 @@ def test_history_rekey_preserves_old_writes_and_rolls_back(graph, temp_store, sc
         assert len(backup.execute("SELECT * FROM lifecycle_jobs").fetchone()) == 4
     assert c.execute(rows).fetchall() == before
     assert tuple(c.execute("SELECT * FROM lifecycle_jobs").fetchone()) == (
-        "legacy", "hash", "{}", "then", 6,
+        6, "legacy", "hash", "{}", "then",
     )
     # The rebuilt graph must not grow by another copy of the history payloads.
     page_size = c.execute("PRAGMA page_size").fetchone()[0]

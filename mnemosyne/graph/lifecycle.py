@@ -157,8 +157,8 @@ def init_lifecycle_schema(conn, db_path):
                 scope_id TEXT, change_json TEXT NOT NULL, active INTEGER NOT NULL,
                 generation INTEGER NOT NULL, created_at TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE lifecycle_jobs (
-                job_id TEXT NOT NULL, request_digest TEXT NOT NULL, result TEXT NOT NULL,
-                completed_at TEXT NOT NULL, id_size INTEGER NOT NULL CHECK(id_size=length(job_id)),
+                id_size INTEGER NOT NULL CHECK(id_size=length(job_id)), job_id TEXT NOT NULL,
+                request_digest TEXT NOT NULL, result TEXT NOT NULL, completed_at TEXT NOT NULL,
                 PRIMARY KEY(id_size,job_id)) WITHOUT ROWID""")
             conn.execute("""CREATE TABLE lifecycle_reviews (
                 record_id TEXT NOT NULL, source_id TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -301,8 +301,9 @@ class LifecycleStore:
 
     def _record_job(self, job_id, digest, result, ordered):
         self.conn.execute(
-            "INSERT INTO lifecycle_jobs VALUES (?,?,?,?,length(?1))" if ordered else
-            "INSERT INTO lifecycle_jobs VALUES (?,?,?,?)",
+            "INSERT INTO lifecycle_jobs(job_id,request_digest,result,completed_at,id_size)"
+            " VALUES (?,?,?,?,length(?1))" if ordered else
+            "INSERT INTO lifecycle_jobs(job_id,request_digest,result,completed_at) VALUES (?,?,?,?)",
             (job_id, digest, _json(result), _now()),
         )
 

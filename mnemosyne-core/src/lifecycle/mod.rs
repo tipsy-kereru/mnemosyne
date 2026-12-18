@@ -315,9 +315,11 @@ impl<'db> Db<'db> {
         let response = encode(&result)?;
         if let Some((id, hash, ordered)) = job {
             let sql = if ordered {
-                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?,length(?1)) ON CONFLICT(id_size,job_id) DO NOTHING"
+                "INSERT INTO lifecycle_jobs(job_id,request_digest,result,completed_at,id_size)
+                 VALUES (?,?,?,?,length(?1)) ON CONFLICT(id_size,job_id) DO NOTHING"
             } else {
-                "INSERT INTO lifecycle_jobs VALUES (?,?,?,?) ON CONFLICT(job_id) DO NOTHING"
+                "INSERT INTO lifecycle_jobs(job_id,request_digest,result,completed_at)
+                 VALUES (?,?,?,?) ON CONFLICT(job_id) DO NOTHING"
             };
             if self.exec(sql, (id, &hash, &response, now()))? != 1 {
                 if local && self.prior_job(id, &hash, ordered)?.is_some() {

@@ -1,7 +1,7 @@
 //! Graph migration. Never infer ownership of old rows or open the lifecycle gate.
 use super::*;
 use crate::graph_common::table_exists;
-use rusqlite::OpenFlags;
+use rusqlite::{OpenFlags, OptionalExtension};
 
 pub(super) fn require_graph(conn: &Connection) -> WriteResult<()> {
     let app_id: i64 = conn.query_row("PRAGMA application_id", (), |row| row.get(0))?;
@@ -56,6 +56,61 @@ fn extend_rows(conn: &Connection, table: &str) -> WriteResult<()> {
 // Keep target order for streaming projection; the source tail only locates candidates.
 const EVIDENCE_KEY: &str = "CREATE INDEX lifecycle_evidence_key ON lifecycle_evidence(substr(source_id,-12),revision,kind,target_id)";
 
+const JOBS: &str = include_str!("jobs.sql");
+
+// v0.16.0 declared id_size last, which SQLite 3.40 reports as NULL values.
+const JOBS_ID_LAST: &str = "CREATE TABLE lifecycle_jobs (
+    job_id TEXT NOT NULL, request_digest TEXT NOT NULL, result TEXT NOT NULL,
+    completed_at TEXT NOT NULL, id_size INTEGER NOT NULL CHECK(id_size=length(job_id)),
+    PRIMARY KEY(id_size,job_id)) WITHOUT ROWID";
+
+// Rebuild the table in the caller's transaction, so a failure leaves it untouched.
+// A database with anything else attached to the table keeps working as it is:
+// reads and writes name their columns.
+fn reorder_jobs(db: &Db<'_>) -> WriteResult<()> {
+    let conn = db.conn;
+    let shape: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='lifecycle_jobs'",
+            (),
+            |r| r.get(0),
+        )
+        .optional()?;
+    if !shape.is_some_and(|sql| sql.split_whitespace().eq(JOBS_ID_LAST.split_whitespace())) {
+        return Ok(());
+    }
+    let attached: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name!='lifecycle_jobs'
+            AND instr(lower(sql),'lifecycle_jobs'))
+         OR EXISTS(SELECT 1 FROM sqlite_temp_master WHERE instr(lower(sql),'lifecycle_jobs'))",
+        (),
+        |r| r.get(0),
+    )?;
+    if attached {
+        return Ok(());
+    }
+    let columns = "id_size,job_id,request_digest,result,completed_at";
+    db.batch("ALTER TABLE main.lifecycle_jobs RENAME TO lifecycle_jobs_v16")?;
+    db.batch(JOBS)?;
+    db.batch(&format!(
+        "INSERT INTO main.lifecycle_jobs({columns})
+         SELECT {columns} FROM main.lifecycle_jobs_v16 ORDER BY id_size,job_id"
+    ))?;
+    let same: bool = conn.query_row(
+        &format!(
+            "SELECT (SELECT count(*) FROM main.lifecycle_jobs_v16)=(SELECT count(*) FROM main.lifecycle_jobs)
+             AND NOT EXISTS(SELECT {columns} FROM main.lifecycle_jobs_v16
+                            EXCEPT SELECT {columns} FROM main.lifecycle_jobs)"
+        ),
+        (),
+        |r| r.get(0),
+    )?;
+    if !same {
+        return Err(invalid("incomplete lifecycle jobs migration"));
+    }
+    db.batch("DROP TABLE main.lifecycle_jobs_v16")
+}
+
 // Older indexes include line numbers. The index is derived, so replace it whole.
 fn upgrade_fts(conn: &Connection) -> WriteResult<()> {
     if !conn.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", (), |r| {
@@ -106,6 +161,7 @@ pub(super) fn initialize(conn: &Connection) -> WriteResult<()> {
     conn.execute_batch(include_str!("graph.sql"))?;
     upgrade_fts(conn)?;
     conn.execute_batch(include_str!("init.sql"))?;
+    conn.execute_batch(JOBS)?;
     conn.execute_batch(include_str!("history.sql"))?;
     conn.execute_batch(EVIDENCE_KEY)?;
     conn.execute_batch(include_str!("history_guards.sql"))?;
@@ -126,7 +182,8 @@ fn copy_history(source: &Connection, target: &Connection) -> WriteResult<()> {
         (
             "SELECT job_id,request_digest,result,completed_at FROM main.lifecycle_jobs
              ORDER BY length(job_id),job_id",
-            "INSERT INTO main.lifecycle_jobs VALUES (?,?,?,?,length(?1))",
+            "INSERT INTO main.lifecycle_jobs(job_id,request_digest,result,completed_at,id_size)
+             VALUES (?,?,?,?,length(?1))",
         ),
         (
             "SELECT rowid,source_id,revision,kind,target_id,payload,active
@@ -271,6 +328,7 @@ fn rekey_history(db: &Db<'_>) -> WriteResult<Option<String>> {
     // Reuse the old pages now, rather than leaving both trees' worth of space
     // in the main file and rewriting freelist trunks on subsequent saves.
     db.batch("DROP TABLE main.lifecycle_evidence; DROP TABLE main.lifecycle_jobs;")?;
+    db.batch(JOBS)?;
     db.batch(include_str!("history.sql"))?;
     if !pack_key {
         db.batch(EVIDENCE_KEY)?;
@@ -316,6 +374,7 @@ impl Db<'_> {
                 self.require_current_graph()?;
                 // A history rebuild replaces both evidence indexes itself.
                 let backup = rekey_history(self)?;
+                reorder_jobs(self)?;
                 projection::compact_indexes(self, true)?;
                 upgrade_fts(conn)?;
                 return Ok(backup);
