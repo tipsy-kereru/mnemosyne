@@ -259,6 +259,12 @@ fn rekey_history(db: &Db<'_>) -> WriteResult<Option<String>> {
             job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
             completed_at TEXT NOT NULL) WITHOUT ROWID",
             )
+            // v0.14.0 through v0.15.1 created an ordinary rowid table.
+            || matches(
+                "CREATE TABLE lifecycle_jobs (
+            job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
+            completed_at TEXT NOT NULL)",
+            )
             || matches(
                 "CREATE TABLE lifecycle_evidence (
                 source_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,

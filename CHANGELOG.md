@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-19
+
+### Fixed
+- `mnemosyne-native graph migrate` upgrades databases that v0.14.0 through v0.15.1 created. It skipped them and reported `current`, because their `lifecycle_jobs` is an ordinary table and only the `WITHOUT ROWID` form of an unreleased build was recognised. So the compact history layout of v0.16.0 and the key-column order of v0.16.1 never reached those databases, which kept working in their old layout. Run `mnemosyne-native graph migrate --db-path FILE` again; the history rebuild first writes a verified backup copy beside the database (`FILE.pre-history-….bak`) and prints its path. A migrated database can no longer be written by v0.15.1 or earlier.
+
 ## [0.16.1] - 2026-12-19
 
 ### Fixed

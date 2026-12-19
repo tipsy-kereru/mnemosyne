@@ -838,6 +838,25 @@ def test_jobs_with_dependents_keep_working_in_old_column_order(graph):
     assert graph.get_entity("project").name == "project"
 
 
+def test_history_rekey_accepts_the_jobs_table_of_released_versions(graph):
+    # v0.14.0 through v0.15.1 created lifecycle_jobs as an ordinary rowid table.
+    c = graph.conn
+    legacy_history(c)
+    c.executescript("""
+        DROP TABLE lifecycle_jobs;
+        CREATE TABLE lifecycle_jobs (
+            job_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, result TEXT NOT NULL,
+            completed_at TEXT NOT NULL);
+        INSERT INTO lifecycle_jobs VALUES ('legacy','hash','{}','then');
+    """)
+    assert lifecycle._native.migrate_graph(c)
+    assert job_columns(c)[0] == "id_size"
+    assert tuple(c.execute("SELECT * FROM lifecycle_jobs").fetchone()) == (
+        6, "legacy", "hash", "{}", "then",
+    )
+    assert [r[0] for r in c.execute("PRAGMA integrity_check")] == ["ok"]
+
+
 @pytest.mark.parametrize("use_native", [True, False])
 def test_without_rowid_tables_declare_key_columns_first(tmp_path, monkeypatch, use_native):
     # SQLite 3.40 reports NULLs that are not there when a NOT NULL value column
