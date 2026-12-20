@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-20
+
+### Added
+- Native `ask` and `chat` commands and the `mnemosyne_ask` and `mnemosyne_chat` MCP tools. Graph and long-document retrieval, citation checks and structured answers work without Python or a model.
+- Resume existing chat sessions with their original filters. Each exchange persists both turns together. A host-selected model executable or configured OpenAI-compatible endpoint can generate prose.
+
 ## [0.19.0] - 2026-12-20
 
 ### Added

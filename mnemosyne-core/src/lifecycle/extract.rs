@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 use std::{borrow::Cow, sync::LazyLock};
 
-mod model;
+pub(super) mod model;
 
 pub(super) fn text(content: &str, domain: &str, model: Option<&str>) -> Result<Value> {
     let hint = match domain {

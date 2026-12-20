@@ -5,10 +5,16 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+#[cfg(not(feature = "host-sqlite"))]
+mod answer;
 mod backup;
 mod changes;
 mod code_index;
+#[cfg(not(feature = "host-sqlite"))]
+mod conversation;
 mod document;
+#[cfg(not(feature = "host-sqlite"))]
+mod retrieval;
 #[cfg(feature = "host-sqlite")]
 pub use document::index_documents;
 pub use document::markdown_sections;

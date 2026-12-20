@@ -4,7 +4,21 @@
 
 신뢰하는 로컬 클라이언트에서 `mnemosyne-native mcp serve --db-path FILE`로 실행합니다. 경로를 생략하면 기본 그래프를 사용합니다. 세션당 기존 DB 하나를 열며 생성·이관은 하지 않습니다. 필요하면 `graph init` 또는 `graph migrate`를 먼저 실행하세요. 요청은 UTF-8 JSON-RPC 한 줄당 최대 8 MiB입니다.
 
-`mnemosyne_` 접두사가 붙는 도구는 `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`, `add`, `update`, `extract`, `wiki_status`, `wiki_lint`, `wiki_rebuild`, `wiki_prune`입니다. 생성 시 기본 채널은 `mcp`이며 수정 시 범위와 채널을 유지합니다. requirement, decision, risk, conflict, blocker, release 생성·수정은 `auto_write: true`로 명시적으로 승인하지 않으면 저장하지 않고 `review_pending`을 반환합니다. 로컬 파일 읽기·외부 URL 요청·Wiki 발행이 가능하므로 신뢰하는 클라이언트만 연결하세요. ask와 chat은 아직 Python 서버가 필요합니다.
+`mnemosyne_` 접두사가 붙는 도구는 `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`, `add`, `update`, `extract`, `wiki_status`, `wiki_lint`, `wiki_rebuild`, `wiki_prune`, `ask`, `chat`입니다. 그래프 생성 시 기본 채널은 `mcp`이며 수정 시 범위와 채널을 유지합니다. requirement, decision, risk, conflict, blocker, release 생성·수정은 `auto_write: true`로 명시적으로 승인하지 않으면 저장하지 않고 `review_pending`을 반환합니다. 로컬 파일 읽기·외부 URL 요청·Wiki 발행이 가능하므로 신뢰하는 클라이언트만 연결하세요.
+
+### 자연어 질의와 대화
+
+```sh
+mnemosyne-native ask "parse_config를 누가 호출하나요?" --db-path graph.db --project demo
+mnemosyne-native chat "AuthService는 무엇인가요?" --db-path graph.db
+mnemosyne-native chat "무엇을 호출하나요?" --session-id SESSION_ID --db-path graph.db
+```
+
+`ask`는 읽기 전용입니다. `chat`은 기존 DB에 질문과 답변을 함께 저장하고 `session_id`와 답변의 `turn_id`를 반환합니다. 이어서 대화할 때는 기존 `project`, `scope_id`, `source_channel`을 물려받습니다. 다른 범위를 지정하거나 보관한 세션을 재개하면 거부합니다. 최근 10개 발화를 사용하며 `MNEMOSYNE_CHAT_CONTEXT_TURNS`로 최대 100개까지 지정합니다. 알려진 인증정보 패턴을 가리고 발화당 16 KiB까지 저장합니다. DB를 보호하세요. 범위를 지정하면 범위 정보가 없는 장문 트리는 검색하지 않습니다.
+
+모델이 없거나 실패하면 검색 근거를 직접 보여주며 `degraded: true`를 반환합니다. 자연어 답변을 생성하려면 `ask`, `chat`, `mcp serve`에 `--model-command PATH`를 지정하세요. 신뢰하는 실행 파일이 표준 입력에서 JSON 한 줄 `{system,question,context}`를 읽고 `{"answer":"... [entity:id]"}`를 출력해야 합니다. MCP 도구 인자로 실행 파일을 선택할 수 없습니다. 실제 검색된 개체·관계·발췌문 ID만 출처로 인정합니다.
+
+또는 `MNEMOSYNE_LLM=local`(기본 `http://127.0.0.1:8080/v1`)이나 `MNEMOSYNE_LLM_BASE_URL`을 지정하면 curl로 OpenAI 호환 채팅 API를 호출합니다. 선택 설정은 `MNEMOSYNE_LLM_MODEL`, `MNEMOSYNE_LLM_API_KEY`, `MNEMOSYNE_LLM_MAX_TOKENS`, `MNEMOSYNE_LLM_TIMEOUT`(초)입니다. 질문·검색 근거·최근 대화가 전송되므로 신뢰하는 대상만 지정하세요. 다른 제공자로 자동 전환하거나 리디렉션을 따라가지 않습니다.
 
 ### 독립 수집 및 Wiki
 

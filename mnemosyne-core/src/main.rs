@@ -28,6 +28,24 @@ enum Command {
         #[command(subcommand)]
         action: Mcp,
     },
+    /// Ask a question without writing to the graph.
+    Ask {
+        question: String,
+        #[arg(long)]
+        db_path: Option<PathBuf>,
+        #[command(flatten)]
+        options: QuestionOptions,
+    },
+    /// Save one conversation turn, optionally resuming a session.
+    Chat {
+        message: String,
+        #[arg(long)]
+        db_path: PathBuf,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[command(flatten)]
+        options: QuestionOptions,
+    },
     /// Inspect or publish generated Markdown.
     Wiki {
         #[command(subcommand)]
@@ -76,7 +94,43 @@ enum Mcp {
         /// Existing graph. Defaults to the local Mnemosyne database.
         #[arg(long)]
         db_path: Option<PathBuf>,
+        /// Trusted answer model for ask/chat only, not chosen by MCP clients.
+        #[arg(long)]
+        model_command: Option<PathBuf>,
     },
+}
+
+#[derive(clap::Args, serde::Serialize)]
+struct QuestionOptions {
+    #[arg(long)]
+    scope_id: Option<String>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long)]
+    source_channel: Option<String>,
+    /// Trusted executable accepting a JSON question and evidence on stdin.
+    #[arg(long)]
+    #[serde(skip)]
+    model_command: Option<PathBuf>,
+}
+
+impl QuestionOptions {
+    fn run(
+        self,
+        graph: core::GraphTools,
+        tool: &str,
+        key: &str,
+        input: String,
+        session: Option<String>,
+    ) -> Result<Value> {
+        let mut args = serde_json::to_value(&self)?;
+        args.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        args[key] = input.into();
+        if let Some(id) = session {
+            args["session_id"] = id.into();
+        }
+        graph.with_answer_model(self.model_command).call(tool, args)
+    }
 }
 
 #[derive(Subcommand)]
@@ -435,11 +489,28 @@ fn main() -> ExitCode {
     let is_lifecycle = matches!(command, Command::Lifecycle { .. });
     let result = match command {
         Command::Mcp {
-            action: Mcp::Serve { db_path },
-        } => match mcp::serve(db_path) {
+            action:
+                Mcp::Serve {
+                    db_path,
+                    model_command,
+                },
+        } => match mcp::serve(db_path, model_command) {
             Ok(()) => return ExitCode::SUCCESS,
             Err(err) => Err(err),
         },
+        Command::Ask {
+            question,
+            db_path,
+            options,
+        } => core::GraphTools::read_only(db_path)
+            .and_then(|graph| options.run(graph, "mnemosyne_ask", "question", question, None)),
+        Command::Chat {
+            message,
+            db_path,
+            session_id,
+            options,
+        } => core::GraphTools::open(Some(db_path))
+            .and_then(|graph| options.run(graph, "mnemosyne_chat", "message", message, session_id)),
         Command::Ingest { action } => ingest(action),
         Command::Wiki { action } => wiki(action),
         Command::Project { db_path, action } => core::project(db_path, action),

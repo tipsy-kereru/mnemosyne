@@ -4,7 +4,7 @@ use crate::{graph_common::VISIBLE_ENTITY, query, Result};
 use rusqlite::params_from_iter;
 use std::path::PathBuf;
 
-pub struct GraphTools(Connection);
+pub struct GraphTools(Connection, Option<PathBuf>);
 
 const ENTITY: &str = "SELECT e.id,e.type,e.name,e.properties,e.created_at,e.updated_at,e.version,e.scope_id,e.source_channel FROM entities e WHERE ";
 
@@ -137,7 +137,17 @@ impl GraphTools {
             Some(p) => p,
             None => crate::service::default_db()?,
         };
-        Ok(Self(native::writer(&path)?))
+        Ok(Self(native::writer(&path)?, None))
+    }
+
+    pub fn read_only(path: Option<PathBuf>) -> Result<Self> {
+        Ok(Self(crate::service::reader(path)?, None))
+    }
+
+    /// Only the host may opt into sending questions and evidence to an executable.
+    pub fn with_answer_model(mut self, path: Option<PathBuf>) -> Self {
+        self.1 = path;
+        self
     }
 
     /// Host-only entry point: model executables are never selected by an MCP argument.
@@ -158,6 +168,9 @@ impl GraphTools {
     /// Invoke a tool after validating arguments against its advertised schema.
     pub fn call(&self, tool: &str, args: Value) -> Result<Value> {
         match tool {
+            "mnemosyne_ask" | "mnemosyne_chat" => {
+                return answer::run(&self.0, tool == "mnemosyne_chat", args, self.1.as_deref());
+            }
             "mnemosyne_add" | "mnemosyne_update" | "mnemosyne_extract" => {
                 return self.ingest(&tool["mnemosyne_".len()..], args, None);
             }

@@ -16,16 +16,26 @@ pub(super) fn extract(
     hint: &str,
     chunk: &str,
 ) -> Result<()> {
-    let mut request =
-        serde_json::to_vec(&json!({"domain":domain, "schema_hint":hint, "text":chunk}))?;
+    let response = invoke(
+        Path::new(path),
+        &json!({"domain":domain, "schema_hint":hint, "text":chunk}),
+    )?;
+    merge(graph, std::str::from_utf8(&response)?)
+}
+
+pub(in crate::lifecycle) fn invoke(path: &Path, payload: &Value) -> Result<Vec<u8>> {
+    let mut request = serde_json::to_vec(payload)?;
     request.push(b'\n');
-    let timeout = std::env::var("MNEMOSYNE_LLM_TIMEOUT")
+    run(path, request, timeout())
+}
+
+pub(in crate::lifecycle) fn timeout() -> Duration {
+    let seconds = std::env::var("MNEMOSYNE_LLM_TIMEOUT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(300);
-    let response = run(Path::new(path), request, Duration::from_secs(timeout))?;
-    merge(graph, std::str::from_utf8(&response)?)
+    Duration::from_secs(seconds)
 }
 
 fn run(path: &Path, input: Vec<u8>, timeout: Duration) -> Result<Vec<u8>> {
@@ -40,8 +50,16 @@ fn run(path: &Path, input: Vec<u8>, timeout: Duration) -> Result<Vec<u8>> {
     {
         return Err("model must be an executable .exe file".into());
     }
+    exchange(Command::new(path), input, timeout)
+}
+
+pub(in crate::lifecycle) fn exchange(
+    mut command: Command,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let start = Instant::now();
-    let mut child = Command::new(path)
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -62,11 +80,11 @@ fn run(path: &Path, input: Vec<u8>, timeout: Duration) -> Result<Vec<u8>> {
         })?;
         let mut check = || -> Result<bool> {
             if start.elapsed() >= timeout {
-                return Err("model extraction timed out".into());
+                return Err("model request timed out".into());
             }
             match child.try_wait()? {
                 Some(status) if !status.success() => {
-                    Err(format!("model extraction failed: {status}").into())
+                    Err(format!("model request failed: {status}").into())
                 }
                 Some(_) => Ok(true),
                 None => Ok(false),

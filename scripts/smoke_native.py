@@ -74,6 +74,10 @@ def smoke_mcp(run, exe, root, env):
     status = call('wiki_status', **wiki)
     lint = call('wiki_lint', **wiki)
     plan = call('wiki_prune', **wiki)
+    asked = call('ask', question='Apple', project='orchard')
+    chatted = call('chat', message='Apple', project='orchard', source_channel='mcp')
+    bad_model = call('ask', question='Apple', model_command='not-authorized')
+    missing_session = call('chat', message='Apple', session_id='ghost')
     ping = rpc('ping')
     proc = subprocess.run(command, cwd=root, env=env, input=b'\n'.join(frames) + b'\n',
                           capture_output=True, timeout=20)
@@ -88,10 +92,10 @@ def smoke_mcp(run, exe, root, env):
         'mnemosyne_' + name for name in ('search', 'query', 'list_entities', 'get_entity', 'stats',
                                          'create_entity', 'update_entity', 'create_relation',
                                          'add', 'update', 'extract', 'wiki_rebuild', 'wiki_status',
-                                         'wiki_lint', 'wiki_prune')}
-    for index in (unknown, invalid, forbidden):
+                                         'wiki_lint', 'wiki_prune', 'ask', 'chat')}
+    for index in (unknown, invalid, forbidden, bad_model):
         assert replies[index]['error']['code'] == -32602
-    for index in (duplicate, isolated, moved):
+    for index in (duplicate, isolated, moved, missing_session):
         assert replies[index]['result']['isError']
 
     def body(index):
@@ -113,8 +117,57 @@ def smoke_mcp(run, exe, root, env):
     assert body(scan)['unchanged'] == 1 and body(extracted)['entities_stored'] == 2
     assert body(published)['rebuilt'] and body(status)['entity_pages'] >= 4
     assert not body(lint)['errors'] and not body(plan)['tombstone_paths']
+    assert body(asked)['degraded'] and {c['id'] for c in body(asked)['citations']} & {'a', 'b'}
+    first = body(chatted)
+    assert first['turn_id'] and first['citations']
+    resume = ('chat', 'Apple', '--session-id', first['session_id'], '--db-path', db)
+    run(*resume, '--project', 'other', code=1)
+    run(*resume, '--source-channel', 'cli', code=1)
+    second = run(*resume)
+    assert second['session_id'] == first['session_id'] and second['turn_id'] != first['turn_id']
+    from mnemosyne.query.chat_store import ChatStore
+    with closing(sqlite3.connect(db)) as conn:
+        store = ChatStore(conn)
+        turns = store.list_turns(first['session_id'])
+        assert [t['role'] for t in turns] == ['user', 'assistant'] * 2
+        assert turns[-1]['citations'] == second['citations']
+        assert store.archive_session(first['session_id'])
+    run(*resume, code=1)
     assert run('graph', 'stats', '--db-path', db)['relations'] == 3
-    print('Native MCP passed: protocol recovery, graph, ingestion, Wiki, approval, isolation and history')
+    print('Native MCP passed: graph, ingestion, Wiki, ask/chat, approval, isolation and history')
+
+
+def smoke_conversation(run, root):
+    from mnemosyne.query.chat_store import ChatStore
+
+    db = root / '대화.db'
+    opts = ('--db-path', db)
+    run('graph', 'init', *opts)
+    run('ingest', 'add', '--text', '# Orchard\nTODO: waterplants', *opts)
+    answer = run('ask', 'waterplants', *opts)
+    assert answer['degraded'] and 'waterplants' in answer['answer'] and answer['citations']
+    assert set(answer) == {'plan', 'citations', 'answer', 'degraded'}
+    assert run('ask', 'waterplants', *opts, '--source-channel', 'mcp')['citations'] == []
+    related = run('ask', 'What contains waterplants?', *opts)
+    assert related['plan']['intent'] == 'relation_query' and 'Orchard' in related['answer']
+    assert any(c['type'] == 'relation' for c in related['citations'])
+    run('ask', 'waterplants', *opts, '--source-channel', 'work-slack', code=1)
+    with closing(sqlite3.connect(db)) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='chat_turns'").fetchone()
+        store = ChatStore(conn)
+        sid = store.create_session()
+        store.append_turn(sid, 'user', 'waterplants')
+        store.append_turn(sid, 'assistant', answer['answer'], answer['citations'])
+        result = run('chat', 'waterplants', *opts, '--session-id', sid,
+                     '--model-command', root / 'missing-model')
+        assert result['degraded'] and result['session_id'] == sid
+        assert store.list_turns(sid)[-1]['turn_id'] == result['turn_id']
+        secret = 'ghp_' + 'A' * 36
+        run('chat', secret, *opts, '--session-id', sid)
+        turns = store.list_turns(sid)
+        assert len(turns) == 6 and secret not in str(turns) and '[REDACTED:github-token]' in turns[-2]['content']
+        assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+    print('Native conversation passed: read-only ask, channel filtering, Python resume, fallback, redaction')
 
 
 def smoke_ingest(run, root):
@@ -181,6 +234,7 @@ def smoke(binary, root):
     assert not db.exists()
     smoke_mcp(run, exe, root, env)
     smoke_ingest(run, root)
+    smoke_conversation(run, root)
     smoke_migration(run, root)
     smoke_documents(run, root)
     smoke_code(run, root)

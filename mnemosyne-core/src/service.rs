@@ -15,10 +15,7 @@ pub(crate) fn default_db() -> Result<PathBuf> {
     })
 }
 
-pub(crate) fn read_graph(
-    db_path: Option<PathBuf>,
-    work: impl FnOnce(&Connection) -> Result<Value>,
-) -> Result<Value> {
+pub(crate) fn reader(db_path: Option<PathBuf>) -> Result<Connection> {
     let path = match db_path {
         Some(path) => path,
         None => default_db()?,
@@ -26,7 +23,17 @@ pub(crate) fn read_graph(
     if !path.is_file() {
         return Err(format!("expected an existing graph database: {}", path.display()).into());
     }
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+pub(crate) fn read_graph(
+    db_path: Option<PathBuf>,
+    work: impl FnOnce(&Connection) -> Result<Value>,
+) -> Result<Value> {
+    let mut db = reader(db_path)?;
     // Scope resolution, traversal and stats must see the same commit.
     let tx = db.transaction()?;
     work(&tx)

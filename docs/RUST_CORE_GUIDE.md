@@ -38,7 +38,21 @@ For a same-machine comparison, run `python scripts/bench/sqlite_driver.py` in se
 
 Run `mnemosyne-native mcp serve --db-path FILE` with a trusted local client. Omit the path for the default local graph. The server uses one existing database per session and never creates or migrates it. Use `graph init` or `graph migrate` separately. JSON-RPC requests are newline-delimited UTF-8 (8 MiB per line).
 
-Available `mnemosyne_` tools: `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`, `add`, `update`, `extract`, `wiki_status`, `wiki_lint`, `wiki_rebuild`, `wiki_prune`. Writes default to channel `mcp`. Updates preserve scope and channel. Creating or changing a requirement, decision, risk, conflict, blocker or release returns `review_pending` without writing unless `auto_write: true` is explicitly authorized. This is not an authentication boundary. Only give trusted clients access: they can read local files, fetch public URLs and publish Wiki pages. Use Python for ask and chat.
+Available `mnemosyne_` tools: `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`, `add`, `update`, `extract`, `wiki_status`, `wiki_lint`, `wiki_rebuild`, `wiki_prune`, `ask`, `chat`. Graph writes default to channel `mcp`. Updates preserve scope and channel. Creating or changing a requirement, decision, risk, conflict, blocker or release returns `review_pending` without writing unless `auto_write: true` is explicitly authorized. This is not an authentication boundary. Only give trusted clients access: they can read local files, fetch public URLs and publish Wiki pages.
+
+### Questions and conversations
+
+```sh
+mnemosyne-native ask "Who calls parse_config?" --db-path graph.db --project demo
+mnemosyne-native chat "What is AuthService?" --db-path graph.db
+mnemosyne-native chat "What does it call?" --session-id SESSION_ID --db-path graph.db
+```
+
+`ask` is read-only. `chat` requires an existing DB and saves both turns together, returning `session_id` and the assistant's `turn_id`. Resume inherits the original `project`, `scope_id` and `source_channel`; a mismatch or archived session is rejected. History uses the last 10 turns (`MNEMOSYNE_CHAT_CONTEXT_TURNS`, maximum 100). Known credential formats are masked and each turn is capped at 16 KiB. Protect the DB. Unscoped document trees are excluded when filtering.
+
+Without a model or on model failure, `degraded: true` means the answer is structured retrieval evidence. For prose, pass `--model-command PATH` to `ask`, `chat` or `mcp serve`. The trusted executable receives `{system,question,context}` as a JSON line on stdin and returns `{"answer":"... [entity:id]"}`. The server never accepts executable paths from tool arguments. Only retrieved entity, relation and excerpt IDs can become citations.
+
+Alternatively, set `MNEMOSYNE_LLM=local` (default `http://127.0.0.1:8080/v1`) or `MNEMOSYNE_LLM_BASE_URL` for OpenAI-compatible chat completions via curl. Optional: `MNEMOSYNE_LLM_MODEL`, `MNEMOSYNE_LLM_API_KEY`, `MNEMOSYNE_LLM_MAX_TOKENS`, `MNEMOSYNE_LLM_TIMEOUT` (seconds). Only configure trusted destinations: the model receives the question, selected evidence and recent conversation. No automatic hosted provider or redirect fallback.
 
 ### Native ingestion and Wiki
 

@@ -95,6 +95,8 @@ fn tools() -> Vec<Value> {
         &["properties"],
         true,
     );
+    add("ask", "Ask a natural-language question about visible graph and document evidence. Returns an answer, checked citations and a retrieval plan.", &["question"], &[], true);
+    add("chat", "Persist a conversation turn. Supply session_id to resume with the original scope and channel.", &["message"], &["session_id"], true);
     add("add", "Ingest a local file, directory, public HTTP(S) URL or inline text. Supply target or text, not both.", &[], &["target","text","domain","dry_run","wiki_root"], true);
     add(
         "extract",
@@ -275,9 +277,9 @@ impl Server {
     }
 }
 
-pub fn serve(path: Option<PathBuf>) -> Result<()> {
+pub fn serve(path: Option<PathBuf>, model: Option<PathBuf>) -> Result<()> {
     let mut server = Server {
-        graph: GraphTools::open(path)?,
+        graph: GraphTools::open(path)?.with_answer_model(model),
         tools: tools(),
         phase: Phase::New,
     };
