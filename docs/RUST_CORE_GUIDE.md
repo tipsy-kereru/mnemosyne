@@ -38,7 +38,22 @@ For a same-machine comparison, run `python scripts/bench/sqlite_driver.py` in se
 
 Run `mnemosyne-native mcp serve --db-path FILE` with a trusted local client. Omit the path for the default local graph. The server uses one existing database per session and never creates or migrates it. Use `graph init` or `graph migrate` separately. JSON-RPC requests are newline-delimited UTF-8 (8 MiB per line).
 
-Available `mnemosyne_` tools: `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`. Writes default to channel `mcp`. Updates preserve scope and channel. Creating or changing a requirement, decision, risk, conflict, blocker or release returns `review_pending` without writing unless `auto_write: true` is explicitly authorized. This is not an authentication boundary. Use the Python server for ingestion, Wiki, ask and chat.
+Available `mnemosyne_` tools: `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`, `add`, `update`, `extract`, `wiki_status`, `wiki_lint`, `wiki_rebuild`, `wiki_prune`. Writes default to channel `mcp`. Updates preserve scope and channel. Creating or changing a requirement, decision, risk, conflict, blocker or release returns `review_pending` without writing unless `auto_write: true` is explicitly authorized. This is not an authentication boundary. Only give trusted clients access: they can read local files, fetch public URLs and publish Wiki pages. Use Python for ask and chat.
+
+### Native ingestion and Wiki
+
+```sh
+mnemosyne-native ingest add ./notes --db-path graph.db --wiki-root ./wiki --dry-run
+mnemosyne-native ingest add --text "TODO: review" --db-path graph.db --raw-root ./raw
+mnemosyne-native ingest update ./raw --db-path graph.db --prune
+mnemosyne-native ingest extract ./src --db-path graph.db --domain coding --incremental
+mnemosyne-native wiki rebuild --db-path graph.db --wiki-root ./wiki
+mnemosyne-native wiki doctor --db-path graph.db --wiki-root ./wiki
+```
+
+Use an initialized graph **without lifecycle revisions**. Remove `--dry-run` to commit per file. `update --stats` only compares hashes; `--prune` removes missing cache entries, not old facts. Unscoped long text also gets a searchable summary tree. Public HTTP(S) requires curl and UTF-8; URL snapshots default to `~/mnemosyne/raw`. Inline snapshots require `--raw-root`. Protect snapshots: they are not redacted. Wiki publication requires `--wiki-root` during ingestion; `--wiki-excerpts` includes masked text. If publication fails after commit, retry `wiki rebuild`. `wiki prune` only plans unless `--apply-tombstones` is given.
+
+Extraction uses local rules (`daily`, `legal`, `coding`) and Tree-sitter by default. CLI-only `--model-command PATH` runs a trusted executable per masked chunk, including during previews. It reads one JSON object `{domain,schema_hint,text}` on stdin and returns `{entities:[{id,type,name}],relations:[{source_id,target_id,relation_type}]}` on stdout. `MNEMOSYNE_LLM_TIMEOUT` defaults to 300 seconds. Masking cannot guarantee secrecy.
 
 ## Standalone graph CLI
 

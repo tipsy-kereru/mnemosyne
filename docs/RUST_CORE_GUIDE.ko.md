@@ -4,7 +4,22 @@
 
 신뢰하는 로컬 클라이언트에서 `mnemosyne-native mcp serve --db-path FILE`로 실행합니다. 경로를 생략하면 기본 그래프를 사용합니다. 세션당 기존 DB 하나를 열며 생성·이관은 하지 않습니다. 필요하면 `graph init` 또는 `graph migrate`를 먼저 실행하세요. 요청은 UTF-8 JSON-RPC 한 줄당 최대 8 MiB입니다.
 
-`mnemosyne_` 접두사가 붙는 도구는 `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`입니다. 생성 시 기본 채널은 `mcp`이며 수정 시 범위와 채널을 유지합니다. requirement, decision, risk, conflict, blocker, release 생성·수정은 `auto_write: true`로 명시적으로 승인하지 않으면 저장하지 않고 `review_pending`을 반환합니다. 이 절차가 사용자 인증을 대신하지는 않습니다. 수집·Wiki·자연어 도구는 아직 Python 서버에서만 제공합니다.
+`mnemosyne_` 접두사가 붙는 도구는 `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`, `add`, `update`, `extract`, `wiki_status`, `wiki_lint`, `wiki_rebuild`, `wiki_prune`입니다. 생성 시 기본 채널은 `mcp`이며 수정 시 범위와 채널을 유지합니다. requirement, decision, risk, conflict, blocker, release 생성·수정은 `auto_write: true`로 명시적으로 승인하지 않으면 저장하지 않고 `review_pending`을 반환합니다. 로컬 파일 읽기·외부 URL 요청·Wiki 발행이 가능하므로 신뢰하는 클라이언트만 연결하세요. ask와 chat은 아직 Python 서버가 필요합니다.
+
+### 독립 수집 및 Wiki
+
+```sh
+mnemosyne-native ingest add ./notes --db-path graph.db --wiki-root ./wiki --dry-run
+mnemosyne-native ingest add --text "TODO: 검토" --db-path graph.db --raw-root ./raw
+mnemosyne-native ingest update ./raw --db-path graph.db --prune
+mnemosyne-native ingest extract ./src --db-path graph.db --domain coding --incremental
+mnemosyne-native wiki rebuild --db-path graph.db --wiki-root ./wiki
+mnemosyne-native wiki doctor --db-path graph.db --wiki-root ./wiki
+```
+
+**생명주기 이력이 없는 초기화된 DB**를 사용하세요. `--dry-run`을 빼면 파일마다 커밋합니다. `update --stats`는 해시만 비교하며 `--prune`은 사라진 파일의 캐시만 지웁니다. 범위가 없는 장문에는 검색 가능한 요약 트리도 만듭니다. 공개 HTTP(S) 수집에는 curl과 UTF-8 본문이 필요합니다. URL 원본은 기본 `~/mnemosyne/raw`에, 인라인 원본은 `--raw-root` 지정 시에만 저장합니다. 원본에는 마스킹을 적용하지 않습니다. 수집 중 Wiki 발행은 `--wiki-root` 지정 시에만 수행하며 `--wiki-excerpts`로 마스킹한 발췌문을 포함합니다. 커밋 후 발행 실패 시 `wiki rebuild`로 재시도하세요. `wiki prune`은 `--apply-tombstones` 없이는 계획만 출력합니다.
+
+기본 추출은 로컬 규칙(`daily`, `legal`, `coding`)과 Tree-sitter를 사용합니다. CLI 전용 `--model-command PATH`는 미리보기에서도 마스킹한 조각마다 신뢰하는 실행 파일을 호출합니다. 표준 입력으로 JSON `{domain,schema_hint,text}`를 받고 표준 출력으로 `{entities:[{id,type,name}],relations:[{source_id,target_id,relation_type}]}`를 반환해야 합니다. `MNEMOSYNE_LLM_TIMEOUT` 기본값은 300초입니다. 마스킹만으로 모든 비밀이 제거되지는 않습니다.
 
 ## 개요
 

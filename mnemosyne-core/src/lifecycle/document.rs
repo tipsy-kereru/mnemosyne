@@ -112,7 +112,7 @@ pub fn markdown_sections(text: &str) -> Vec<(String, &str, usize, usize, usize, 
         .collect()
 }
 
-fn check_header(text: &str, scope: Option<&str>, channel: &str) -> WriteResult<()> {
+pub(super) fn check_header(text: &str, scope: Option<&str>, channel: &str) -> WriteResult<()> {
     let mut lines = text.lines();
     if lines.next().map(str::trim) == Some("---") {
         for line in lines.take_while(|s| s.trim() != "---") {

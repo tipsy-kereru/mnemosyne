@@ -62,6 +62,18 @@ def smoke_mcp(run, exe, root, env):
     ranked = call('search', term='Apple', source_channel='mcp', limit=1)
     listed = call('list_entities', type='task', scope_id=scope)
     after = call('stats')
+    note = root / 'mcp-note.md'
+    note.write_text('# 과수원\n- [ ] 물주기\n', encoding='utf-8')
+    wiki = dict(wiki_root=str(root / 'mcp-wiki'))
+    preview = call('add', text='Preview', dry_run=True)
+    forbidden = call('add', text='unsafe', model_command='not-authorized')
+    added = call('add', target=str(note), project='orchard')
+    scan = call('update', path=str(note), project='orchard')
+    extracted = call('extract', source=str(note), domain='coding')
+    published = call('wiki_rebuild', **wiki)
+    status = call('wiki_status', **wiki)
+    lint = call('wiki_lint', **wiki)
+    plan = call('wiki_prune', **wiki)
     ping = rpc('ping')
     proc = subprocess.run(command, cwd=root, env=env, input=b'\n'.join(frames) + b'\n',
                           capture_output=True, timeout=20)
@@ -74,8 +86,10 @@ def smoke_mcp(run, exe, root, env):
     assert replies[ping]['result'] == {}
     assert {t['name'] for t in replies[catalog]['result']['tools']} == {
         'mnemosyne_' + name for name in ('search', 'query', 'list_entities', 'get_entity', 'stats',
-                                         'create_entity', 'update_entity', 'create_relation')}
-    for index in (unknown, invalid):
+                                         'create_entity', 'update_entity', 'create_relation',
+                                         'add', 'update', 'extract', 'wiki_rebuild', 'wiki_status',
+                                         'wiki_lint', 'wiki_prune')}
+    for index in (unknown, invalid, forbidden):
         assert replies[index]['error']['code'] == -32602
     for index in (duplicate, isolated, moved):
         assert replies[index]['result']['isError']
@@ -95,8 +109,47 @@ def smoke_mcp(run, exe, root, env):
     assert body(ranked)['truncated'] and body(ranked)['count'] == 1
     assert [e['id'] for e in body(listed)['entities']] == ['a']
     assert body(after)['entities'] == 2 and body(after)['relations'] == 1
-    assert run('graph', 'stats', '--db-path', db)['relations'] == 1
-    print('Native MCP passed: protocol recovery, graph tools, approval, isolation and history')
+    assert body(preview)['dry_run'] and body(added)['relations_added'] == 1
+    assert body(scan)['unchanged'] == 1 and body(extracted)['entities_stored'] == 2
+    assert body(published)['rebuilt'] and body(status)['entity_pages'] >= 4
+    assert not body(lint)['errors'] and not body(plan)['tombstone_paths']
+    assert run('graph', 'stats', '--db-path', db)['relations'] == 3
+    print('Native MCP passed: protocol recovery, graph, ingestion, Wiki, approval, isolation and history')
+
+
+def smoke_ingest(run, root):
+    db = root / 'ingest.db'
+    raw, wiki = root / 'raw', root / 'pages'
+    run('graph', 'init', '--db-path', db)
+    opts = ('--db-path', db)
+    add = ('ingest', 'add', *opts, '--text', '# 과수원\n- [ ] 물주기', '--raw-root', raw, '--wiki-root', wiki)
+    assert run(*add, '--dry-run')['relations_added'] == 1
+    assert not raw.exists() and not wiki.exists() and not run('graph', 'stats', *opts)['entities']
+    run('ingest', 'add', *opts, '--text', '---\nsource_channel: work-slack\n---\nsecret', code=1)
+    run('ingest', 'add', *opts, 'http://127.0.0.1/', code=1)
+    saved = run(*add)
+    note = Path(saved['raw_path'])
+    assert note.is_file() and saved['wiki']['rebuilt']
+    assert run('wiki', 'doctor', *opts, '--wiki-root', wiki)['ok']
+    update = ('ingest', 'update', raw, *opts)
+    assert run(*update)['unchanged'] == 1
+    note.write_text('# 변경\n- [ ] 기록하기', encoding='utf-8')
+    assert run(*update, '--stats')['changed'] == run(*update)['changed'] == 1
+    assert run(*update)['unchanged'] == 1
+    note.unlink()
+    assert run(*update, '--prune')['pruned'] == 1
+    code = root / 'orchard.rs'
+    code.write_text('fn water() {}\nfn tend() { water(); }', encoding='utf-8')
+    extract = ('ingest', 'extract', code, *opts, '--incremental', '--domain', 'coding')
+    assert run(*extract)['relations_stored'] >= 3
+    assert run(*extract)['files_skipped'] == 1
+    book = root / 'book.md'
+    book.write_text('# Orchard\n' + 'apple ' * 7802 + 'lastword', encoding='utf-8')
+    assert run('ingest', 'add', book, *opts)['long_document']
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM tree_node_fts WHERE tree_node_fts MATCH 'lastword'").fetchone()[0]
+        assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+    print('Native ingestion passed: dry run, isolation, update, prune, code, long documents and Wiki')
 
 
 def smoke(binary, root):
@@ -127,6 +180,7 @@ def smoke(binary, root):
     graph('stats', code=1)
     assert not db.exists()
     smoke_mcp(run, exe, root, env)
+    smoke_ingest(run, root)
     smoke_migration(run, root)
     smoke_documents(run, root)
     smoke_code(run, root)
@@ -434,6 +488,8 @@ def smoke_documents(run, root):
         assert state() == before and not kg.query('entity:document')['count']
 
         assert index(*scan) == initial
+        run('ingest', 'add', note, '--db-path', db, code=1)
+        run('ingest', 'extract', note, '--db-path', db, code=1)
         assert run('graph', 'query', 'entity:document', '--global', '--db-path', db)['count'] == 3
         assert kg.query('relation:contains')['count'] == 4
         assert search('꼬리표식') and search('silverleaf') and not search('ignored')

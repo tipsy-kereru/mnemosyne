@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-20
+
+### Added
+- Native `ingest add`, `update` and database-backed `extract`: local files, inline text, public URLs via curl, incremental tracking, searchable document trees, offline extraction and an optional JSON model executable.
+- Native `wiki status|doctor|lint|rebuild|prune` and seven new stdio MCP tools. Wiki publication during ingestion is opt-in. Pruning never deletes graph knowledge or manual notes.
+
 ## [0.18.0] - 2026-12-20
 
 ### Added

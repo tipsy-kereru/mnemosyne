@@ -52,7 +52,7 @@ fn list(db: &Db, args: &Value, limit: usize) -> Result<Value> {
     Ok(result)
 }
 
-fn requires_review(kind: &str) -> bool {
+pub(super) fn requires_review(kind: &str) -> bool {
     matches!(
         kind,
         "requirement" | "decision" | "risk" | "conflict" | "blocker" | "release"
@@ -140,8 +140,35 @@ impl GraphTools {
         Ok(Self(native::writer(&path)?))
     }
 
+    /// Host-only entry point: model executables are never selected by an MCP argument.
+    pub fn ingest(&self, action: &str, args: Value, model: Option<&str>) -> Result<Value> {
+        ingest::run(&Db::new(&self.0), action, args, model)
+    }
+
+    pub fn wiki(&self, action: &str, args: &Value) -> Result<Value> {
+        let db = Db::new(&self.0);
+        if action == "doctor" {
+            let status = pages::run(&db, "status", args)?;
+            let lint = pages::run(&db, "lint", args)?;
+            return Ok(json!({"ok":lint["ok"],"status":status,"lint":lint}));
+        }
+        pages::run(&db, action, args)
+    }
+
     /// Invoke a tool after validating arguments against its advertised schema.
     pub fn call(&self, tool: &str, args: Value) -> Result<Value> {
+        match tool {
+            "mnemosyne_add" | "mnemosyne_update" | "mnemosyne_extract" => {
+                return self.ingest(&tool["mnemosyne_".len()..], args, None);
+            }
+            "mnemosyne_wiki_status"
+            | "mnemosyne_wiki_lint"
+            | "mnemosyne_wiki_rebuild"
+            | "mnemosyne_wiki_prune" => {
+                return self.wiki(&tool["mnemosyne_wiki_".len()..], &args);
+            }
+            _ => {}
+        }
         if matches!(
             tool,
             "mnemosyne_create_entity" | "mnemosyne_update_entity" | "mnemosyne_create_relation"

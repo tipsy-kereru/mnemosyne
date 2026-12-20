@@ -12,10 +12,20 @@ mod document;
 #[cfg(feature = "host-sqlite")]
 pub use document::index_documents;
 pub use document::markdown_sections;
+#[cfg(not(feature = "host-sqlite"))]
+mod extract;
 mod file_changes;
 mod graph_write;
+#[cfg(not(feature = "host-sqlite"))]
+mod ingest;
+#[cfg(not(feature = "host-sqlite"))]
+mod inputs;
+#[cfg(not(feature = "host-sqlite"))]
+mod longdoc;
 mod migration;
 mod numbers;
+#[cfg(not(feature = "host-sqlite"))]
+mod pages;
 use numbers::normalize_numbers;
 mod project_index;
 mod projection;

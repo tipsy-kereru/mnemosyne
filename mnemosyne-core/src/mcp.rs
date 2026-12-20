@@ -26,6 +26,10 @@ fn tools() -> Vec<Value> {
                     json!({"type":"integer", "minimum":1, "default":if name=="search" {50} else {100}})
                 }
                 "properties" => json!({"type":"object"}),
+                "domain" => json!({"type":"string","enum":["coding","daily","legal"]}),
+                "dry_run" | "prune" | "incremental" | "apply_tombstones" => {
+                    json!({"type":"boolean","default":false})
+                }
                 "auto_write" => {
                     json!({"type":"boolean", "default":false,"description":"Only set true with explicit approval for a curated record."})
                 }
@@ -91,6 +95,56 @@ fn tools() -> Vec<Value> {
         &["properties"],
         true,
     );
+    add("add", "Ingest a local file, directory, public HTTP(S) URL or inline text. Supply target or text, not both.", &[], &["target","text","domain","dry_run","wiki_root"], true);
+    add(
+        "extract",
+        "Extract local entities and relations without invoking an external model.",
+        &["source"],
+        &["domain", "incremental"],
+        true,
+    );
+    add(
+        "update",
+        "Scan changed files. Prune removes stale cache entries only.",
+        &[],
+        &[
+            "path",
+            "domain",
+            "raw_root",
+            "wiki_root",
+            "prune",
+            "dry_run",
+        ],
+        true,
+    );
+    add(
+        "wiki_status",
+        "Inspect local Wiki health.",
+        &[],
+        &["wiki_root"],
+        false,
+    );
+    add(
+        "wiki_lint",
+        "Check links, metadata and graph drift.",
+        &[],
+        &["wiki_root"],
+        false,
+    );
+    add(
+        "wiki_rebuild",
+        "Rebuild generated Wiki sections without replacing manual notes.",
+        &[],
+        &["wiki_root", "dry_run"],
+        false,
+    );
+    add(
+        "wiki_prune",
+        "Plan stale pages or record tombstones without deleting graph rows or pages.",
+        &[],
+        &["wiki_root", "apply_tombstones"],
+        false,
+    );
     tools
 }
 
@@ -111,7 +165,11 @@ fn validate(schema: &Value, args: &Value) -> Result<()> {
             Some("boolean") => value.is_boolean(),
             _ => false,
         };
-        if !valid {
+        if !valid
+            || schema["properties"][key]["enum"]
+                .as_array()
+                .is_some_and(|choices| !choices.contains(value))
+        {
             return Err(format!("invalid argument: {key}").into());
         }
     }

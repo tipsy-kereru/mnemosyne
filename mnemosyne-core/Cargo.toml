@@ -1,6 +1,6 @@
 [package]
 name = "mnemosyne-core"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2021"
 
 [lib]
@@ -39,7 +39,8 @@ indexmap = { version = "2", features = ["serde"] }
 tempfile = "3.8"
 rusqlite = { version = "0.31", features = ["backup", "limits", "functions"] }
 sha2 = "0.10"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+sha1_smol = "1"
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "1.0"
 petgraph = "0.6"

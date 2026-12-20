@@ -26,6 +26,7 @@ pub(super) fn writer(path: &Path) -> Result<Connection> {
 #[cfg_attr(feature = "cli", derive(clap::Subcommand))]
 pub enum Ingest {
     /// Print code declarations as JSON, without writing a database.
+    #[cfg_attr(feature = "cli", command(skip))]
     Extract {
         path: PathBuf,
         #[cfg_attr(feature = "cli", arg(long))]

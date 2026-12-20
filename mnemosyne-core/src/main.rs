@@ -28,7 +28,12 @@ enum Command {
         #[command(subcommand)]
         action: Mcp,
     },
-    /// Index local files without a model or network connection.
+    /// Inspect or publish generated Markdown.
+    Wiki {
+        #[command(subcommand)]
+        action: Wiki,
+    },
+    /// Ingest sources, extract knowledge, or index local files.
     Ingest {
         #[command(subcommand)]
         action: IngestCommand,
@@ -141,8 +146,135 @@ enum Lifecycle {
     },
 }
 
+#[derive(clap::Args, serde::Serialize)]
+struct Options {
+    #[arg(long,default_value="daily",value_parser=["daily","coding","legal"])]
+    domain: String,
+    #[arg(long)]
+    scope_id: Option<String>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long, default_value = "cli")]
+    source_channel: String,
+    #[arg(long)]
+    exclude: Vec<PathBuf>,
+    #[arg(long)]
+    dry_run: bool,
+    /// Trusted executable receiving JSON on stdin. Never selected by MCP.
+    #[arg(long)]
+    #[serde(skip)]
+    model_command: Option<String>,
+}
+
+#[derive(clap::Args, serde::Serialize)]
+struct Publish {
+    #[arg(long)]
+    raw_root: Option<PathBuf>,
+    #[arg(long)]
+    wiki_root: Option<PathBuf>,
+    #[arg(long, requires = "wiki_root")]
+    wiki_excerpts: bool,
+    #[arg(long, conflicts_with = "wiki_root")]
+    no_wiki: bool,
+}
+
+#[derive(clap::Args, serde::Serialize)]
+struct WikiOptions {
+    #[arg(long)]
+    db_path: PathBuf,
+    #[arg(long)]
+    wiki_root: Option<PathBuf>,
+    #[arg(long, default_value_t = 10)]
+    lock_timeout: u64,
+    #[arg(long,default_value="json",value_parser=["json"])]
+    format: String,
+}
+
+#[derive(Subcommand)]
+enum Wiki {
+    Status(WikiOptions),
+    Doctor(WikiOptions),
+    Lint {
+        #[command(flatten)]
+        options: WikiOptions,
+        #[arg(long)]
+        strict: bool,
+    },
+    Rebuild {
+        #[command(flatten)]
+        options: WikiOptions,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Prune {
+        #[command(flatten)]
+        options: WikiOptions,
+        #[arg(long)]
+        apply_tombstones: bool,
+    },
+}
+
+fn wiki(action: Wiki) -> Result<Value> {
+    let (name, options, flag) = match action {
+        Wiki::Status(o) => ("status", o, None),
+        Wiki::Doctor(o) => ("doctor", o, None),
+        Wiki::Lint { options, strict } => ("lint", options, Some(("strict", strict))),
+        Wiki::Rebuild { options, dry_run } => ("rebuild", options, Some(("dry_run", dry_run))),
+        Wiki::Prune {
+            options,
+            apply_tombstones,
+        } => (
+            "prune",
+            options,
+            Some(("apply_tombstones", apply_tombstones)),
+        ),
+    };
+    let mut args = serde_json::to_value(&options)?;
+    if let Some((key, value)) = flag {
+        args[key] = value.into();
+    }
+    core::GraphTools::open(Some(options.db_path))?.wiki(name, &args)
+}
+
 #[derive(Subcommand)]
 enum IngestCommand {
+    /// Ingest a file, directory, URL or inline text.
+    Add {
+        #[arg(long)]
+        db_path: PathBuf,
+        #[arg(required_unless_present = "text", conflicts_with = "text")]
+        target: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        text: Option<String>,
+        #[command(flatten)]
+        options: Options,
+        #[command(flatten)]
+        publish: Publish,
+    },
+    /// Scan new or changed files, optionally pruning missing cache keys.
+    Update {
+        #[arg(long)]
+        db_path: PathBuf,
+        path: Option<PathBuf>,
+        #[arg(long)]
+        prune: bool,
+        #[arg(long)]
+        stats: bool,
+        #[command(flatten)]
+        options: Options,
+        #[command(flatten)]
+        publish: Publish,
+    },
+    /// Without --db-path, print code declarations only.
+    Extract {
+        path: PathBuf,
+        #[arg(long)]
+        db_path: Option<PathBuf>,
+        #[arg(long, requires = "db_path")]
+        incremental: bool,
+        #[command(flatten)]
+        options: Options,
+    },
     /// Watch a registered code project and emit one JSON line per batch.
     Watch(Watch),
     #[command(flatten)]
@@ -150,7 +282,66 @@ enum IngestCommand {
 }
 
 fn ingest(action: IngestCommand) -> Result<Value> {
+    let run = |action: &str, path: PathBuf, options: Options, mut args: Value| {
+        args.as_object_mut()
+            .unwrap()
+            .append(serde_json::to_value(&options)?.as_object_mut().unwrap());
+        core::GraphTools::open(Some(path))?.ingest(action, args, options.model_command.as_deref())
+    };
     match action {
+        IngestCommand::Add {
+            db_path,
+            target,
+            text,
+            options,
+            publish,
+        } => {
+            let mut args = serde_json::to_value(publish)?;
+            args["target"] = target.into();
+            args["text"] = text.into();
+            run("add", db_path, options, args)
+        }
+        IngestCommand::Update {
+            db_path,
+            path,
+            prune,
+            stats,
+            options,
+            publish,
+        } => {
+            let mut args = serde_json::to_value(publish)?;
+            args["path"] = serde_json::to_value(path)?;
+            args["prune"] = prune.into();
+            args["stats"] = stats.into();
+            run("update", db_path, options, args)
+        }
+        IngestCommand::Extract {
+            path,
+            db_path: Some(db),
+            incremental,
+            options,
+        } => run(
+            "extract",
+            db,
+            options,
+            serde_json::json!({"source":path,"incremental":incremental}),
+        ),
+        IngestCommand::Extract {
+            path,
+            db_path: None,
+            options,
+            ..
+        } => {
+            if options.model_command.is_some() || options.project.is_some() || options.dry_run {
+                return Err("graph extraction requires --db-path".into());
+            }
+            core::ingest(Ingest::Extract {
+                path,
+                scope_id: options.scope_id,
+                source_channel: options.source_channel,
+                exclude: options.exclude,
+            })
+        }
         IngestCommand::Once(action) => core::ingest(action),
         IngestCommand::Watch(options) => {
             let mut out = io::stdout().lock();
@@ -228,13 +419,15 @@ fn print_result(value: Value) -> Result<ExitCode> {
     serde_json::to_writer_pretty(&mut out, &value)?;
     writeln!(out)?;
     out.flush()?;
-    Ok(if value.get("wiki_error").is_some() {
-        ExitCode::FAILURE
-    } else if value["error"] == "slack_isolated" {
-        ExitCode::from(2)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(
+        if value.get("wiki_error").is_some() || value["ok"] == false {
+            ExitCode::FAILURE
+        } else if value["error"] == "slack_isolated" {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
 fn main() -> ExitCode {
@@ -248,6 +441,7 @@ fn main() -> ExitCode {
             Err(err) => Err(err),
         },
         Command::Ingest { action } => ingest(action),
+        Command::Wiki { action } => wiki(action),
         Command::Project { db_path, action } => core::project(db_path, action),
         Command::Scope { db_path, action } => core::scope(db_path, action),
         Command::Lifecycle { action } => lifecycle(action),
