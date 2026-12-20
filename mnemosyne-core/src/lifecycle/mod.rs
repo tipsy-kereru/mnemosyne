@@ -26,6 +26,8 @@ mod registry;
 pub(crate) mod registry_cli;
 mod source;
 mod storage;
+#[cfg(not(feature = "host-sqlite"))]
+pub(crate) mod tools;
 mod watch;
 mod watch_events;
 mod wiki;

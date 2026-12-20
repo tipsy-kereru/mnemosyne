@@ -179,8 +179,21 @@ fn results(kind: &str, rows: Vec<Value>) -> Value {
 }
 
 pub fn execute(db: &Connection, text: &str, project: Option<String>, auto: bool) -> Result<Value> {
+    execute_filtered(db, text, project, auto, Filters::default())
+}
+
+pub(crate) fn execute_filtered(
+    db: &Connection,
+    text: &str,
+    project: Option<String>,
+    auto: bool,
+    mut filters: Filters,
+) -> Result<Value> {
     let mut parts = text.split('@');
     let base = parts.next().unwrap().trim();
+    if base.starts_with("scope:") && (filters.scopes.is_some() || filters.channel.is_some()) {
+        return Err("scope trees do not accept entity filters".into());
+    }
     let mut modifiers = HashMap::new();
     let mut siblings = false;
     for part in parts.map(str::trim) {
@@ -207,12 +220,14 @@ pub fn execute(db: &Connection, text: &str, project: Option<String>, auto: bool)
     if let Some(name) = project {
         modifiers.entry("project".into()).or_insert(name);
     }
-    let mut filters = Filters {
-        channel: modifiers.remove("channel"),
-        after: modifiers.remove("after"),
-        before: modifiers.remove("before"),
-        scopes: None,
-    };
+    if let Some(channel) = modifiers.remove("channel") {
+        if filters.channel.as_ref().is_some_and(|c| *c != channel) {
+            return Err("conflicting source_channel and @channel".into());
+        }
+        filters.channel = Some(channel);
+    }
+    filters.after = modifiers.remove("after");
+    filters.before = modifiers.remove("before");
     for kind in ["session", "project", "topic"] {
         if let Some(name) = modifiers.get(kind) {
             let visible = visible_scopes(db, scope_id(db, name, Some(kind))?, siblings)?;
@@ -314,6 +329,32 @@ pub fn execute(db: &Connection, text: &str, project: Option<String>, auto: bool)
             _ => return Ok(json!({"error":"Unknown query format"})),
         };
     format_rows(data, arg.trim())
+}
+
+pub(crate) fn tool_filters(db: &Connection, args: &Value) -> Result<Filters> {
+    let mut filters = Filters {
+        channel: args["source_channel"].as_str().map(str::to_owned),
+        ..Filters::default()
+    };
+    if let Some(name) = args["project"].as_str() {
+        filters.scopes = Some(visible_scopes(
+            db,
+            scope_id(db, name, Some("project"))?,
+            false,
+        )?);
+    }
+    if let Some(id) = args["scope_id"].as_str() {
+        let exact = Some(id.to_owned());
+        match &mut filters.scopes {
+            Some(scopes) => scopes.retain(|scope| scope == &exact),
+            None => filters.scopes = Some(vec![exact]),
+        }
+    }
+    Ok(filters)
+}
+
+pub(crate) fn search_term(db: &Connection, term: &str, filters: &Filters) -> Result<Value> {
+    format_rows(search(db, term, filters)?, term)
 }
 
 fn format_rows(data: Output, term: &str) -> Result<Value> {

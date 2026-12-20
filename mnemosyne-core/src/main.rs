@@ -1,4 +1,5 @@
 //! Standalone local graph operations. This target does not link the Python extension.
+mod mcp;
 use clap::{Parser, Subcommand};
 use mnemosyne_core::{self as core, Ingest, Project, Result, Scope, Watch};
 use serde_json::Value;
@@ -22,6 +23,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve local graph tools over MCP.
+    Mcp {
+        #[command(subcommand)]
+        action: Mcp,
+    },
     /// Index local files without a model or network connection.
     Ingest {
         #[command(subcommand)]
@@ -55,6 +61,16 @@ enum Command {
         db_path: Option<PathBuf>,
         #[command(subcommand)]
         action: Graph,
+    },
+}
+
+#[derive(Subcommand)]
+enum Mcp {
+    /// Exchange newline-delimited JSON-RPC on stdin and stdout.
+    Serve {
+        /// Existing graph. Defaults to the local Mnemosyne database.
+        #[arg(long)]
+        db_path: Option<PathBuf>,
     },
 }
 
@@ -225,6 +241,12 @@ fn main() -> ExitCode {
     let command = Cli::parse().command;
     let is_lifecycle = matches!(command, Command::Lifecycle { .. });
     let result = match command {
+        Command::Mcp {
+            action: Mcp::Serve { db_path },
+        } => match mcp::serve(db_path) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(err) => Err(err),
+        },
         Command::Ingest { action } => ingest(action),
         Command::Project { db_path, action } => core::project(db_path, action),
         Command::Scope { db_path, action } => core::scope(db_path, action),

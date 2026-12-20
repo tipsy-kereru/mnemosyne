@@ -34,6 +34,12 @@ Run `python scripts/bench/projection.py` in separate processes for each native S
 
 For a same-machine comparison, run `python scripts/bench/sqlite_driver.py` in separate processes with each wheel installed. It reports microseconds for a single update (averaged over ten writes), replacement of 100 entities and 99 relations, and duplicate job replay. Three warm-ups precede 20 samples per case, on disposable WAL and in-memory databases. Compare the `driver` and `sqlite` fields before interpreting results.
 
+## Native MCP server
+
+Run `mnemosyne-native mcp serve --db-path FILE` with a trusted local client. Omit the path for the default local graph. The server uses one existing database per session and never creates or migrates it. Use `graph init` or `graph migrate` separately. JSON-RPC requests are newline-delimited UTF-8 (8 MiB per line).
+
+Available `mnemosyne_` tools: `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`. Writes default to channel `mcp`. Updates preserve scope and channel. Creating or changing a requirement, decision, risk, conflict, blocker or release returns `review_pending` without writing unless `auto_write: true` is explicitly authorized. This is not an authentication boundary. Use the Python server for ingestion, Wiki, ask and chat.
+
 ## Standalone graph CLI
 
 `mnemosyne-native` uses bundled SQLite, not Python or the extension wheel. Build from the repository root with a stable Rust toolchain and a C compiler:

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-20
+
+### Added
+- `mnemosyne-native mcp serve [--db-path FILE]` serves eight graph tools over stdio without Python. It opens an existing graph, never initializes or migrates it. Curated creates and updates require explicit approval. Keep using the Python server for ingestion, Wiki and natural-language tools.
+
 ## [0.17.0] - 2026-12-20
 
 ### Changed

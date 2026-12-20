@@ -4,7 +4,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{env, path::PathBuf};
 
-fn default_db() -> Result<PathBuf> {
+pub(crate) fn default_db() -> Result<PathBuf> {
     let home = env::home_dir().ok_or("no home directory; specify --db-path")?;
     let current = home.join("mnemosyne/graph/knowledge.db");
     let legacy = home.join("agent-memory/mnemosyne/graph/knowledge.db");

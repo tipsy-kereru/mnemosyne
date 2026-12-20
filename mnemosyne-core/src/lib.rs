@@ -19,6 +19,7 @@ use service::read_graph;
 pub use lifecycle::{
     native::{apply, backup, ingest, init, migrate, parse_request, rebuild, status, write, Ingest},
     registry_cli::{project, scope, Project, Scope},
+    tools::GraphTools,
     ScanOptions, Watch,
 };
 #[cfg(not(feature = "host-sqlite"))]

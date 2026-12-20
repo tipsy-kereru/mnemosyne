@@ -17,6 +17,88 @@ from time import perf_counter_ns
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
+def smoke_mcp(run, exe, root, env):
+    db = root / 'mcp 테스트.db'
+    command = [exe, 'mcp', 'serve', '--db-path', db]
+    missing = subprocess.run(command, cwd=root, env=env, input=b'', capture_output=True, timeout=10)
+    assert missing.returncode and not db.exists()
+    run('graph', 'init', '--db-path', db)
+    scope = run('scope', 'create', 'project', 'orchard', '--db-path', db)['id']
+    frames = [b'{', b' ' * (8 * 1024 * 1024 + 1)]
+    ids = []
+
+    def rpc(method, params=None, notify=False):
+        msg = dict(jsonrpc='2.0', method=method, params=params or {})
+        if not notify:
+            msg['id'] = str(len(ids))
+            ids.append(msg['id'])
+        frames.append(json.dumps(msg).encode())
+        return len(ids) - 1
+
+    def call(tool, **args):
+        return rpc('tools/call', dict(name='mnemosyne_' + tool, arguments=args))
+
+    early = rpc('tools/list')
+    init = rpc('initialize', dict(protocolVersion='2024-11-05', capabilities={},
+                                  clientInfo=dict(name='smoke', version='1')))
+    rpc('notifications/initialized', notify=True)
+    catalog = rpc('tools/list')
+    rpc('tools/call', dict(name='mnemosyne_create_entity', arguments=dict(id='ghost', type='task', name='Ghost')), True)
+    unknown = call('delete_entity', entity_id='ghost')
+    invalid = call('create_entity', id='bad', type='risk', name='Bad', auto_write='true')
+    pending = call('create_entity', id='b', type='risk', name='Apple', project='orchard')
+    before = call('stats')
+    first = call('create_entity', id='a', type='task', name='Apple', scope_id=scope, properties={'key': '기록'})
+    duplicate = call('create_entity', id='a', type='task', name='Other')
+    approved = call('create_entity', id='b', type='risk', name='Apple', project='orchard', auto_write=True)
+    blocked = call('update_entity', entity_id='b', type='task')
+    isolated = call('create_entity', id='secret', type='task', name='Apple', source_channel='work-slack')
+    moved = call('update_entity', entity_id='a', scope_id='other')
+    updated = call('update_entity', entity_id='a', name='Apple 작업')
+    fetched = call('get_entity', entity_id='a')
+    linked = call('create_relation', id='edge', source_id='a', target_id='b', relation_type='calls', scope_id=scope)
+    query = call('query', query='relation:calls', project='orchard')
+    hidden = call('query', query='entity:task@project:orchard', scope_id='other')
+    ranked = call('search', term='Apple', source_channel='mcp', limit=1)
+    listed = call('list_entities', type='task', scope_id=scope)
+    after = call('stats')
+    ping = rpc('ping')
+    proc = subprocess.run(command, cwd=root, env=env, input=b'\n'.join(frames) + b'\n',
+                          capture_output=True, timeout=20)
+    assert proc.returncode == 0, proc.stderr
+    parse, oversized, *replies = map(json.loads, proc.stdout.splitlines())
+    assert parse['error']['code'] == -32700 and oversized['error']['code'] == -32600
+    assert [r['id'] for r in replies] == ids
+    assert replies[early]['error']['code'] == -32002
+    assert replies[init]['result']['protocolVersion'] == '2024-11-05'
+    assert replies[ping]['result'] == {}
+    assert {t['name'] for t in replies[catalog]['result']['tools']} == {
+        'mnemosyne_' + name for name in ('search', 'query', 'list_entities', 'get_entity', 'stats',
+                                         'create_entity', 'update_entity', 'create_relation')}
+    for index in (unknown, invalid):
+        assert replies[index]['error']['code'] == -32602
+    for index in (duplicate, isolated, moved):
+        assert replies[index]['result']['isError']
+
+    def body(index):
+        result = replies[index]['result']
+        assert not result['isError'], result
+        return json.loads(result['content'][0]['text'])
+
+    assert body(before)['entities'] == 0
+    assert body(pending)['status'] == body(blocked)['status'] == 'review_pending'
+    assert body(first)['source_channel'] == 'mcp' and body(approved)['scope_id'] == scope
+    assert body(updated)['history_count'] == 2 and body(updated)['properties'] == {'key': '기록'}
+    assert [v['name'] for v in body(fetched)['history']] == ['Apple 작업', 'Apple']
+    assert body(linked)['relation_type'] == 'calls' and body(query)['results'][0]['id'] == 'edge'
+    assert body(hidden)['results'] == []
+    assert body(ranked)['truncated'] and body(ranked)['count'] == 1
+    assert [e['id'] for e in body(listed)['entities']] == ['a']
+    assert body(after)['entities'] == 2 and body(after)['relations'] == 1
+    assert run('graph', 'stats', '--db-path', db)['relations'] == 1
+    print('Native MCP passed: protocol recovery, graph tools, approval, isolation and history')
+
+
 def smoke(binary, root):
     from mnemosyne.graph import Entity, KnowledgeGraph, Relation
     from mnemosyne.graph.project import detect_project
@@ -44,6 +126,7 @@ def smoke(binary, root):
 
     graph('stats', code=1)
     assert not db.exists()
+    smoke_mcp(run, exe, root, env)
     smoke_migration(run, root)
     smoke_documents(run, root)
     smoke_code(run, root)

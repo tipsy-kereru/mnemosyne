@@ -149,7 +149,7 @@ pub fn parse_request(raw: &str) -> Result<Value> {
     Ok(parse(raw)?)
 }
 
-fn record(req: &Value) -> WriteResult<Record> {
+pub(super) fn record(req: &Value) -> WriteResult<Record> {
     let create = match text(req, "action")? {
         "create" => true,
         "update" => false,
@@ -254,7 +254,7 @@ impl Db<'_> {
         Ok(row)
     }
 
-    fn validate_record(&self, record: &Record) -> WriteResult<()> {
+    pub(super) fn validate_record(&self, record: &Record) -> WriteResult<()> {
         self.validate_scope(record.scope_id.as_deref())?;
         let old;
         let (source, target, scope) = match &record.fields {

@@ -116,7 +116,7 @@ pub(crate) struct Filters {
 impl Filters {
     // A relation query filters its endpoints by scope only. Path queries apply
     // channel and time to both nodes and edges, just like the visible topology.
-    fn append<'a>(
+    pub(crate) fn append<'a>(
         &'a self,
         sql: &mut String,
         params: &mut Vec<&'a str>,

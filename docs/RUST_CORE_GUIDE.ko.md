@@ -1,5 +1,11 @@
 # Rust Core 확장 가이드
 
+## Rust MCP 서버
+
+신뢰하는 로컬 클라이언트에서 `mnemosyne-native mcp serve --db-path FILE`로 실행합니다. 경로를 생략하면 기본 그래프를 사용합니다. 세션당 기존 DB 하나를 열며 생성·이관은 하지 않습니다. 필요하면 `graph init` 또는 `graph migrate`를 먼저 실행하세요. 요청은 UTF-8 JSON-RPC 한 줄당 최대 8 MiB입니다.
+
+`mnemosyne_` 접두사가 붙는 도구는 `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`입니다. 생성 시 기본 채널은 `mcp`이며 수정 시 범위와 채널을 유지합니다. requirement, decision, risk, conflict, blocker, release 생성·수정은 `auto_write: true`로 명시적으로 승인하지 않으면 저장하지 않고 `review_pending`을 반환합니다. 이 절차가 사용자 인증을 대신하지는 않습니다. 수집·Wiki·자연어 도구는 아직 Python 서버에서만 제공합니다.
+
 ## 개요
 
 `mnemosyne-core`의 기본 Cargo 라이브러리는 Python이나 CLI 파서 없이 내장 SQLite를 사용합니다. `mnemosyne_core::query`, `write`, `apply`, `ingest`, `project`, `scope`를 프로세스 안에서 호출할 수 있습니다. 그래프 쓰기와 이력 적용에는 DB 경로와 JSON 값을 넘기고, `Watch::run`은 콜백으로 JSON 한 줄씩을 전달합니다. 신뢰된 로컬 작업용이며 클라이언트 권한 검사를 대신하지 않습니다.
