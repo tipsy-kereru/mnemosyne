@@ -78,7 +78,7 @@ pub(super) fn run(cmd: Hook) -> Result<Value> {
 
 fn manage(path: &Path, target: &str, action: Action) -> Result<&'static str> {
     for part in path.ancestors() {
-        if part.is_symlink() {
+        if part.is_symlink() && !mnemosyne_core::system_ancestor(part, path) {
             return Err(format!("refusing linked hook path: {}", part.display()).into());
         }
     }

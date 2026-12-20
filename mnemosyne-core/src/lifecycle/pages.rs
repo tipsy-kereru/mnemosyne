@@ -50,11 +50,12 @@ fn check_path(path: &Path) -> Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             other => other?,
         };
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
-        #[cfg(not(windows))]
-        let linked = meta.is_symlink();
-        if linked || !(meta.is_file() || meta.is_dir()) {
+        let safe = if crate::documents::is_link(&meta) {
+            crate::documents::system_ancestor(part, path)
+        } else {
+            meta.is_file() || meta.is_dir()
+        };
+        if !safe {
             return Err(format!("unsafe wiki path: {}", part.display()).into());
         }
     }

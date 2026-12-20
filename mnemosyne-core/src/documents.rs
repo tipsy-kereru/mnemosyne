@@ -18,6 +18,21 @@ pub(crate) fn is_link(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 
+/// Only macOS system aliases may be traversed, never a link at the requested root.
+pub fn system_ancestor(part: &Path, path: &Path) -> bool {
+    if !cfg!(target_os = "macos") || part == path {
+        return false;
+    }
+    let target = match part.to_str() {
+        Some("/var") => "/private/var",
+        Some("/tmp") => "/private/tmp",
+        _ => return false,
+    };
+    // Both aliases live directly under / and normally have relative targets.
+    part.read_link()
+        .is_ok_and(|link| Path::new("/").join(link) == Path::new(target))
+}
+
 pub(crate) fn collect_files(
     root: &Path,
     extensions: &[String],
@@ -43,7 +58,9 @@ pub(crate) fn filters(root: &Path, excluded: &[PathBuf]) -> io::Result<Option<Ve
     for component in root.components() {
         prefix.push(component);
         if let Component::Normal(name) = component {
-            if name.as_encoded_bytes().starts_with(b".") || is_link(&prefix.symlink_metadata()?) {
+            if name.as_encoded_bytes().starts_with(b".")
+                || (is_link(&prefix.symlink_metadata()?) && !system_ancestor(&prefix, root))
+            {
                 return Ok(None);
             }
         }

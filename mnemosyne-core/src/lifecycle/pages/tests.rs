@@ -1,5 +1,18 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn system_temp_aliases_do_not_authorize_nested_links() -> Result<()> {
+    check_path(Path::new("/var/folders"))?;
+    let dir = tempfile::tempdir_in("/tmp")?;
+    check_path(&dir.path().join("new-wiki"))?;
+    let link = dir.path().join("var");
+    std::os::unix::fs::symlink("/private/var", &link)?;
+    assert!(check_path(&link.join("folders")).is_err());
+    assert!(check_path(Path::new("/tmp")).is_err());
+    Ok(())
+}
+
 fn graph() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     migration::initialize(&conn).unwrap();

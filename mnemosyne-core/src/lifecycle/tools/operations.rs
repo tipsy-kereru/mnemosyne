@@ -187,7 +187,7 @@ fn local(path: &Path, base: &Path) -> Result<PathBuf> {
     let mut tail = Vec::new();
     for part in path.ancestors() {
         match part.symlink_metadata() {
-            Ok(meta) if documents::is_link(&meta) => {
+            Ok(meta) if documents::is_link(&meta) && !documents::system_ancestor(part, &path) => {
                 return Err(format!("unsafe linked path: {}", part.display()).into())
             }
             Ok(_) => (),
