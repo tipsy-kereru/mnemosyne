@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use unicode_normalization::UnicodeNormalization;
 
 /// Match Python Path.resolve() for database, project and document fingerprints.
-#[cfg(any(feature = "cli", feature = "host-sqlite"))]
 pub(crate) fn resolved_name(
     path: &std::path::Path,
 ) -> Result<std::borrow::Cow<'_, str>, &'static str> {

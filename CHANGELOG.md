@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-20
+
+### Changed
+- Rust clients can query, write, index and watch local graphs directly through `mnemosyne-core` without Python, a CLI parser or a subprocess. `mnemosyne-native` uses the same library and now reports the product version. Existing databases need no migration for this change.
+- Cargo builds the Rust library by default. Python extensions remain available through maturin; the Python CLI and MCP server have not been replaced yet.
+
 ## [0.16.2] - 2026-12-19
 
 ### Fixed

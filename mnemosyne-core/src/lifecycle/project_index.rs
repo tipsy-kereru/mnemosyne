@@ -40,7 +40,7 @@ const PARSER_ID: &str = concat!("tree-sitter-project-v4/", env!("CARGO_PKG_VERSI
 type Prepare<'a> = dyn FnMut(Option<&mut dyn FnMut()>) + 'a;
 
 #[cfg_attr(feature = "cli", derive(clap::Args))]
-pub(crate) struct ScanOptions {
+pub struct ScanOptions {
     /// Always hash this root-relative file. Repeat for a watcher change list.
     #[cfg_attr(
         feature = "cli",

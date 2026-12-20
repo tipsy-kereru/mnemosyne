@@ -2,8 +2,6 @@
 use super::*;
 use crate::documents::{collect_files, snapshot};
 use crate::graph_common::resolved_name;
-#[cfg(feature = "host-sqlite")]
-use pyo3::prelude::*;
 use regex::Regex;
 use std::{
     borrow::Cow,
@@ -98,8 +96,7 @@ fn sections(text: &str, markdown: bool) -> impl Iterator<Item = (Cow<'_, str>, &
     }))
 }
 
-#[cfg(feature = "host-sqlite")]
-#[pyfunction]
+#[cfg_attr(feature = "host-sqlite", pyo3::pyfunction)]
 pub fn markdown_sections(text: &str) -> Vec<(String, &str, usize, usize, usize, usize)> {
     let mut end = 0;
     sections(text, true)
@@ -477,39 +474,6 @@ pub(super) fn source_text<'a>(bytes: &'a [u8], location: &str) -> WriteResult<&'
 }
 
 #[cfg(feature = "host-sqlite")]
-#[pyfunction(signature = (conn, path, scope_id, channel, excluded, dry_run, code=false, project_graph=false, changed_paths=None, git_changes=false, full_scan=false))]
-pub fn index_documents(
-    conn: &PyAny,
-    path: PathBuf,
-    scope_id: Option<String>,
-    channel: String,
-    excluded: Vec<PathBuf>,
-    dry_run: bool,
-    code: bool,
-    project_graph: bool,
-    changed_paths: Option<Vec<PathBuf>>,
-    git_changes: bool,
-    full_scan: bool,
-) -> PyResult<String> {
-    match driver::run(conn, move |db| {
-        let stats = db.index_documents(
-            &path,
-            scope_id.as_deref(),
-            &channel,
-            &excluded,
-            dry_run,
-            code,
-            project_graph,
-            &project_index::ScanOptions {
-                changed: changed_paths.unwrap_or_default(),
-                git_changes,
-                full_scan,
-            },
-            None,
-        )?;
-        Ok(driver::Response::Applied(encode(&stats)?))
-    })? {
-        driver::Response::Applied(result) => Ok(result),
-        _ => Err(invalid("unexpected SQLite driver response").into()),
-    }
-}
+mod python;
+#[cfg(feature = "host-sqlite")]
+pub use python::index_documents;

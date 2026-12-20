@@ -1,24 +1,13 @@
 //! Standalone local graph operations. This target does not link the Python extension.
-mod code;
-mod documents;
-mod graph_common;
-mod graph_read;
-mod lifecycle;
-mod query;
-
 use clap::{Parser, Subcommand};
-use graph_common::resolved_name;
-use lifecycle::{native, registry_cli};
-use rusqlite::{Connection, OpenFlags};
+use mnemosyne_core::{self as core, Ingest, Project, Result, Scope, Watch};
 use serde_json::Value;
 use std::{
-    env,
-    io::{self, Write},
-    path::PathBuf,
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
 };
-
-type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 #[derive(Parser)]
 #[command(
@@ -36,7 +25,7 @@ enum Command {
     /// Index local files without a model or network connection.
     Ingest {
         #[command(subcommand)]
-        action: native::Ingest,
+        action: IngestCommand,
     },
     /// Register or inspect local projects.
     Project {
@@ -44,7 +33,7 @@ enum Command {
         #[arg(long, global = true)]
         db_path: Option<PathBuf>,
         #[command(subcommand)]
-        action: registry_cli::Project,
+        action: Project,
     },
     /// Manage project, topic and session scopes.
     Scope {
@@ -52,7 +41,7 @@ enum Command {
         #[arg(long, global = true)]
         db_path: Option<PathBuf>,
         #[command(subcommand)]
-        action: registry_cli::Scope,
+        action: Scope,
     },
     /// Apply source evidence and approved changes, or inspect operator history.
     Lifecycle {
@@ -136,52 +125,73 @@ enum Lifecycle {
     },
 }
 
-fn default_db() -> Result<PathBuf> {
-    let home = env::home_dir().ok_or("no home directory; specify --db-path")?;
-    let current = home.join("mnemosyne/graph/knowledge.db");
-    let legacy = home.join("agent-memory/mnemosyne/graph/knowledge.db");
-    Ok(if !current.try_exists()? && legacy.try_exists()? {
-        legacy
-    } else {
-        current
-    })
+#[derive(Subcommand)]
+enum IngestCommand {
+    /// Watch a registered code project and emit one JSON line per batch.
+    Watch(Watch),
+    #[command(flatten)]
+    Once(Ingest),
 }
 
-fn read_graph(
-    db_path: Option<PathBuf>,
-    work: impl FnOnce(&Connection) -> Result<Value>,
-) -> Result<Value> {
-    let path = match db_path {
-        Some(path) => path,
-        None => default_db()?,
-    };
-    if !path.is_file() {
-        return Err(format!("expected an existing graph database: {}", path.display()).into());
+fn ingest(action: IngestCommand) -> Result<Value> {
+    match action {
+        IngestCommand::Once(action) => core::ingest(action),
+        IngestCommand::Watch(options) => {
+            let mut out = io::stdout().lock();
+            options.run(|line| {
+                writeln!(out, "{line}")?;
+                out.flush()
+            })
+        }
     }
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    // Scope resolution, traversal and stats must see the same commit.
-    let tx = db.transaction()?;
-    work(&tx)
+}
+
+fn request(path: &Path) -> Result<Value> {
+    let raw = if path == Path::new("-") {
+        let mut raw = String::new();
+        io::stdin().read_to_string(&mut raw)?;
+        raw
+    } else {
+        fs::read_to_string(path)?
+    };
+    core::parse_request(&raw)
+}
+
+fn lifecycle(action: Lifecycle) -> Result<Value> {
+    match action {
+        Lifecycle::Apply {
+            db_path,
+            request: input,
+            wiki_root,
+        } => core::apply(&db_path, request(&input)?, wiki_root.as_deref()),
+        Lifecycle::Rebuild { db_path, wiki_root } => core::rebuild(&db_path, &wiki_root),
+        Lifecycle::Status { db_path } => core::status(&db_path, None),
+        Lifecycle::Inspect {
+            db_path,
+            target_kind,
+            target_id,
+        } => core::status(&db_path, Some((&target_kind, &target_id))),
+    }
 }
 
 fn graph(db_path: Option<PathBuf>, action: Graph) -> Result<Value> {
     match action {
-        Graph::Init => native::init(db_path.as_deref().ok_or("graph init requires --db-path")?),
-        Graph::Backup => native::backup(
+        Graph::Init => core::init(db_path.as_deref().ok_or("graph init requires --db-path")?),
+        Graph::Backup => core::backup(
             db_path
                 .as_deref()
                 .ok_or("graph backup requires --db-path")?,
         ),
-        Graph::Migrate => native::migrate(
+        Graph::Migrate => core::migrate(
             db_path
                 .as_deref()
                 .ok_or("graph migrate requires --db-path")?,
         ),
-        Graph::Write { request } => native::write(
+        Graph::Write { request } => core::write(
             db_path.as_deref().ok_or("graph write requires --db-path")?,
-            &request,
+            self::request(&request)?,
         ),
-        Graph::Stats | Graph::Query { stats: true, .. } => read_graph(db_path, query::stats),
+        Graph::Stats | Graph::Query { stats: true, .. } => core::stats(db_path),
         Graph::Query {
             expression,
             query,
@@ -190,14 +200,10 @@ fn graph(db_path: Option<PathBuf>, action: Graph) -> Result<Value> {
             ..
         } => {
             let text = expression.or(query).ok_or("expected a query expression")?;
-            read_graph(db_path, |tx| query::execute(tx, &text, project, !global))
+            core::query(db_path, &text, project, !global)
         }
-        Graph::Search { term } => read_graph(db_path, |tx| {
-            query::execute(tx, &format!("search:{term}"), None, false)
-        }),
-        Graph::Path { from, to } => read_graph(db_path, |tx| {
-            query::execute(tx, &format!("path:{from},{to}"), None, false)
-        }),
+        Graph::Search { term } => core::query(db_path, &format!("search:{term}"), None, false),
+        Graph::Path { from, to } => core::query(db_path, &format!("path:{from},{to}"), None, false),
     }
 }
 
@@ -217,18 +223,18 @@ fn print_result(value: Value) -> Result<ExitCode> {
 
 fn main() -> ExitCode {
     let command = Cli::parse().command;
-    let lifecycle = matches!(command, Command::Lifecycle { .. });
+    let is_lifecycle = matches!(command, Command::Lifecycle { .. });
     let result = match command {
-        Command::Ingest { action } => native::ingest(action),
-        Command::Project { db_path, action } => registry_cli::project(db_path, action),
-        Command::Scope { db_path, action } => registry_cli::scope(db_path, action),
-        Command::Lifecycle { action } => native::lifecycle(action),
+        Command::Ingest { action } => ingest(action),
+        Command::Project { db_path, action } => core::project(db_path, action),
+        Command::Scope { db_path, action } => core::scope(db_path, action),
+        Command::Lifecycle { action } => lifecycle(action),
         Command::Graph { db_path, action } => graph(db_path, action),
     };
     match result.and_then(print_result) {
         Ok(code) => code,
         Err(err) => {
-            if lifecycle {
+            if is_lifecycle {
                 eprintln!(
                     "{}",
                     serde_json::json!({"error":"LifecycleError","message":err.to_string()})

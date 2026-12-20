@@ -2,6 +2,10 @@
 
 ## Overview
 
+The default `mnemosyne-core` Cargo library uses bundled SQLite without Python or a CLI parser. Use `mnemosyne_core::query`, `write`, `apply`, `ingest`, `project` and `scope` in process. Writes take explicit paths and JSON values rather than stdin or request filenames. `Watch::run` sends JSON lines to a callback. These are trusted local operations, not a substitute for client authorization.
+
+Build the standalone client with `--features cli`. Build the Python adapter separately with `--no-default-features --features host-sqlite` (the maturin default); its connections belong to Python, not the bundled SQLite runtime.
+
 A core with `WIKI_INDEX_FORMAT = 1` renders the regular Wiki index. Python selects and sorts pages and preserves manual notes on write. Python renders the index if no compatible wheel is present; errors during rendering are not silently retried.
 
 Graph and database functions are low-level APIs for trusted local callers. A scope filter does not authorize a request. Never pass agent input directly to `execute_query`, which accepts arbitrary SQL. Use the Python lifecycle API for changes to a live knowledge store. [Migration criteria (Korean)](EXPERIENCE_GOVERNANCE_ROADMAP.ko.md)

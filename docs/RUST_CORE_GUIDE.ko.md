@@ -2,6 +2,10 @@
 
 ## 개요
 
+`mnemosyne-core`의 기본 Cargo 라이브러리는 Python이나 CLI 파서 없이 내장 SQLite를 사용합니다. `mnemosyne_core::query`, `write`, `apply`, `ingest`, `project`, `scope`를 프로세스 안에서 호출할 수 있습니다. 그래프 쓰기와 이력 적용에는 DB 경로와 JSON 값을 넘기고, `Watch::run`은 콜백으로 JSON 한 줄씩을 전달합니다. 신뢰된 로컬 작업용이며 클라이언트 권한 검사를 대신하지 않습니다.
+
+독립 실행 CLI는 `--features cli`로 빌드합니다. Python 어댑터는 내장 SQLite 대신 Python의 연결을 사용하므로 `--no-default-features --features host-sqlite`로 별도 빌드합니다(maturin 기본 설정).
+
 일반 Wiki 인덱스는 `WIKI_INDEX_FORMAT = 1`인 코어에서 Rust로 렌더링합니다. Python이 대상 파일과 정렬, 기존 메모를 보존하는 쓰기를 담당합니다. 호환 코어가 없으면 Python이 렌더링합니다. 실제 렌더링 오류를 무시하고 다시 쓰지는 않습니다.
 
 그래프·DB 함수는 신뢰된 로컬 호출자를 위한 저수준 API입니다. 범위 필터는 권한 검사가 아니며 `execute_query`는 임의 SQL을 실행하므로 에이전트 입력을 직접 전달하지 마세요. 운영 중인 지식 DB의 변경에는 기존 Python 생명주기 API를 사용합니다. [전환 기준](EXPERIENCE_GOVERNANCE_ROADMAP.ko.md)

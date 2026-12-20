@@ -1,19 +1,18 @@
-//! CLI policy: canonical local paths, explicit writes and no isolated scope access.
+//! Registry policy: canonical local paths, explicit writes and no isolated scope access.
 use super::*;
 use crate::{query, read_graph, resolved_name, Result};
-use clap::Subcommand;
 use std::path::PathBuf;
 
-#[derive(Subcommand)]
-pub(crate) enum Project {
+#[cfg_attr(feature = "cli", derive(clap::Subcommand))]
+pub enum Project {
     /// Register an existing directory, keyed by SHA-256 of its canonical path.
     Register {
         path: PathBuf,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         name: Option<String>,
-        #[arg(long, default_value = "coding")]
+        #[cfg_attr(feature = "cli", arg(long, default_value = "coding"))]
         domain: String,
-        #[arg(long, default_value = "{}")]
+        #[cfg_attr(feature = "cli", arg(long, default_value = "{}"))]
         metadata: String,
     },
     /// List registrations with direct visible entity counts.
@@ -26,17 +25,17 @@ pub(crate) enum Project {
     Migrate,
 }
 
-#[derive(Subcommand)]
-pub(crate) enum Scope {
+#[cfg_attr(feature = "cli", derive(clap::Subcommand))]
+pub enum Scope {
     /// Create a project root, topic or nested session.
     Create {
         scope_type: String,
         name: String,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         parent_id: Option<String>,
-        #[arg(long, default_value = "unknown")]
+        #[cfg_attr(feature = "cli", arg(long, default_value = "unknown"))]
         source_channel: String,
-        #[arg(long, default_value = "{}")]
+        #[cfg_attr(feature = "cli", arg(long, default_value = "{}"))]
         metadata: String,
     },
     Get {
@@ -44,7 +43,7 @@ pub(crate) enum Scope {
     },
     Find {
         name: String,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         scope_type: Option<String>,
     },
     Ancestors {
@@ -66,7 +65,7 @@ pub(crate) enum Scope {
     /// Reassign records to global. Unregister projects first.
     Delete {
         id: String,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         cascade: bool,
     },
 }
@@ -103,7 +102,7 @@ fn project_json(mut row: Value) -> Result<Value> {
     Ok(row)
 }
 
-pub(crate) fn project(path: Option<PathBuf>, cmd: Project) -> Result<Value> {
+pub fn project(path: Option<PathBuf>, cmd: Project) -> Result<Value> {
     use Project::*;
     open(path, !matches!(cmd, List | Show { .. }), |db| match cmd {
         Register {
@@ -164,7 +163,7 @@ fn scope_json(
     )
 }
 
-pub(crate) fn scope(path: Option<PathBuf>, cmd: Scope) -> Result<Value> {
+pub fn scope(path: Option<PathBuf>, cmd: Scope) -> Result<Value> {
     use Scope::*;
     open(path, matches!(cmd, Create { .. } | Delete { .. }), |db| {
         let (op, key, kind) = match cmd {

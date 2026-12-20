@@ -1,11 +1,11 @@
 //! Explicit file targets only. Never create a database as a side effect of a mutation.
 use super::*;
-use crate::{Lifecycle, Result};
+use crate::Result;
 use graph_write::{Fields, Record};
+use project_index::ScanOptions;
 use rusqlite::OpenFlags;
 use std::{
     fs,
-    io::{self, Read},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -23,48 +23,45 @@ pub(super) fn writer(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-#[derive(clap::Subcommand)]
-pub(crate) enum Ingest {
-    /// Watch a registered code project and emit one JSON line per batch.
-    Watch(watch::Watch),
+#[cfg_attr(feature = "cli", derive(clap::Subcommand))]
+pub enum Ingest {
     /// Print code declarations as JSON, without writing a database.
     Extract {
         path: PathBuf,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         scope_id: Option<String>,
-        #[arg(long, default_value = "cli")]
+        #[cfg_attr(feature = "cli", arg(long, default_value = "cli"))]
         source_channel: String,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         exclude: Vec<PathBuf>,
     },
     /// Store local documents and their history. Use a dedicated graph.
     Index {
         path: PathBuf,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         db_path: PathBuf,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         scope_id: Option<String>,
-        #[arg(long, default_value = "cli")]
+        #[cfg_attr(feature = "cli", arg(long, default_value = "cli"))]
         source_channel: String,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         exclude: Vec<PathBuf>,
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         dry_run: bool,
         /// Index code structure instead of Markdown/text.
-        #[arg(long)]
+        #[cfg_attr(feature = "cli", arg(long))]
         code: bool,
         /// Link files and replace one complete, registered project snapshot.
-        #[arg(long, requires = "code")]
+        #[cfg_attr(feature = "cli", arg(long, requires = "code"))]
         project_graph: bool,
-        #[command(flatten)]
-        scan: project_index::ScanOptions,
+        #[cfg_attr(feature = "cli", command(flatten))]
+        scan: ScanOptions,
     },
 }
 
-pub(crate) fn ingest(action: Ingest) -> Result<Value> {
+pub fn ingest(action: Ingest) -> Result<Value> {
     let (path, db_path, scope_id, source_channel, exclude, dry_run, code, project_graph, scan) =
         match action {
-            Ingest::Watch(options) => return options.run(),
             Ingest::Extract {
                 path,
                 scope_id,
@@ -115,7 +112,7 @@ pub(crate) fn ingest(action: Ingest) -> Result<Value> {
     }
 }
 
-pub(crate) fn init(path: &Path) -> Result<Value> {
+pub fn init(path: &Path) -> Result<Value> {
     if path == Path::new(":memory:") {
         return Err("init requires a persistent database path".into());
     }
@@ -131,12 +128,12 @@ pub(crate) fn init(path: &Path) -> Result<Value> {
     Ok(json!({"status":"initialized"}))
 }
 
-pub(crate) fn backup(path: &Path) -> Result<Value> {
+pub fn backup(path: &Path) -> Result<Value> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     Ok(json!({"status": "backed_up", "backup_path": super::backup::graph(&conn)?}))
 }
 
-pub(crate) fn migrate(path: &Path) -> Result<Value> {
+pub fn migrate(path: &Path) -> Result<Value> {
     let conn = writer(path)?;
     let db = Db::new(&conn);
     let path = db.migrate_graph()?;
@@ -148,16 +145,8 @@ pub(crate) fn migrate(path: &Path) -> Result<Value> {
     Ok(json!({"status":status, "backup_path":path}))
 }
 
-fn request(path: &Path) -> Result<Value> {
-    let mut raw = String::new();
-    if path == Path::new("-") {
-        io::stdin().read_to_string(&mut raw)?;
-    } else {
-        raw = fs::read_to_string(path)?;
-    }
-    let mut value = parse(&raw)?;
-    normalize_numbers(&mut value)?;
-    Ok(value)
+pub fn parse_request(raw: &str) -> Result<Value> {
+    Ok(parse(raw)?)
 }
 
 fn record(req: &Value) -> WriteResult<Record> {
@@ -294,8 +283,8 @@ impl Db<'_> {
     }
 }
 
-pub(crate) fn write(path: &Path, input: &Path) -> Result<Value> {
-    let req = request(input)?;
+pub fn write(path: &Path, mut req: Value) -> Result<Value> {
+    normalize_numbers(&mut req)?;
     let record = record(&req)?;
     let conn = writer(path)?;
     let db = Db::new(&conn);
@@ -317,46 +306,36 @@ pub(crate) fn write(path: &Path, input: &Path) -> Result<Value> {
     Ok(result)
 }
 
-pub(crate) fn lifecycle(action: Lifecycle) -> Result<Value> {
-    let (path, target) = match action {
-        Lifecycle::Rebuild { db_path, wiki_root } => {
-            let conn = writer(&db_path)?;
-            return Db::new(&conn).rebuild_wiki(&db_path, &wiki_root);
-        }
-        Lifecycle::Apply {
-            db_path,
-            request: input,
-            wiki_root,
-        } => {
-            let req = request(&input)?;
-            let canonical = encode(&req)?;
-            let conn = writer(&db_path)?;
-            let db = Db::new(&conn);
-            let mut result = parse(&db.apply_request(&req, &canonical)?)?;
-            if let Some(root) = wiki_root {
-                match db.rebuild_wiki(&db_path, &root) {
-                    Ok(wiki) => result["wiki"] = wiki,
-                    Err(err) => {
-                        result["graph_committed"] = true.into();
-                        result["wiki_dirty"] = true.into();
-                        result["wiki_error"] = err.to_string().into();
-                    }
-                }
+pub fn rebuild(db_path: &Path, wiki_root: &Path) -> Result<Value> {
+    let conn = writer(db_path)?;
+    Db::new(&conn).rebuild_wiki(db_path, wiki_root)
+}
+
+pub fn apply(db_path: &Path, mut req: Value, wiki_root: Option<&Path>) -> Result<Value> {
+    normalize_numbers(&mut req)?;
+    let canonical = encode(&req)?;
+    let conn = writer(db_path)?;
+    let db = Db::new(&conn);
+    let mut result = parse(&db.apply_request(&req, &canonical)?)?;
+    if let Some(root) = wiki_root {
+        match db.rebuild_wiki(db_path, root) {
+            Ok(wiki) => result["wiki"] = wiki,
+            Err(err) => {
+                result["graph_committed"] = true.into();
+                result["wiki_dirty"] = true.into();
+                result["wiki_error"] = err.to_string().into();
             }
-            return Ok(result);
         }
-        Lifecycle::Status { db_path } => (db_path, None),
-        Lifecycle::Inspect {
-            db_path,
-            target_kind,
-            target_id,
-        } => (db_path, Some((target_kind, target_id))),
-    };
+    }
+    Ok(result)
+}
+
+pub fn status(path: &Path, target: Option<(&str, &str)>) -> Result<Value> {
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = conn.transaction()?;
     let db = Db::new(&tx);
     Ok(match target {
-        Some((kind, id)) => db.inspect(&kind, &id)?,
+        Some((kind, id)) => db.inspect(kind, id)?,
         None => db.state()?,
     })
 }

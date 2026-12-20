@@ -10,7 +10,8 @@ mod changes;
 mod code_index;
 mod document;
 #[cfg(feature = "host-sqlite")]
-pub use document::{index_documents, markdown_sections};
+pub use document::index_documents;
+pub use document::markdown_sections;
 mod file_changes;
 mod graph_write;
 mod migration;
@@ -18,16 +19,19 @@ mod numbers;
 use numbers::normalize_numbers;
 mod project_index;
 mod projection;
-#[cfg(feature = "cli")]
+#[cfg(not(feature = "host-sqlite"))]
 mod publish;
 mod registry;
-#[cfg(feature = "cli")]
+#[cfg(not(feature = "host-sqlite"))]
 pub(crate) mod registry_cli;
 mod source;
 mod storage;
 mod watch;
 mod watch_events;
 mod wiki;
+
+#[cfg(not(feature = "host-sqlite"))]
+pub use {project_index::ScanOptions, watch::Watch};
 
 #[cfg(feature = "host-sqlite")]
 pub use watch::watch_project;
@@ -36,7 +40,7 @@ pub use watch::watch_project;
 mod driver;
 #[cfg(feature = "host-sqlite")]
 mod graph_read;
-#[cfg(feature = "cli")]
+#[cfg(not(feature = "host-sqlite"))]
 pub(crate) mod native;
 #[cfg(feature = "host-sqlite")]
 pub(crate) use driver::ensure_sqlite;

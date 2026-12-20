@@ -19,6 +19,7 @@ if has_cargo():
                 target="mnemosyne.mnemosyne_core",
                 path="mnemosyne-core/Cargo.toml",
                 binding=Binding.PyO3,
+                features=["python"],
             )
         ]
     except ImportError:
