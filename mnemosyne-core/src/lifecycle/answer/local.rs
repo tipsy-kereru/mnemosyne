@@ -6,7 +6,7 @@ fn setting(name: &str) -> Option<String> {
     env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-pub(super) fn endpoint() -> Option<String> {
+pub(in crate::lifecycle) fn endpoint() -> Option<String> {
     let base = setting("MNEMOSYNE_LLM_BASE_URL");
     match setting("MNEMOSYNE_LLM").as_deref() {
         Some("local") => Some(base.unwrap_or_else(|| "http://127.0.0.1:8080/v1".into())),
@@ -28,7 +28,7 @@ fn url(base: &str) -> Result<String> {
     Ok(format!("{}/chat/completions", base.trim_end_matches('/')))
 }
 
-pub(super) fn complete(base: &str, question: &str, context: &Value) -> Result<String> {
+pub(in crate::lifecycle) fn complete(base: &str, system: &str, prompt: &str) -> Result<String> {
     let url = url(base)?;
     let timeout = model::timeout();
     let tokens = setting("MNEMOSYNE_LLM_MAX_TOKENS")
@@ -38,7 +38,7 @@ pub(super) fn complete(base: &str, question: &str, context: &Value) -> Result<St
     let request = json!({
         "model":setting("MNEMOSYNE_LLM_MODEL").unwrap_or_else(||"local".into()),
         "max_tokens":tokens,"stream":false,
-        "messages":[{"role":"system","content":format!("{SYSTEM}\nEvidence JSON:\n{context}")},{"role":"user","content":question}]
+        "messages":[{"role":"system","content":system},{"role":"user","content":prompt}]
     });
     // Pass both the key and the JSON through stdin, not the process list. Encode the
     // complete JSON line as one quoted curl option so embedded newlines cannot add flags.

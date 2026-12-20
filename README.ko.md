@@ -48,173 +48,29 @@ Knowledge Graph (SQLite)
 
 ## 설치
 
-두 가지 설치 경로가 있습니다. **대부분의 사용자는 바이너리를 권장** — Python, pip, 가상환경이 전혀 필요 없습니다.
+v0.21.0부터 `mnemosyne`은 SQLite를 내장한 Rust 실행 파일 하나입니다. Python, 가상환경, 보조 파일이 필요 없습니다. [릴리스 설치](docs/BINARY_INSTALL.md) 또는 [소스 빌드](docs/BINARY_BUILD.md)를 이용하세요.
 
-### 옵션 A: 단일 바이너리 (Python 불필요)
-
-`mnemosyne` CLI는 CPython을 내장한 자체 완결형 바이너리로 플랫폼별로 제공됩니다. [GitHub Releases](https://github.com/tipsy-kereru/mnemosyne/releases)에서 다운로드하거나 원라인 설치 스크립트를 사용하세요:
-
-```bash
-# Linux + macOS (curl | sh)
-curl -fsSL https://github.com/tipsy-kereru/mnemosyne/releases/latest/download/install.sh | sh
-
-# Windows (PowerShell 5.1+)
-iwr https://github.com/tipsy-kereru/mnemosyne/releases/latest/download/install.ps1 -UseBasicParsing | iex
+```sh
+cargo install --locked --path mnemosyne-core
+mnemosyne --version
 ```
-
-- 설치 경로: `~/.local/bin/mnemosyne` (Linux/macOS) 또는 `%LOCALAPPDATA%\Programs\mnemosyne\` (Windows). `MNEMOSYNE_INSTALL_DIR`로 재정의 가능 (예: `MNEMOSYNE_INSTALL_DIR=$HOME/bin`).
-- 기존 설치가 있으면 덮어쓰지 않습니다. 강제하려면 **플래그는 curl이 아니라 설치 스크립트용** — `sh -s --`나 환경변수로 전달: `curl ... | sh -s -- --force` 또는 `MNEMOSYNE_FORCE=1 curl ... | sh`. (`curl ... --force | sh`는 `--force`를 설치 스크립트에 전달하지 않습니다.)
-- 설치 전 `SHA256SUMS.txt`로 SHA256 검증, 불일치 시 중단.
-- 릴리스 지원 플랫폼: **linux-x86_64, darwin-arm64, windows-x86_64**.
-  Windows는 Python 설치가 필요 없는 단일 EXE입니다. Linux arm64와 macOS x86_64는 배포하지 않습니다. [설치 세부 사항](docs/BINARY_INSTALL.md#windows-build-and-runtime)을 참고하세요.
-- macOS/Windows 바이너리는 **미서명**. macOS Gatekeeper 차단 시 한 번 실행: `xattr -d com.apple.quarantine /usr/local/bin/mnemosyne`.
-- Windows 11 **Smart App Control**은 미서명 EXE를 차단하며 SmartScreen의 "실행" 우회가 적용되지 않습니다. 대신 Python 환경에서 실행하세요: [Windows Smart App Control](docs/BINARY_INSTALL.md#windows-smart-app-control).
-- 바이너리 크기는 플랫폼별 릴리스 산출물을 확인하세요. Windows는 PyInstaller, Linux/macOS는 보조 런타임 파일을 포함하는 PyOxidizer를 사용합니다.
-- SLM(GLiNER2)과 PDF 파싱은 **선택 기능이나 사이드카 확장으로는 아직 게시되지 않음** — `mnemosyne extension install` 레지스트리 저장소가 아직 게시되지 않았습니다 (ISSUE-0011, 후속 릴리즈 예정). 현재는 pip 경로로 설치: `pip install "mnemosyne-kg[semantic]"` (GLiNER2) 또는 `[deterministic]` / `[all]`.
-
-전체 세부 사항, cosign 서명 검증, man 페이지, 문제 해결은 [docs/BINARY_INSTALL.md](docs/BINARY_INSTALL.md)를 참고하세요.
-
-### 옵션 B: pip로 GitHub에서 설치 (Python 3.11+, 파워 유저)
-
-**요구 사항:** Python 3.11 이상 (3.13 권장).
-
-```bash
-# GitHub에서 최신 버전 설치
-pip install "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-
-# ingest extras로 (LLM 추출, URL 가져오기)
-pip install "mnemosyne-kg[ingest] @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-
-# 결정론적 추출로 (tree-sitter, 제로 LLM)
-pip install "mnemosyne-kg[deterministic] @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-
-# 전체
-pip install "mnemosyne-kg[all] @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-```
-
-설치 후 CLI 명령을 사용할 수 있습니다:
-
-```bash
-mnemosyne --version       # 설치 확인
-mnemosyne add --help      # 파일, URL 또는 텍스트 수집
-mnemosyne query --stats   # 그래프 통계
-mnemosyne wiki doctor     # 위키 건강 상태 확인
-```
-
-### 업데이트
-
-```bash
-# pip
-pip install --upgrade "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-
-# uv
-uv pip install --upgrade "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-```
-
-### 에이전트 연동 (Claude Code / Codex / 기타)
-
-Mnemosyne은 세 가지 상호 보완적 경로로 AI 코딩 에이전트와 연동됩니다. 워크플로우에 맞는 것을 설치하세요.
-
-**1. 자동 동기화 훅** — 에이전트가 코드를 고치면 위키가 자동으로 따라갑니다.
-
-`mnemosyne config hook install`은 PostToolUse 훅을 설치하여, 에이전트의 모든 `Write`/`Edit`이 `mnemosyne add <file>`을 트리거하고 그래프 + 위키를 갱신합니다. 지원 대상: `git`(post-commit), `claude`(Claude Code `settings.json`), `codex`, `gemini`, `copilot`.
-
-```bash
-mnemosyne config hook install              # git + claude (기본)
-mnemosyne config hook install claude codex # 대상 지정
-mnemosyne config hook status               # 설치된 훅 확인
-mnemosyne config hook remove claude        # 특정 대상 제거
-```
-
-**2. 에이전트 스킬** — Claude Code에서 `/mnemosyne`으로 명시적 수집/쿼리/추출.
-
-```bash
-mnemosyne config skill install                       # ~/.claude/skills/mnemosyne/ (Claude Code)
-mnemosyne config skill install --target agents       # ~/.agents/skills/ (프레임워크 범용)
-mnemosyne config skill install --force               # 재설치
-mnemosyne config skill install --path ~/my-agent/skills
-```
-
-**3. MCP 서버** — 대화 중 호출 가능한 15+ 도구 (읽기, 쓰기, 위키 유지보수, NL ask/chat).
-
-```bash
-mnemosyne mcp serve                            # 서버 시작
-mnemosyne mcp install --client claude-desktop  # 설정 조각 인쇄
-mnemosyne mcp install --client hermes
-mnemosyne mcp install --client openclaw
-```
-
-**개발 중인 프로젝트의 전형적 설정:**
-
-```bash
-cd ~/my-project
-mnemosyne add . --domain coding     # 현재 코드에서 그래프 + 위키 시딩
-mnemosyne config hook install claude       # 에이전트 편집 시 자동 동기화
-mnemosyne mcp install --client claude-desktop
-```
-
-이후 Claude Code가 프로젝트를 편집하면 위키가 실시간으로 유지되고, MCP 도구나 `/mnemosyne` 스킬로 *"authenticate를 호출하는 함수는?"* 같은 질문을 할 수 있습니다. Codex는 `mnemosyne config hook install codex`로 같은 자동 동기화를 얻습니다 (훅 전용; Codex에서 질의하려면 `mnemosyne` CLI를 직접 호출).
-
-전체 참조는 [MANUAL.ko.md §3.8](MANUAL.ko.md#38-에이전트-연동--훅-스킬-mcp)을 보세요.
-
-### 소스에서 (기여자용)
-
-```bash
-git clone https://github.com/tipsy-kereru/mnemosyne.git
-cd mnemosyne
-
-# 코어만
-pip install -e .
-
-# 결정론적 추출로 (tree-sitter)
-pip install -e ".[deterministic]"
-
-# 시맨틱 추출로 (GLiNER2, torch)
-pip install -e ".[semantic]"
-
-# 개발 (린트, 타입 확인, 테스트)
-pip install -e ".[dev]"
-
-# 전체
-pip install -e ".[all]"
-```
-
-### Extras
-
-| Extra | 포함 항목 | 사용 사례 |
-|-------|----------|----------|
-| `deterministic` | tree-sitter, SpaCy | 제로-LLM 코드 추출 |
-| `semantic` | GLiNER2, torch, transformers | 로컬 SLM 엔티티 추출 |
-| `ingest` | requests, anthropic, httpx | URL 가져오기, LLM 기반 추출 |
-| `all` | deterministic + semantic | 전체 로컬 추출 |
-| `dev` (dependency-group) | pytest, ruff, tree-sitter, all ingest deps | 기여 |
 
 ## 빠른 시작
 
-```bash
-# 1. GitHub에서 설치
-pip install "mnemosyne-kg[all] @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-# 또는 로컬 클론에서:
-# pip install -e ".[all]"
-
-# 2. 지식 그래프 및 LLM Wiki에 소스 추가
-mnemosyne add ./notes/meeting.md --domain daily
-# graph  → ~/mnemosyne/graph/knowledge.db
-# wiki   → ~/mnemosyne/wiki/{index.md,log.md,sources/,entities/}
-
-# 3. 지식 그래프 쿼리
-mnemosyne query --stats
-mnemosyne query --query "search:authenticate"
-mnemosyne query --query "entity:function[parse_config]"
-
-# 4. 프로젝트에서 코드 엔티티 추출
-mnemosyne extract src/ --domain coding --format json
-
-# 5. 위키 건강 상태 확인
-mnemosyne wiki doctor
+```sh
+mnemosyne graph init --db-path graph.db
+mnemosyne config set graph.db_path "$PWD/graph.db"
+mnemosyne ingest add --text "TODO: 예산 검토" --db-path graph.db
+mnemosyne graph stats
+mnemosyne ask "검토할 항목은?" --db-path graph.db
+mnemosyne serve start --db-path graph.db
 ```
 
+기존 DB는 초기화하지 마세요. 이관이 필요하면 쓰기 작업을 멈춘 뒤 `graph migrate --db-path FILE`을 별도로 실행합니다. 설치만으로 DB가 변경되지 않습니다. 기존 MCP 실행 경로는 `mnemosyne` 절대 경로와 `mcp serve --db-path FILE` 인자로 교체하세요. `retention`, `sync obsidian`, `config hook`, `mcp install` 등은 [Rust 가이드](docs/RUST_CORE_GUIDE.ko.md)와 `mnemosyne --help`를 참고하세요.
+
 ## CLI 참조
+
+아래 기존 예제는 **선택 설치하는 Python 패키지** 기준입니다. Python 3.11 이상에서 `pip install .` 후 기존 명령의 `mnemosyne` 대신 `mnemosyne-python`을 사용하세요. Onyx, 확장, 경험·근거 저장소, 3D 뷰어와 `mnemosyne-slack`은 기본 바이너리에 포함되지 않으며 Rust에서 자동 실행하지 않습니다.
 
 ### 최상위 명령
 
@@ -315,7 +171,7 @@ Python SQLite의 확장 로딩 지원이 필요합니다. 첫 투영 때 추적 
 투영 형식 2·3은 변경 범위가 넓으면 전체 투영으로 전환합니다.
 `GRAPH_READ_FORMAT = 2`에서는 같은 연결에서 Rust가 개체·관계·이력 조회,
 검색과 경로 탐색을 수행합니다. 호환 코어가 없으면 Python으로 조회합니다.
-별도 [mnemosyne-native CLI](docs/RUST_CORE_GUIDE.ko.md#독립-그래프-cli)는 Python 없이
+[mnemosyne CLI](docs/RUST_CORE_GUIDE.ko.md#독립-그래프-cli)는 Python 없이
 로컬 그래프 생성·조회·쓰기와 `lifecycle apply`, `status`, `inspect`를 처리합니다.
 `apply --wiki-root`로 Wiki까지 발행하고 `lifecycle rebuild`로 복구할 수 있습니다.
 `graph backup --db-path 파일`은 백업만 만들고, `graph migrate --db-path 파일`은
@@ -325,7 +181,7 @@ Python SQLite의 확장 로딩 지원이 필요합니다. 첫 투영 때 추적 
 `ingest index 경로 --db-path 파일`은 모델 없이 로컬 Markdown·텍스트를 색인합니다.
 본문 조각과 이력을 저장하고 생명주기 추적을 시작하므로 **별도 그래프**를 사용하세요.
 [로컬 문서 색인 안내](docs/RUST_CORE_GUIDE.ko.md#로컬-문서-색인)를 참고하세요.
-`mnemosyne-native ingest extract ./src`는 Python 없이 코드 선언을 출력합니다.
+`mnemosyne ingest extract ./src`는 Python 없이 코드 선언을 출력합니다.
 별도로 초기화한 그래프에 `ingest index ./src --code --db-path ./code.db`를 실행하면
 [모듈·선언·의존성·호출 관계](docs/RUST_CORE_GUIDE.ko.md#코드-색인)를 검색할 수 있습니다.
 등록한 루트에서 `ingest index 경로 --code --project-graph --db-path 파일`을 실행하면

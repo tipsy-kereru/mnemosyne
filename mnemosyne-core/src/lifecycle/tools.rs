@@ -4,6 +4,11 @@ use crate::{graph_common::VISIBLE_ENTITY, query, Result};
 use rusqlite::params_from_iter;
 use std::path::PathBuf;
 
+#[cfg(feature = "cli")]
+mod http;
+#[cfg(feature = "cli")]
+pub mod operations;
+
 pub struct GraphTools(Connection, Option<PathBuf>);
 
 const ENTITY: &str = "SELECT e.id,e.type,e.name,e.properties,e.created_at,e.updated_at,e.version,e.scope_id,e.source_channel FROM entities e WHERE ";

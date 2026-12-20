@@ -17,6 +17,7 @@ use uuid::Uuid;
 mod audit;
 mod conflicts;
 mod render;
+mod semantic;
 #[cfg(test)]
 mod tests;
 
@@ -143,6 +144,11 @@ fn short_hash(s: &str) -> String {
 }
 fn field<'a>(v: &'a Value, key: &str, default: &'a str) -> &'a str {
     v[key].as_str().filter(|s| !s.is_empty()).unwrap_or(default)
+}
+fn compare_fields(a: &Value, b: &Value, keys: &[&str]) -> std::cmp::Ordering {
+    keys.iter()
+        .map(|&k| a[k].as_str())
+        .cmp(keys.iter().map(|&k| b[k].as_str()))
 }
 fn redact(s: &str) -> String {
     static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
@@ -290,14 +296,25 @@ impl Entity {
     }
 }
 fn entities(db: &Db<'_>) -> Result<Vec<Entity>> {
-    let mut stmt=db.conn.prepare(&format!("SELECT e.id,e.type,e.name,e.properties,e.scope_id,e.source_channel FROM entities e WHERE {VISIBLE_ENTITY} ORDER BY e.type,e.name,e.id"))?;
-    let mut rows = stmt.query(())?;
+    filtered_entities(db, None)
+}
+
+fn filtered_entities(db: &Db<'_>, vault: Option<(&str, &str, &str)>) -> Result<Vec<Entity>> {
+    let mut stmt = db.conn.prepare(&format!(
+        "SELECT e.id,e.type,e.name,e.properties,e.scope_id,e.source_channel FROM entities e
+         WHERE {VISIBLE_ENTITY} AND (?1 IS NULL OR (e.scope_id=?1 AND e.source_channel=?2))
+         ORDER BY e.type,e.name,e.id"
+    ))?;
+    let mut rows = stmt.query(vault.map(|(scope, channel, _)| (scope, channel)).unzip())?;
     let mut entities = Vec::new();
     while let Some(row) = rows.next()? {
         let raw = row.get::<_, Option<String>>(3)?;
         let mut props = parse(raw.as_deref().filter(|s| !s.is_empty()).unwrap_or("{}"))?;
         if !props.is_object() {
             return Err("wiki entity properties must be an object".into());
+        }
+        if vault.is_some_and(|(_, _, id)| props["obsidian_vault"] != id) {
+            continue;
         }
         props["scope_id"] = json!(row.get::<_, Option<String>>(4)?);
         props["source_channel"] = json!(row.get::<_, Option<String>>(5)?);
@@ -315,6 +332,14 @@ pub(super) fn run(db: &Db<'_>, action: &str, args: &Value) -> Result<Value> {
     let root = expand(Path::new(field(args, "wiki_root", "~/mnemosyne/wiki")))?;
     check_path(&root)?;
     let dry = args["dry_run"] == true;
+    match action {
+        "contradictions" => return Ok(conflicts::list(&root, &entities(db)?, args["all"] == true)),
+        "resolve" => return conflicts::resolve(db, args, dry),
+        "semantic-contradictions" => {
+            return semantic::discover(&root, &entities(db)?, args, !dry && args["write"] == true)
+        }
+        _ => (),
+    }
     let write =
         !dry && (action == "rebuild" || (action == "prune" && args["apply_tombstones"] == true));
     let _lock = if write {
@@ -341,6 +366,20 @@ pub(super) fn run(db: &Db<'_>, action: &str, args: &Value) -> Result<Value> {
     )?;
     let managed = table_exists(db.conn, "lifecycle_state")? && db.generation()? != 0;
     if action == "rebuild" {
+        let vault = if let Some(pair) = args.get("vault_scope") {
+            if managed {
+                return Err("vault publication requires a versionless graph".into());
+            }
+            let scope = pair[0].as_str().ok_or("missing vault scope")?;
+            db.document_scope(Some(scope))?;
+            Some((
+                scope,
+                pair[1].as_str().ok_or("missing vault channel")?,
+                pair[2].as_str().ok_or("missing vault identity")?,
+            ))
+        } else {
+            None
+        };
         let mut result = if managed {
             drop(tx);
             let index = root.join("index.md");
@@ -356,7 +395,9 @@ pub(super) fn run(db: &Db<'_>, action: &str, args: &Value) -> Result<Value> {
                 db.rebuild_wiki(Path::new(db_path), &root)?
             }
         } else {
-            let paths = render::rebuild(db, &root, &entities(db)?, args, dry)?;
+            let entities = filtered_entities(db, vault)?;
+            let filter = vault.map(|(scope, channel, _)| (scope, channel));
+            let paths = render::rebuild(db, &root, &entities, args, dry, filter)?;
             json!({"paths":paths})
         };
         let count = result["paths"].as_array().unwrap().len();

@@ -15,6 +15,8 @@ use graph_common::resolved_name;
 #[cfg(not(feature = "host-sqlite"))]
 use service::read_graph;
 
+#[cfg(all(feature = "cli", not(feature = "host-sqlite")))]
+pub use lifecycle::tools::operations::{obsidian, retention, Obsidian, Retention};
 #[cfg(not(feature = "host-sqlite"))]
 pub use lifecycle::{
     native::{apply, backup, ingest, init, migrate, parse_request, rebuild, status, write, Ingest},

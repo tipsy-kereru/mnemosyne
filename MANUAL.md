@@ -1,5 +1,7 @@
 # Mnemosyne Knowledge Graph - Manual
 
+> Optional Python compatibility commands: use `mnemosyne-python` in place of `mnemosyne`. For the default v0.21+ executable see the [Rust guide](docs/RUST_CORE_GUIDE.md).
+
 ---
 
 ## 1. System Overview

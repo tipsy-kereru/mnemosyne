@@ -2,9 +2,9 @@
 
 ## Overview
 
-The default `mnemosyne-core` Cargo library uses bundled SQLite without Python or a CLI parser. Use `mnemosyne_core::query`, `write`, `apply`, `ingest`, `project` and `scope` in process. Writes take explicit paths and JSON values rather than stdin or request filenames. `Watch::run` sends JSON lines to a callback. These are trusted local operations, not a substitute for client authorization.
+The default `mnemosyne-core` Cargo library uses bundled SQLite with the CLI and without Python. Use `mnemosyne_core::query`, `write`, `apply`, `ingest`, `project` and `scope` in process. Writes take explicit paths and JSON values rather than stdin or request filenames. `Watch::run` sends JSON lines to a callback. These are trusted local operations, not a substitute for client authorization.
 
-Build the standalone client with `--features cli`. Build the Python adapter separately with `--no-default-features --features host-sqlite` (the maturin default); its connections belong to Python, not the bundled SQLite runtime.
+For a library-only build use `--no-default-features --features rusqlite/bundled`. Build the Python adapter separately with `--no-default-features --features host-sqlite` (the maturin default); its connections belong to Python, not the bundled SQLite runtime.
 
 A core with `WIKI_INDEX_FORMAT = 1` renders the regular Wiki index. Python selects and sorts pages and preserves manual notes on write. Python renders the index if no compatible wheel is present; errors during rendering are not silently retried.
 
@@ -18,7 +18,7 @@ Path queries prefer a visible entity ID, otherwise considering every visible mat
 
 Projection formats 1–3 initialize tracking tables, indexes and triggers in the first projection transaction, including a full pass over existing data. Incremental projections merge **all sources** supporting the affected targets. When an already visible node is known to stay visible, its incident edges need no work unless they changed independently. Hiding or restoring a node still rechecks dependent edges. `replace` still takes a **complete source**, not a patch.
 
-New databases use ordered job keys and a smaller evidence index. Normal edits preserve existing tables. To upgrade a standard layout, run `mnemosyne-native graph migrate --db-path ./knowledge.db` during a maintenance window. Rebuilding jobs and evidence holds the writer lock and streams rows from a verified `pre-history` backup into the freed pages. Allow space for the backup, transaction journal and temporary sorting; the migration does not shrink the database file. Custom dependencies can prevent the rebuild. Index-only maintenance does not create a backup. Upgrade all writers before migrating; older binaries cannot write the new job layout. Use `lifecycle inspect` to read full historical version tokens.
+New databases use ordered job keys and a smaller evidence index. Normal edits preserve existing tables. To upgrade a standard layout, run `mnemosyne graph migrate --db-path ./knowledge.db` during a maintenance window. Rebuilding jobs and evidence holds the writer lock and streams rows from a verified `pre-history` backup into the freed pages. Allow space for the backup, transaction journal and temporary sorting; the migration does not shrink the database file. Custom dependencies can prevent the rebuild. Index-only maintenance does not create a backup. Upgrade all writers before migrating; older binaries cannot write the new job layout. Use `lifecycle inspect` to read full historical version tokens.
 
 Projection formats 2 and 3 switch to full projection when directly affected entity and relation keys (including removals) reach 90% of both the managed key count and the previous live graph row count. The probes stop at a limit proportional to the change size, before expanding incident edges. This is a conservative heuristic, not a universal crossover. Both paths share merge and history rules. Format 1 remains incremental.
 
@@ -36,16 +36,16 @@ For a same-machine comparison, run `python scripts/bench/sqlite_driver.py` in se
 
 ## Native MCP server
 
-Run `mnemosyne-native mcp serve --db-path FILE` with a trusted local client. Omit the path for the default local graph. The server uses one existing database per session and never creates or migrates it. Use `graph init` or `graph migrate` separately. JSON-RPC requests are newline-delimited UTF-8 (8 MiB per line).
+Run `mnemosyne mcp serve --db-path FILE` with a trusted local client. Omit the path for the default local graph. The server uses one existing database per session and never creates or migrates it. Use `graph init` or `graph migrate` separately. JSON-RPC requests are newline-delimited UTF-8 (8 MiB per line).
 
 Available `mnemosyne_` tools: `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`, `add`, `update`, `extract`, `wiki_status`, `wiki_lint`, `wiki_rebuild`, `wiki_prune`, `ask`, `chat`. Graph writes default to channel `mcp`. Updates preserve scope and channel. Creating or changing a requirement, decision, risk, conflict, blocker or release returns `review_pending` without writing unless `auto_write: true` is explicitly authorized. This is not an authentication boundary. Only give trusted clients access: they can read local files, fetch public URLs and publish Wiki pages.
 
 ### Questions and conversations
 
 ```sh
-mnemosyne-native ask "Who calls parse_config?" --db-path graph.db --project demo
-mnemosyne-native chat "What is AuthService?" --db-path graph.db
-mnemosyne-native chat "What does it call?" --session-id SESSION_ID --db-path graph.db
+mnemosyne ask "Who calls parse_config?" --db-path graph.db --project demo
+mnemosyne chat "What is AuthService?" --db-path graph.db
+mnemosyne chat "What does it call?" --session-id SESSION_ID --db-path graph.db
 ```
 
 `ask` is read-only. `chat` requires an existing DB and saves both turns together, returning `session_id` and the assistant's `turn_id`. Resume inherits the original `project`, `scope_id` and `source_channel`; a mismatch or archived session is rejected. History uses the last 10 turns (`MNEMOSYNE_CHAT_CONTEXT_TURNS`, maximum 100). Known credential formats are masked and each turn is capped at 16 KiB. Protect the DB. Unscoped document trees are excluded when filtering.
@@ -57,12 +57,12 @@ Alternatively, set `MNEMOSYNE_LLM=local` (default `http://127.0.0.1:8080/v1`) or
 ### Native ingestion and Wiki
 
 ```sh
-mnemosyne-native ingest add ./notes --db-path graph.db --wiki-root ./wiki --dry-run
-mnemosyne-native ingest add --text "TODO: review" --db-path graph.db --raw-root ./raw
-mnemosyne-native ingest update ./raw --db-path graph.db --prune
-mnemosyne-native ingest extract ./src --db-path graph.db --domain coding --incremental
-mnemosyne-native wiki rebuild --db-path graph.db --wiki-root ./wiki
-mnemosyne-native wiki doctor --db-path graph.db --wiki-root ./wiki
+mnemosyne ingest add ./notes --db-path graph.db --wiki-root ./wiki --dry-run
+mnemosyne ingest add --text "TODO: review" --db-path graph.db --raw-root ./raw
+mnemosyne ingest update ./raw --db-path graph.db --prune
+mnemosyne ingest extract ./src --db-path graph.db --domain coding --incremental
+mnemosyne wiki rebuild --db-path graph.db --wiki-root ./wiki
+mnemosyne wiki doctor --db-path graph.db --wiki-root ./wiki
 ```
 
 Use an initialized graph **without lifecycle revisions**. Remove `--dry-run` to commit per file. `update --stats` only compares hashes; `--prune` removes missing cache entries, not old facts. Unscoped long text also gets a searchable summary tree. Public HTTP(S) requires curl and UTF-8; URL snapshots default to `~/mnemosyne/raw`. Inline snapshots require `--raw-root`. Protect snapshots: they are not redacted. Wiki publication requires `--wiki-root` during ingestion; `--wiki-excerpts` includes masked text. If publication fails after commit, retry `wiki rebuild`. `wiki prune` only plans unless `--apply-tombstones` is given.
@@ -71,17 +71,17 @@ Extraction uses local rules (`daily`, `legal`, `coding`) and Tree-sitter by defa
 
 ## Standalone graph CLI
 
-`mnemosyne-native` uses bundled SQLite, not Python or the extension wheel. Build from the repository root with a stable Rust toolchain and a C compiler:
+`mnemosyne` uses bundled SQLite, not Python or the extension wheel. Build from the repository root with a stable Rust toolchain and a C compiler:
 
 ```sh
-cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --no-default-features --features cli --bin mnemosyne-native
-mnemosyne-core/target/release/mnemosyne-native graph stats --db-path ./knowledge.db
-mnemosyne-core/target/release/mnemosyne-native graph query 'entity:task[*]@project:alpha' --db-path ./knowledge.db
-mnemosyne-core/target/release/mnemosyne-native graph search 'budget' --db-path ./knowledge.db
-mnemosyne-core/target/release/mnemosyne-native graph path start end --db-path ./knowledge.db
+cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --bin mnemosyne
+mnemosyne-core/target/release/mnemosyne graph stats --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne graph query 'entity:task[*]@project:alpha' --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne graph search 'budget' --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne graph path start end --db-path ./knowledge.db
 ```
 
-The separate release asset is named `mnemosyne-native-<platform>` (`.exe` on Windows). Its version is the **core** version. The normal installer still installs the full application.
+The separate release asset is named `mnemosyne-<platform>` (`.exe` on Windows). Its version is the **core** version. The normal installer still installs the full application.
 
 Use a local knowledge graph, not an evidence or experience DB. Graph queries open an existing file read-only, defaulting to `~/mnemosyne/graph/knowledge.db` with the legacy path fallback. Each query sees one snapshot including committed WAL changes. SQLite may need access to WAL sidecars. An absent FTS index uses LIKE.
 
@@ -91,18 +91,18 @@ Use a local knowledge graph, not an evidence or experience DB. Graph queries ope
 
 Always specify `--db-path` for writes and lifecycle commands. Only `graph init` creates a new graph; it refuses to overwrite one.
 
-- `mnemosyne-native graph backup --db-path ./knowledge.db` saves a complete SQLite snapshot including committed WAL data as `knowledge.db.backup-<id>.bak`. Protect it like the original: it includes private tables, not just visible entities.
-- `mnemosyne-native graph migrate --db-path ./knowledge.db` takes its own `knowledge.db.pre-lifecycle-<id>.bak` before upgrading a recognized pre-lifecycle graph. No separate backup command is required. It holds the writer lock through verification and schema changes. If the DDL fails, the verified backup remains and the schema rolls back. An intact current graph returns `current` with `backup_path: null`; a partial lifecycle installation is rejected.
+- `mnemosyne graph backup --db-path ./knowledge.db` saves a complete SQLite snapshot including committed WAL data as `knowledge.db.backup-<id>.bak`. Protect it like the original: it includes private tables, not just visible entities.
+- `mnemosyne graph migrate --db-path ./knowledge.db` takes its own `knowledge.db.pre-lifecycle-<id>.bak` before upgrading a recognized pre-lifecycle graph. No separate backup command is required. It holds the writer lock through verification and schema changes. If the DDL fails, the verified backup remains and the schema rolls back. An intact current graph returns `current` with `backup_path: null`; a partial lifecycle installation is rejected.
 - To restore, copy the verified `backup_path` to a **new, unused path**. Never overwrite a live DB or reuse its WAL sidecars. Open the copy with the appropriate app version or migrate the copy. The full app uses the same Rust migration with `GRAPH_MIGRATION_FORMAT = 1` and initializes long-document, chat and Slack tables separately. Older wheels and Python-only installs retain the Python migration.
 
 ```sh
-mnemosyne-native graph init --db-path ./new.db
-echo '{"action":"create","kind":"entity","id":"a","type":"task","name":"Plan"}' | mnemosyne-native graph write - --db-path ./new.db
-mnemosyne-native lifecycle apply observe.json --db-path ./new.db
-mnemosyne-native lifecycle apply extracted.json --db-path ./new.db --wiki-root ./wiki
-mnemosyne-native lifecycle rebuild --db-path ./new.db --wiki-root ./wiki
-mnemosyne-native lifecycle status --db-path ./new.db
-mnemosyne-native lifecycle inspect source meeting:123 --db-path ./new.db
+mnemosyne graph init --db-path ./new.db
+echo '{"action":"create","kind":"entity","id":"a","type":"task","name":"Plan"}' | mnemosyne graph write - --db-path ./new.db
+mnemosyne lifecycle apply observe.json --db-path ./new.db
+mnemosyne lifecycle apply extracted.json --db-path ./new.db --wiki-root ./wiki
+mnemosyne lifecycle rebuild --db-path ./new.db --wiki-root ./wiki
+mnemosyne lifecycle status --db-path ./new.db
+mnemosyne lifecycle inspect source meeting:123 --db-path ./new.db
 ```
 
 `graph write` takes one UTF-8 JSON file or `-` for stdin. Use `create` or `update` with `kind`, `id` and a complete `properties` object (optional on create). Entities require `type` and `name`; updates can skip an identical `source_content` with `skip_if_unchanged: true`. New relations require `source_id`, `target_id` and `relation_type`; updates cannot rewire them. Set `scope_id` and `source_channel` only on creation. Endpoints must be live and in the same scope. Isolated, tombstoned and lifecycle-managed records cannot be edited directly.
@@ -112,11 +112,11 @@ For managed evidence use the [same v1 requests](../README.md) (`observe`, `repla
 ### Projects and scopes
 
 ```sh
-mnemosyne-native project register . --name alpha --db-path ./knowledge.db
-mnemosyne-native project show alpha --db-path ./knowledge.db
-mnemosyne-native scope create topic Notes --parent-id "$PROJECT_SCOPE_ID" --db-path ./knowledge.db
-mnemosyne-native scope create session Today --parent-id "$TOPIC_ID" --db-path ./knowledge.db
-mnemosyne-native scope visible "$TOPIC_ID" --db-path ./knowledge.db
+mnemosyne project register . --name alpha --db-path ./knowledge.db
+mnemosyne project show alpha --db-path ./knowledge.db
+mnemosyne scope create topic Notes --parent-id "$PROJECT_SCOPE_ID" --db-path ./knowledge.db
+mnemosyne scope create session Today --parent-id "$TOPIC_ID" --db-path ./knowledge.db
+mnemosyne scope visible "$TOPIC_ID" --db-path ./knowledge.db
 ```
 
 Use the returned `scope_id` from registration, then `id` from scope creation. Both accept `--metadata` as a JSON object. Registration hashes the canonical directory path, creates one root atomically and reuses its ID on retry. `project list` and `show [NAME_OR_HASH]` count direct visible entities only. Omit the identifier for the detected project. `project migrate` backfills unregistered scopes containing visible entities; it does not upgrade the DB schema. `project unregister NAME_OR_HASH` preserves the scope and its records.
@@ -128,10 +128,10 @@ Use the returned `scope_id` from registration, then `id` from scope creation. Bo
 ### Local document indexing
 
 ```bash
-mnemosyne-native graph init --db-path ./documents.db
-mnemosyne-native ingest index ./notes --exclude ./notes/private --db-path ./documents.db --dry-run
-mnemosyne-native ingest index ./notes --exclude ./notes/private --db-path ./documents.db
-mnemosyne-native graph search "release" --db-path ./documents.db
+mnemosyne graph init --db-path ./documents.db
+mnemosyne ingest index ./notes --exclude ./notes/private --db-path ./documents.db --dry-run
+mnemosyne ingest index ./notes --exclude ./notes/private --db-path ./documents.db
+mnemosyne graph search "release" --db-path ./documents.db
 ```
 
 Use a **dedicated current graph**. The first commit starts lifecycle tracking: unversioned `ingest add/update` will then refuse that DB. This local command stores resolved paths, headings and **body text** as searchable evidence, including previous versions in history and backups. Common credential patterns are masked before splitting, not a guarantee of secrecy. Protect the DB and any published Wiki. No provider, raw copy, automatic Wiki publication or semantic entity extraction is involved.
@@ -144,11 +144,11 @@ Use a **dedicated current graph**. The first commit starts lifecycle tracking: u
 ### Code indexing
 
 ```bash
-mnemosyne-native ingest extract ./src
-mnemosyne-native graph init --db-path ./code.db
-mnemosyne-native ingest index ./src --code --exclude ./src/vendor --db-path ./code.db --dry-run
-mnemosyne-native ingest index ./src --code --exclude ./src/vendor --db-path ./code.db
-mnemosyne-native graph query 'relation:calls' --db-path ./code.db
+mnemosyne ingest extract ./src
+mnemosyne graph init --db-path ./code.db
+mnemosyne ingest index ./src --code --exclude ./src/vendor --db-path ./code.db --dry-run
+mnemosyne ingest index ./src --code --exclude ./src/vendor --db-path ./code.db
+mnemosyne graph query 'relation:calls' --db-path ./code.db
 ```
 
 `ingest extract` prints declaration JSON without a DB. Treat it as source: it may contain signatures, defaults and docstrings. `--code` selects only `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.go` and `.rs` instead of text. Recursive discovery skips dot paths, links, `node_modules`, `target`, `venv` and `__pycache__`. No code execution or model calls. Use UTF-8 files up to 2 MiB for standalone extraction and indexing. A syntax error or more than 5,000 declarations, imports and calls rejects that file's replacement, preserving the previous revision; the file is listed in `skipped_files` and the other files are still indexed. A project graph also skips files over 2 MiB this way and keeps a new skipped file out of the graph. Parse failures are remembered by content hash in `lifecycle_project_skipped`, so later scans do not parse the same bytes again; a changed file, `--full-scan` or a release that updates the parser retries it. TypeScript import types such as `f<typeof import("m")>()`, which the bundled grammar misreads, are parsed with the import masked and are not recorded as imports. The same per-file lifecycle, scope, history and backup rules as text indexing apply.
@@ -160,11 +160,11 @@ With a `GRAPH_CODE_FORMAT = 1` wheel, `TreeSitterExtractor`, the coding pipeline
 ### Project dependency graph
 
 ```bash
-mnemosyne-native graph init --db-path ./project.db
-mnemosyne-native project register ./repo --name demo --db-path ./project.db
-mnemosyne-native ingest index ./repo --code --project-graph --db-path ./project.db --dry-run
-mnemosyne-native ingest index ./repo --code --project-graph --db-path ./project.db
-mnemosyne-native graph query 'relation:depends_on' --project demo --db-path ./project.db
+mnemosyne graph init --db-path ./project.db
+mnemosyne project register ./repo --name demo --db-path ./project.db
+mnemosyne ingest index ./repo --code --project-graph --db-path ./project.db --dry-run
+mnemosyne ingest index ./repo --code --project-graph --db-path ./project.db
+mnemosyne graph query 'relation:depends_on' --project demo --db-path ./project.db
 ```
 
 Use the exact registered root. Its scope is automatic; a different scope or mixing per-file `--code` indexing in this scope is rejected. Registered subprojects are excluded. The app CLI and `index_documents(..., code=True, project_graph=True)` require a `GRAPH_PROJECT_CODE_FORMAT = 1` wheel.
@@ -202,7 +202,7 @@ A content-only edit advances the source version but unchanged evidence keeps its
 ### Watch mode
 
 ```sh
-mnemosyne-native ingest watch ./repo --db-path ./project.db --exclude ./repo/vendor
+mnemosyne ingest watch ./repo --db-path ./project.db --exclude ./repo/vendor
 ```
 
 Run in the foreground at the registered root; stop with Ctrl-C. `mnemosyne ingest watch` uses the same Rust watcher with a `GRAPH_PROJECT_WATCH_FORMAT = 1` wheel. Use the same `--exclude` paths and `--source-channel` as for `ingest index --code --project-graph`. Watch writes to the graph; preview the scope with the one-shot command and `--dry-run` first.

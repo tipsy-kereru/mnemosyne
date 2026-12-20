@@ -48,202 +48,29 @@ Knowledge Graph (SQLite)
 
 ## Installation
 
-Two install paths. **Most users want the binary** — no Python, no pip, no virtualenv.
+From v0.21.0 `mnemosyne` is one Rust executable with bundled SQLite. No Python, virtual environment or companion files. [Install a release](docs/BINARY_INSTALL.md) or [build from source](docs/BINARY_BUILD.md).
 
-### Option A: Single binary (no Python required)
-
-The `mnemosyne` CLI ships as a self-contained binary per platform, with CPython
-embedded. Download from [GitHub Releases](https://github.com/tipsy-kereru/mnemosyne/releases)
-or use the one-line installer:
-
-```bash
-# Linux + macOS (curl | sh) - Latest version
-curl -fsSL https://raw.githubusercontent.com/tipsy-kereru/mnemosyne/main/install.sh | sh
-
-# Specific version (e.g., v0.7.0)
-curl -fsSL https://raw.githubusercontent.com/tipsy-kereru/mnemosyne/main/install.sh | sh -s -- --version 0.7.0
-
-# Force reinstall
-curl -fsSL https://raw.githubusercontent.com/tipsy-kereru/mnemosyne/main/install.sh | sh -s -- --force
-
-# Windows (PowerShell 5.1+)
-iwr https://github.com/tipsy-kereru/mnemosyne/releases/latest/download/install.ps1 -UseBasicParsing | iex
+```sh
+cargo install --locked --path mnemosyne-core
+mnemosyne --version
 ```
-
-- Installs to `~/.local/bin/mnemosyne` (Linux/macOS) or
-  `%LOCALAPPDATA%\Programs\mnemosyne\` (Windows). Override with
-  `MNEMOSYNE_INSTALL_DIR` (e.g., `MNEMOSYNE_INSTALL_DIR=$HOME/bin`).
-- Refuses to overwrite an existing install unless you force it. **The flags are
-  for the installer, not curl** — pass them via `sh -s --` or an env var:
-  `curl ... | sh -s -- --force` or `MNEMOSYNE_FORCE=1 curl ... | sh`.
-  (`curl ... --force | sh` does *not* forward `--force` to the installer.)
-- Verifies SHA256 against `SHA256SUMS.txt` before install; aborts on mismatch.
-- Supported release platforms: **linux-x86_64, darwin-arm64, windows-x86_64**.
-  Windows ships a self-contained EXE; Linux arm64 and macOS x86_64 are not shipped.
-  See [binary installation details](docs/BINARY_INSTALL.md#windows-build-and-runtime).
-- macOS/Windows binaries are **unsigned**. macOS Gatekeeper block → run once:
-  `xattr -d com.apple.quarantine /usr/local/bin/mnemosyne`.
-- Windows 11 **Smart App Control** blocks the unsigned EXE, and SmartScreen's
-  "Run anyway" does not apply to it. Run mnemosyne from a Python environment
-  instead; see
-  [Windows Smart App Control](docs/BINARY_INSTALL.md#windows-smart-app-control).
-- Binary size varies by platform; see the release assets. Windows uses PyInstaller; Linux/macOS use PyOxidizer with companion runtime files.
-- SLM (GLiNER2) and PDF parsing are **optional extras, not yet shipped as
-  sidecar extensions** — the `mnemosyne extension install` registry repos are
-  not published yet (tracked in ISSUE-0011, follow-up release). For now, install
-  them via the pip path: `pip install "mnemosyne-kg[semantic]"` (GLiNER2) or
-  `[deterministic]` / `[all]`.
-
-Full details, cosign signature verification, man pages, troubleshooting:
-[docs/BINARY_INSTALL.md](docs/BINARY_INSTALL.md).
-
-### Option B: pip from GitHub (Python 3.11+, power users)
-
-**Requirements:** Python 3.11 or later (3.13 recommended).
-
-```bash
-# Install latest from GitHub
-pip install "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-
-# Install specific version (e.g., v0.7.0)
-pip install "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git@v0.7.0"
-
-# Force reinstall
-pip install --force-reinstall "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git@v0.7.0"
-
-# With ingest extras (LLM extraction, URL fetching)
-pip install "mnemosyne-kg[ingest] @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-
-# With deterministic extraction (tree-sitter, zero LLM)
-pip install "mnemosyne-kg[deterministic] @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-
-# Everything
-pip install "mnemosyne-kg[all] @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-```
-
-After installation, CLI commands are available:
-
-```bash
-mnemosyne --version       # verify install
-mnemosyne add --help      # ingest files, URLs, or text
-mnemosyne query --stats   # graph statistics
-mnemosyne wiki doctor     # wiki health check
-```
-
-### Update
-
-```bash
-# pip
-pip install --upgrade "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-
-# uv
-uv pip install --upgrade "mnemosyne-kg @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-```
-
-### Agent integration (Claude Code / Codex / others)
-
-Mnemosyne integrates with AI coding agents through three complementary paths. Install the ones that match your workflow.
-
-**1. Auto-sync hooks** — the agent edits code, the wiki follows automatically.
-
-`mnemosyne config hook install` writes PostToolUse hooks so every `Write`/`Edit` the agent makes triggers `mnemosyne add <file>` and refreshes the graph + wiki. Supported targets: `git` (post-commit), `claude` (Claude Code `settings.json`), `codex`, `gemini`, `copilot`.
-
-```bash
-mnemosyne config hook install              # git + claude (default)
-mnemosyne config hook install claude codex # pick targets
-mnemosyne config hook status               # what's installed
-mnemosyne config hook remove claude        # uninstall one target
-```
-
-**2. Agent skill** — `/mnemosyne` in Claude Code for explicit ingest/query/extract.
-
-```bash
-mnemosyne config skill install                       # ~/.claude/skills/mnemosyne/ (Claude Code)
-mnemosyne config skill install --target agents       # ~/.agents/skills/ (framework-agnostic)
-mnemosyne config skill install --force               # reinstall
-mnemosyne config skill install --path ~/my-agent/skills
-```
-
-**3. MCP server** — 15+ tools callable in-conversation (read, write, wiki maintenance, NL ask/chat).
-
-```bash
-mnemosyne mcp serve                            # start the server
-mnemosyne mcp install --client claude-desktop  # print config snippet
-mnemosyne mcp install --client hermes
-mnemosyne mcp install --client openclaw
-```
-
-**Typical setup for a project under development:**
-
-```bash
-cd ~/my-project
-mnemosyne add . --domain coding     # seed graph + wiki from current code
-mnemosyne config hook install claude       # auto-sync as the agent edits
-mnemosyne mcp install --client claude-desktop
-```
-
-After this, Claude Code editing the project keeps the wiki live, and you can ask it questions like *"which functions call authenticate?"* via the MCP tools or the `/mnemosyne` skill. Codex gets the same auto-sync via `mnemosyne config hook install codex` (hook-only; for querying from Codex, call the `mnemosyne` CLI directly).
-
-See [MANUAL.md §3.8](MANUAL.md#38-agent-integration--hooks-skill-mcp) for the full reference.
-
-### From source (for contributors)
-
-```bash
-git clone https://github.com/tipsy-kereru/mnemosyne.git
-cd mnemosyne
-
-# Core only
-pip install -e .
-
-# With deterministic extraction (tree-sitter)
-pip install -e ".[deterministic]"
-
-# With semantic extraction (GLiNER2, torch)
-pip install -e ".[semantic]"
-
-# Development (lint, type-check, test)
-pip install -e ".[dev]"
-
-# Everything
-pip install -e ".[all]"
-```
-
-### Extras
-
-| Extra | Includes | Use Case |
-|-------|----------|----------|
-| `deterministic` | tree-sitter, SpaCy | Zero-LLM code extraction |
-| `semantic` | GLiNER2, torch, transformers | Local SLM entity extraction |
-| `ingest` | requests, anthropic, httpx | URL fetching, LLM-based extraction |
-| `all` | deterministic + semantic | Full local extraction |
-| `dev` (dependency-group) | pytest, ruff, tree-sitter, all ingest deps | Contributing |
 
 ## Quick Start
 
-```bash
-# 1. Install from GitHub
-pip install "mnemosyne-kg[all] @ git+https://github.com/tipsy-kereru/mnemosyne.git"
-# or from a local clone:
-# pip install -e ".[all]"
-
-# 2. Add a source to the knowledge graph and the LLM Wiki
-mnemosyne add ./notes/meeting.md --domain daily
-# graph  → ~/mnemosyne/graph/knowledge.db
-# wiki   → ~/mnemosyne/wiki/{index.md,log.md,sources/,entities/}
-
-# 3. Query the knowledge graph
-mnemosyne query --stats
-mnemosyne query --query "search:authenticate"
-mnemosyne query --query "entity:function[parse_config]"
-
-# 4. Extract code entities from a project
-mnemosyne extract src/ --domain coding --format json
-
-# 5. Check wiki health
-mnemosyne wiki doctor
+```sh
+mnemosyne graph init --db-path graph.db
+mnemosyne config set graph.db_path "$PWD/graph.db"
+mnemosyne ingest add --text "TODO: review budget" --db-path graph.db
+mnemosyne graph stats
+mnemosyne ask "What needs review?" --db-path graph.db
+mnemosyne serve start --db-path graph.db
 ```
 
+For an existing graph, skip initialization. Stop writers before an explicit `graph migrate --db-path FILE`. Installation never migrates data. Replace old MCP launcher paths with the absolute path to `mnemosyne` and arguments `mcp serve --db-path FILE`. See the [Rust guide](docs/RUST_CORE_GUIDE.md) and `mnemosyne --help` for the native command set, including `retention`, `sync obsidian`, `config hook` and `mcp install`.
+
 ## CLI Reference
+
+The following legacy examples describe the **optional Python package**. Install with `pip install .` (Python 3.11+) and use `mnemosyne-python` instead of `mnemosyne` for those commands. Onyx, extensions, experience, evidence, the 3D viewer and `mnemosyne-slack` are not part of the native binary. Rust never launches this package.
 
 ### Top-level commands
 
@@ -332,7 +159,7 @@ also switch to a full refresh for broad changes.
 With `GRAPH_READ_FORMAT = 2`, `KnowledgeGraph` reads entities, relations and
 history, runs search and traverses visible paths on the same SQLite connection.
 The Python query path remains available without a compatible wheel.
-The separate [`mnemosyne-native` CLI](docs/RUST_CORE_GUIDE.md#standalone-graph-cli)
+The [`mnemosyne` CLI](docs/RUST_CORE_GUIDE.md#standalone-graph-cli)
 can initialize, query and write local graphs, publish with `lifecycle apply --wiki-root`
 and recover the Wiki with `lifecycle rebuild` without Python. `status` and `inspect`
 are also available. Use `graph backup --db-path FILE` for a snapshot or
@@ -783,7 +610,7 @@ python -m mnemosyne.extraction.deterministic.code_parser ~/project \
 ```
 
 Supported grammars: **Python, JavaScript/JSX, TypeScript, TSX, Go, Rust**.
-`mnemosyne-native ingest extract ./src` prints declarations without Python.
+`mnemosyne ingest extract ./src` prints declarations without Python.
 Use `ingest index ./src --code --db-path ./code.db` on a dedicated initialized
 graph to search modules, definitions, imports and calls. See
 [code indexing](docs/RUST_CORE_GUIDE.md#code-indexing).

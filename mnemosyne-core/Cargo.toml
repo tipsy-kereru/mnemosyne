@@ -1,6 +1,7 @@
 [package]
 name = "mnemosyne-core"
-version = "0.20.0"
+version = "0.21.0"
+default-run = "mnemosyne"
 edition = "2021"
 
 [lib]
@@ -8,17 +9,18 @@ name = "mnemosyne_core"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "mnemosyne-native"
+name = "mnemosyne"
 path = "src/main.rs"
 required-features = ["cli"]
 
 [features]
-default = ["rusqlite/bundled"]
+default = ["cli"]
 python = ["dep:pyo3", "dep:rayon"]
 host-sqlite = ["python", "rusqlite/loadable_extension"]
-cli = ["rusqlite/bundled", "dep:clap"]
+cli = ["rusqlite/bundled", "dep:clap", "dep:httparse"]
 
 [dependencies]
+httparse = { version = "1", optional = true }
 miniz_oxide = "0.9"
 notify = "9"
 tree-sitter = "0.25"

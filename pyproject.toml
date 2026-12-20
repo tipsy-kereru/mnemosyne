@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mnemosyne-kg"
-version = "0.20.0"
+version = "0.21.0"
 description = "Local-first, zero-API-cost knowledge memory system for AI agents"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -47,7 +47,7 @@ Documentation = "https://github.com/user/mnemosyne-knowledge-graph#readme"
 Issues = "https://github.com/user/mnemosyne-knowledge-graph/issues"
 
 [project.scripts]
-mnemosyne = "mnemosyne.cli:main"
+mnemosyne-python = "mnemosyne.cli:main"
 mnemosyne-query = "mnemosyne.graph.cli:main"
 mnemosyne-extract = "mnemosyne.extraction.cli:main"
 mnemosyne-add = "mnemosyne.ingest.cli:add_main"

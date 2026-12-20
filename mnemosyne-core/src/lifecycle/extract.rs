@@ -7,7 +7,25 @@ use std::{borrow::Cow, sync::LazyLock};
 
 pub(super) mod model;
 
-pub(super) fn text(content: &str, domain: &str, model: Option<&str>) -> Result<Value> {
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum Model<'a> {
+    Command(&'a str),
+    Local { base: String, name: String },
+}
+
+impl<'a> Model<'a> {
+    pub(super) fn configured(command: Option<&'a str>) -> Option<Self> {
+        command.map(Self::Command).or_else(|| {
+            answer::local::endpoint().map(|base| Self::Local {
+                base,
+                name: std::env::var("MNEMOSYNE_LLM_MODEL").unwrap_or_default(),
+            })
+        })
+    }
+}
+
+pub(super) fn text(content: &str, domain: &str, model: Option<&Model>) -> Result<Value> {
     let hint = match domain {
         "coding" => "function, class, module, api, bug, feature, test, dependency",
         "daily" => "task, person, place, event, habit, preference, note",
@@ -20,8 +38,8 @@ pub(super) fn text(content: &str, domain: &str, model: Option<&str>) -> Result<V
         let content = document::redact(Cow::Borrowed(content));
         let mut headings = Vec::new();
         for chunk in chunks(&content) {
-            if let Some(path) = model {
-                model::extract(&mut graph, path, domain, hint, chunk)?;
+            if let Some(provider) = model {
+                model::extract(&mut graph, provider, domain, hint, chunk)?;
             } else {
                 graph.rules(chunk, domain, &mut headings);
             }

@@ -16,7 +16,7 @@ struct Job<'a> {
     scope: Option<&'a str>,
     channel: &'a str,
     domain: &'a str,
-    model: Option<&'a str>,
+    model: Option<&'a extract::Model<'a>>,
     args: &'a Value,
     dry: bool,
     stats: bool,
@@ -134,6 +134,9 @@ impl Job<'_> {
                     props = parse(text(row, "properties")?)?;
                 }
                 merge(&mut props, item, source, &stamp)?;
+                if self.action == "obsidian" {
+                    props["obsidian_vault"] = self.args["obsidian_vault"].clone();
+                }
                 let fields = if relation {
                     if old.is_some() {
                         Fields::RelationUpdate
@@ -279,6 +282,10 @@ impl Job<'_> {
         out["raw_path"] = json!(archived_key);
         db.transaction(false,||{
             writable(db)?;
+            if self.action == "obsidian" && self.scope == Some("personal") {
+                db.exec("INSERT INTO scopes(id,scope_type,name,source_channel,created_at)
+                    VALUES('personal','project','personal',?,?) ON CONFLICT(id) DO NOTHING", (self.channel,now()))?;
+            }
             db.document_scope(self.scope)?;
             if self.cached(db,&key)?!=previous{return Err(invalid("source changed during extraction; retry"));}
             self.store(db,&graph,source)?;
@@ -333,6 +340,12 @@ fn raw_root(args: &Value) -> Result<PathBuf> {
 }
 
 pub(super) fn run(db: &Db, action: &str, mut args: Value, model: Option<&str>) -> Result<Value> {
+    let model = if action == "obsidian" {
+        None
+    } else {
+        extract::Model::configured(model)
+    };
+    let model = model.as_ref();
     db.require_intact()?;
     let stats = args["stats"] == true;
     let dry = stats || args["dry_run"] == true;
@@ -347,17 +360,31 @@ pub(super) fn run(db: &Db, action: &str, mut args: Value, model: Option<&str>) -
         args["scope_id"] = row["id"].clone();
     }
     let scope = args["scope_id"].as_str();
-    db.document_scope(scope)?;
+    let vault = action == "obsidian";
+    if vault && scope == Some("personal") {
+        // The default project is materialized only with the first committed vault file.
+        db.validate_scope(scope)?;
+    } else {
+        db.document_scope(scope)?;
+    }
     let channel = args["source_channel"].as_str().unwrap_or("mcp").trim();
     if channel.is_empty() || db.isolated(channel) {
         return Err("invalid or isolated source channel".into());
     }
     let domain = args["domain"].as_str().unwrap_or("daily");
-    if !matches!(domain, "daily" | "coding" | "legal") {
+    let auto = vault && domain == "auto";
+    if !auto && !matches!(domain, "daily" | "coding" | "legal") {
         return Err("invalid domain".into());
     }
-    let namespace = sha256(&encode(&(scope, channel, domain, model))?);
-    let job = Job {
+    let namespace = |domain: &str| {
+        let key = (scope, channel, domain, model);
+        if vault {
+            digest(&(key, &args["obsidian_vault"]))
+        } else {
+            digest(&key)
+        }
+    };
+    let mut job = Job {
         action,
         scope,
         channel,
@@ -366,7 +393,7 @@ pub(super) fn run(db: &Db, action: &str, mut args: Value, model: Option<&str>) -
         args: &args,
         dry,
         stats,
-        namespace,
+        namespace: namespace(domain)?,
     };
     let mut results = Vec::new();
     let mut errors = Vec::new();
@@ -400,6 +427,7 @@ pub(super) fn run(db: &Db, action: &str, mut args: Value, model: Option<&str>) -
             _ => return Err("provide exactly one target or nonempty text".into()),
         },
         "extract" => Some(PathBuf::from(text(&args, "source")?)),
+        "obsidian" => Some(PathBuf::from(text(&args, "path")?)),
         "update" => Some(match args["path"].as_str() {
             Some(p) => p.into(),
             None => raw_root(&args)?,
@@ -431,34 +459,59 @@ pub(super) fn run(db: &Db, action: &str, mut args: Value, model: Option<&str>) -
         if let Some(wiki) = args["wiki_root"].as_str() {
             excluded.push(wiki.into());
         }
-        let files = documents::collect_files(root, &extensions, &excluded, true)?;
-        if files.is_empty() && !root.is_dir() {
+        let files = match documents::discover(root, &extensions, &excluded, true)? {
+            Some(files) => files,
+            None if vault => return Err("hidden, linked or excluded Obsidian input".into()),
+            None => Vec::new(),
+        };
+        let directory = root.is_dir();
+        if files.is_empty() && !directory {
             return Err("unsupported or excluded input".into());
         }
+        const DOMAINS: [&str; 3] = ["coding", "daily", "legal"];
         for file in files {
-            match job.file(db, &file) {
-                Ok(v) => results.push(v),
-                Err(e) if root.is_dir() => {
-                    errors.push(json!({"source":file,"error":e.to_string()}))
+            if auto {
+                let inferred = DOMAINS
+                    .into_iter()
+                    .find(|name| {
+                        file.iter()
+                            .any(|part| part.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
+                    })
+                    .unwrap_or("daily");
+                if job.domain != inferred {
+                    job.domain = inferred;
+                    job.namespace = namespace(inferred)?;
                 }
+            }
+            match job.file(db, &file) {
+                Ok(v) if vault && directory && v["skip_reason"] == "generated" => (),
+                Ok(v) => results.push(v),
+                Err(e) if directory => errors.push(json!({"source":file,"error":e.to_string()})),
                 Err(e) => return Err(e),
             }
         }
-        if action == "update"
+        if (action == "update" || vault)
             && args["prune"] == true
             && !dry
-            && root.is_dir()
+            && directory
             && errors.is_empty()
             && table_exists(db.conn, "ingest_cache")?
         {
             let base = root.canonicalize()?;
             let base = Path::new(resolved_name(&base)?.as_ref()).to_owned();
-            let prefix = format!("native:{}:", job.namespace);
+            let prefixes = if auto {
+                DOMAINS
+                    .into_iter()
+                    .map(|d| Ok(format!("native:{}:", namespace(d)?)))
+                    .collect::<WriteResult<Vec<_>>>()?
+            } else {
+                vec![format!("native:{}:", job.namespace)]
+            };
             db.transaction(false, || {
                 writable(db)?;
                 for row in db.all("SELECT file_path FROM ingest_cache", ())? {
                     let key = text(&row, "file_path")?;
-                    let path = match key.strip_prefix(&prefix) {
+                    let path = match prefixes.iter().find_map(|prefix| key.strip_prefix(prefix)) {
                         Some(p) => Path::new(p),
                         None if scope.is_none()
                             && model.is_none()
@@ -490,7 +543,11 @@ pub(super) fn run(db: &Db, action: &str, mut args: Value, model: Option<&str>) -
         } else if r["new"] == true {
             new += 1;
         }
-        if !dry && args["wiki_root"].is_string() && r["skip_reason"] != "generated" {
+        if !dry
+            && args["wiki_root"].is_string()
+            && r["skip_reason"] != "generated"
+            && (!vault || r["skipped"] != true)
+        {
             let excerpt = r.as_object_mut().unwrap().remove("source_text");
             sources.push(json!({"ingest_source":r["source"],"content_hash":r["content_hash"],"wiki_excerpts":excerpt.is_some(),"source_text":excerpt}));
         }
@@ -505,7 +562,10 @@ pub(super) fn run(db: &Db, action: &str, mut args: Value, model: Option<&str>) -
         out["results"] = Value::Array(results);
     }
     if !sources.is_empty() {
-        let wiki = json!({"wiki_root":args["wiki_root"],"ingest_sources":sources});
+        let mut wiki = json!({"wiki_root":args["wiki_root"],"ingest_sources":sources});
+        if vault {
+            wiki["vault_scope"] = json!([scope, channel, args["obsidian_vault"]]);
+        }
         match pages::run(db, "rebuild", &wiki) {
             Ok(result) => out["wiki"] = result,
             Err(e) => {

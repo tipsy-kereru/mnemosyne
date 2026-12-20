@@ -15,6 +15,133 @@ fn graph() -> Connection {
 }
 
 #[test]
+fn review_changes_only_metadata_and_preserves_history_and_visibility() -> Result<()> {
+    let conn = graph();
+    conn.execute_batch(
+        r#"UPDATE entities SET scope_id='project' WHERE id='one';
+        UPDATE entities SET properties='{"conflicts":{"role":"private"}}' WHERE id='hidden';"#,
+    )?;
+    let db = Db::new(&conn);
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("wiki");
+    let mut args = json!({"wiki_root":root});
+    let listed = run(&db, "contradictions", &args)?;
+    assert_eq!(listed["count"], 1);
+    assert!(!listed.to_string().contains("private"));
+    assert_eq!(listed["items"][0]["conflict_id"], "c_3b3dc81446");
+    args = json!({"wiki_root":root,"conflict_id":"c_3b3dc81446","resolution":"accepted_existing","note":"reviewed","reviewer":"qa","dry_run":true});
+    let dry = run(&db, "resolve", &args)?;
+    assert_eq!(dry["after"]["review_note"], "reviewed");
+    assert_eq!(run(&db, "contradictions", &args)?, listed);
+    args["dry_run"] = json!(false);
+    let result = run(&db, "resolve", &args)?;
+    assert_eq!(result["before"], listed["items"][0]);
+    assert_eq!(result["after"]["conflict_id"], args["conflict_id"]);
+    assert_eq!(run(&db, "contradictions", &args)?["count"], 0);
+    args["all"] = json!(true);
+    assert_eq!(
+        run(&db, "contradictions", &args)?["items"][0],
+        result["after"]
+    );
+    let props: String = conn.query_row("SELECT h.properties FROM entity_history h JOIN entities e ON h.entity_id=e.id AND e.version=h.version WHERE e.id='one' AND e.scope_id='project' AND e.source_channel='cli' AND h.version=2 AND h.properties=e.properties",(),|r|r.get(0))?;
+    let stored = parse(&props)?;
+    assert!(stored.get("scope_id").is_none());
+    assert_eq!(
+        stored["conflicts"]["role"][0]["incoming"],
+        "token=keep-private"
+    );
+    assert_eq!(stored["conflicts"]["role"][0]["reviewer"], "qa");
+    conn.execute(
+        "INSERT INTO lifecycle_managed(kind,target_id) VALUES ('entity','one')",
+        (),
+    )?;
+    args["resolution"] = json!("unresolved");
+    assert!(run(&db, "resolve", &args)
+        .unwrap_err()
+        .to_string()
+        .contains("lifecycle-managed"));
+    assert_eq!(
+        run(&db, "contradictions", &args)?["items"][0],
+        result["after"]
+    );
+    assert!(!root.exists());
+    Ok(())
+}
+
+#[test]
+fn legacy_scalar_review_keeps_id_and_other_conflicts() -> Result<()> {
+    let conn = graph();
+    conn.execute_batch(r#"UPDATE entities SET properties='{"owner":"alice","conflicts":{"owner":"bob","date":[{"incoming":"later"}]}}' WHERE id='one'"#)?;
+    let db = Db::new(&conn);
+    let temp = tempfile::tempdir()?;
+    let mut args = json!({"wiki_root":temp.path(),"resolution":"ambiguous"});
+    let items = run(&db, "contradictions", &args)?;
+    args["conflict_id"] = items["items"][1]["conflict_id"].clone();
+    let result = run(&db, "resolve", &args)?;
+    assert_eq!(result["after"]["existing"], "alice");
+    assert_eq!(result["after"]["incoming"], "bob");
+    let remaining = run(&db, "contradictions", &args)?;
+    assert_eq!(remaining["items"], json!([items["items"][0]]));
+    args["all"] = json!(true);
+    assert_eq!(
+        run(&db, "contradictions", &args)?["items"][1],
+        result["after"]
+    );
+    Ok(())
+}
+
+#[test]
+fn local_candidates_are_opt_in_scope_isolated_and_preserve_notes() -> Result<()> {
+    let conn = graph();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("wiki");
+    let source = temp.path().join("brief.md");
+    fs::write(&source, "Standup: active token=secret-value")?;
+    conn.execute(
+        "UPDATE entities SET properties=? WHERE id='one'",
+        [
+            json!({"source_file":source,"status":"active","owner":"alice","due date":"2026-01-01"})
+                .to_string(),
+        ],
+    )?;
+    conn.execute_batch(r#"UPDATE entities SET name='Alice',properties='{"state":"inactive","role":"bob","deadline":"2026-01-02"}' WHERE id IN ('two','hidden');
+        INSERT INTO entities(id,type,name,created_at,updated_at,scope_id,properties) VALUES ('other','person','Alice','','','unrelated','{"status":"inactive"}');"#)?;
+    let db = Db::new(&conn);
+    let mut args = json!({"wiki_root":root});
+    let result = run(&db, "semantic-contradictions", &args)?;
+    assert_eq!(
+        result["by_claim_type"],
+        json!({"date":1,"responsibility":1,"status":1})
+    );
+    assert!(!root.exists() && !result.to_string().contains("Standup"));
+    args["write"] = json!(true);
+    let written = run(&db, "semantic-contradictions", &args)?;
+    assert_eq!(
+        result["candidates"][2]["candidate_id"],
+        written["candidates"][2]["candidate_id"]
+    );
+    let page = root.join("review/semantic-contradictions.md");
+    let notes = fs::read_to_string(&page)? + "Keep this review\n";
+    fs::write(&page, notes)?;
+    args["include_raw_excerpts"] = json!(true);
+    let updated = run(&db, "semantic-contradictions", &args)?;
+    assert_eq!(
+        updated["candidates"][2]["evidence"][0]["excerpt_kind"],
+        "raw-source-redacted"
+    );
+    assert!(
+        updated.to_string().contains("Standup") && !updated.to_string().contains("secret-value")
+    );
+    assert!(fs::read_to_string(page)?.ends_with("Keep this review\n"));
+    assert_eq!(
+        run(&db, "status", &args)?["semantic_contradictions"]["open"],
+        3
+    );
+    assert_eq!(run(&db, "contradictions", &args)?["count"], 0);
+    Ok(())
+}
+
+#[test]
 fn dry_run_links_collisions_and_manual_boundaries() -> Result<()> {
     let conn = graph();
     let db = Db::new(&conn);

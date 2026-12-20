@@ -35,31 +35,13 @@ def detect_installation_type() -> InstallationType:
     Detect how Mnemosyne is currently installed.
 
     Detection priority:
-    1. Binary: Has mnemosyne._version module + sys.frozen
-    2. pip: Has importlib.metadata entry for "mnemosyne-kg"
-    3. Dev/source: Returns "0.0.0+unknown" version or has .git directory
+    1. pip: Has importlib.metadata entry for "mnemosyne-kg"
+    2. Dev/source: Returns "0.0.0+unknown" version or has .git directory
 
     Returns:
         InstallationType with type, version, and path information
     """
-    # Try to detect binary installation
-    try:
-        # Binary builds have _version.py baked in at build time
-        from mnemosyne._version import __version__ as version  # type: ignore
-
-        # Check if running as frozen executable (PyOxidizer)
-        if getattr(sys, "frozen", False):
-            executable_path = Path(sys.executable)
-            return InstallationType(
-                type="binary",
-                version=version,
-                executable_path=executable_path,
-                install_path=executable_path.parent,
-            )
-    except ImportError:
-        pass
-
-    # Try to detect pip installation
+    # Native executables manage their own updates.
     try:
         from importlib.metadata import version as _pkg_version
 

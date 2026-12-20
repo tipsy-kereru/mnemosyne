@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-20
+
+### Changed
+- `mnemosyne` is now the Rust executable. Cargo and the release installers no longer build or ship Python, a wheel, or companion runtime files. Point existing `mnemosyne-native` and Python MCP launchers at `mnemosyne mcp serve --db-path FILE`.
+- Install the optional Python package separately for `mnemosyne-python` (including Onyx, extensions, evidence, experience and the 3D viewer) or `mnemosyne-slack`. The native CLI never falls back to Python.
+
+### Added
+- Local HTTP API, configuration, hooks, skill and MCP installation, retention, Obsidian sync, contradiction review and verified executable updates in Rust. Local OpenAI-compatible extraction is opt-in.
+- Explicit database initialization and migration remain separate from installation.
+
 ## [0.20.0] - 2026-12-20
 
 ### Added

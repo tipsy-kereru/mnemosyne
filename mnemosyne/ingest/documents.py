@@ -220,7 +220,7 @@ def _index(
             raise ValueError("file change options require --project-graph")
         if getattr(native, "GRAPH_PROJECT_CACHE_FORMAT", None) != 1:
             raise ValueError(
-                "file change options require a GRAPH_PROJECT_CACHE_FORMAT=1 wheel or mnemosyne-native"
+                "file change options require a GRAPH_PROJECT_CACHE_FORMAT=1 wheel or the Rust mnemosyne CLI"
             )
         scan = (list(changed_paths), git_changes, full_scan)
     if project_graph:
@@ -228,7 +228,7 @@ def _index(
             raise ValueError("--project-graph requires --code")
         if getattr(native, "GRAPH_PROJECT_CODE_FORMAT", None) != 1:
             raise ValueError(
-                "project graph indexing requires a GRAPH_PROJECT_CODE_FORMAT=1 wheel or mnemosyne-native"
+                "project graph indexing requires a GRAPH_PROJECT_CODE_FORMAT=1 wheel or the Rust mnemosyne CLI"
             )
         return json.loads(
             native.index_documents(
@@ -238,7 +238,7 @@ def _index(
     if code:
         if getattr(native, "GRAPH_CODE_FORMAT", None) != 1:
             raise ValueError(
-                "code indexing requires a GRAPH_CODE_FORMAT=1 wheel or mnemosyne-native"
+                "code indexing requires a GRAPH_CODE_FORMAT=1 wheel or the Rust mnemosyne CLI"
             )
         return json.loads(
             native.index_documents(conn, path, scope, channel, list(excluded), dry_run, True)
@@ -369,7 +369,7 @@ def watch_project(
     """Stream committed project updates as JSON lines until interrupted."""
     core = document_core()
     if getattr(core, "GRAPH_PROJECT_WATCH_FORMAT", None) != 1:
-        raise ValueError("watch requires a GRAPH_PROJECT_WATCH_FORMAT=1 wheel or mnemosyne-native")
+        raise ValueError("watch requires a GRAPH_PROJECT_WATCH_FORMAT=1 wheel or the Rust mnemosyne CLI")
     db = db.resolve(strict=True)
     with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=30)) as conn:
         _cache = core.install_sqlite_driver(conn)

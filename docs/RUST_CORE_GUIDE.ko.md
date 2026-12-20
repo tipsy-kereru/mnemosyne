@@ -2,16 +2,16 @@
 
 ## Rust MCP 서버
 
-신뢰하는 로컬 클라이언트에서 `mnemosyne-native mcp serve --db-path FILE`로 실행합니다. 경로를 생략하면 기본 그래프를 사용합니다. 세션당 기존 DB 하나를 열며 생성·이관은 하지 않습니다. 필요하면 `graph init` 또는 `graph migrate`를 먼저 실행하세요. 요청은 UTF-8 JSON-RPC 한 줄당 최대 8 MiB입니다.
+신뢰하는 로컬 클라이언트에서 `mnemosyne mcp serve --db-path FILE`로 실행합니다. 경로를 생략하면 기본 그래프를 사용합니다. 세션당 기존 DB 하나를 열며 생성·이관은 하지 않습니다. 필요하면 `graph init` 또는 `graph migrate`를 먼저 실행하세요. 요청은 UTF-8 JSON-RPC 한 줄당 최대 8 MiB입니다.
 
 `mnemosyne_` 접두사가 붙는 도구는 `search`, `query`, `get_entity`, `list_entities`, `stats`, `create_entity`, `update_entity`, `create_relation`, `add`, `update`, `extract`, `wiki_status`, `wiki_lint`, `wiki_rebuild`, `wiki_prune`, `ask`, `chat`입니다. 그래프 생성 시 기본 채널은 `mcp`이며 수정 시 범위와 채널을 유지합니다. requirement, decision, risk, conflict, blocker, release 생성·수정은 `auto_write: true`로 명시적으로 승인하지 않으면 저장하지 않고 `review_pending`을 반환합니다. 로컬 파일 읽기·외부 URL 요청·Wiki 발행이 가능하므로 신뢰하는 클라이언트만 연결하세요.
 
 ### 자연어 질의와 대화
 
 ```sh
-mnemosyne-native ask "parse_config를 누가 호출하나요?" --db-path graph.db --project demo
-mnemosyne-native chat "AuthService는 무엇인가요?" --db-path graph.db
-mnemosyne-native chat "무엇을 호출하나요?" --session-id SESSION_ID --db-path graph.db
+mnemosyne ask "parse_config를 누가 호출하나요?" --db-path graph.db --project demo
+mnemosyne chat "AuthService는 무엇인가요?" --db-path graph.db
+mnemosyne chat "무엇을 호출하나요?" --session-id SESSION_ID --db-path graph.db
 ```
 
 `ask`는 읽기 전용입니다. `chat`은 기존 DB에 질문과 답변을 함께 저장하고 `session_id`와 답변의 `turn_id`를 반환합니다. 이어서 대화할 때는 기존 `project`, `scope_id`, `source_channel`을 물려받습니다. 다른 범위를 지정하거나 보관한 세션을 재개하면 거부합니다. 최근 10개 발화를 사용하며 `MNEMOSYNE_CHAT_CONTEXT_TURNS`로 최대 100개까지 지정합니다. 알려진 인증정보 패턴을 가리고 발화당 16 KiB까지 저장합니다. DB를 보호하세요. 범위를 지정하면 범위 정보가 없는 장문 트리는 검색하지 않습니다.
@@ -23,12 +23,12 @@ mnemosyne-native chat "무엇을 호출하나요?" --session-id SESSION_ID --db-
 ### 독립 수집 및 Wiki
 
 ```sh
-mnemosyne-native ingest add ./notes --db-path graph.db --wiki-root ./wiki --dry-run
-mnemosyne-native ingest add --text "TODO: 검토" --db-path graph.db --raw-root ./raw
-mnemosyne-native ingest update ./raw --db-path graph.db --prune
-mnemosyne-native ingest extract ./src --db-path graph.db --domain coding --incremental
-mnemosyne-native wiki rebuild --db-path graph.db --wiki-root ./wiki
-mnemosyne-native wiki doctor --db-path graph.db --wiki-root ./wiki
+mnemosyne ingest add ./notes --db-path graph.db --wiki-root ./wiki --dry-run
+mnemosyne ingest add --text "TODO: 검토" --db-path graph.db --raw-root ./raw
+mnemosyne ingest update ./raw --db-path graph.db --prune
+mnemosyne ingest extract ./src --db-path graph.db --domain coding --incremental
+mnemosyne wiki rebuild --db-path graph.db --wiki-root ./wiki
+mnemosyne wiki doctor --db-path graph.db --wiki-root ./wiki
 ```
 
 **생명주기 이력이 없는 초기화된 DB**를 사용하세요. `--dry-run`을 빼면 파일마다 커밋합니다. `update --stats`는 해시만 비교하며 `--prune`은 사라진 파일의 캐시만 지웁니다. 범위가 없는 장문에는 검색 가능한 요약 트리도 만듭니다. 공개 HTTP(S) 수집에는 curl과 UTF-8 본문이 필요합니다. URL 원본은 기본 `~/mnemosyne/raw`에, 인라인 원본은 `--raw-root` 지정 시에만 저장합니다. 원본에는 마스킹을 적용하지 않습니다. 수집 중 Wiki 발행은 `--wiki-root` 지정 시에만 수행하며 `--wiki-excerpts`로 마스킹한 발췌문을 포함합니다. 커밋 후 발행 실패 시 `wiki rebuild`로 재시도하세요. `wiki prune`은 `--apply-tombstones` 없이는 계획만 출력합니다.
@@ -37,9 +37,9 @@ mnemosyne-native wiki doctor --db-path graph.db --wiki-root ./wiki
 
 ## 개요
 
-`mnemosyne-core`의 기본 Cargo 라이브러리는 Python이나 CLI 파서 없이 내장 SQLite를 사용합니다. `mnemosyne_core::query`, `write`, `apply`, `ingest`, `project`, `scope`를 프로세스 안에서 호출할 수 있습니다. 그래프 쓰기와 이력 적용에는 DB 경로와 JSON 값을 넘기고, `Watch::run`은 콜백으로 JSON 한 줄씩을 전달합니다. 신뢰된 로컬 작업용이며 클라이언트 권한 검사를 대신하지 않습니다.
+`mnemosyne-core`의 기본 Cargo 라이브러리는 Python 없이 CLI와 내장 SQLite를 사용합니다. `mnemosyne_core::query`, `write`, `apply`, `ingest`, `project`, `scope`를 프로세스 안에서 호출할 수 있습니다. 그래프 쓰기와 이력 적용에는 DB 경로와 JSON 값을 넘기고, `Watch::run`은 콜백으로 JSON 한 줄씩을 전달합니다. 신뢰된 로컬 작업용이며 클라이언트 권한 검사를 대신하지 않습니다.
 
-독립 실행 CLI는 `--features cli`로 빌드합니다. Python 어댑터는 내장 SQLite 대신 Python의 연결을 사용하므로 `--no-default-features --features host-sqlite`로 별도 빌드합니다(maturin 기본 설정).
+CLI는 기본 빌드에 포함됩니다. Python 어댑터는 내장 SQLite 대신 Python의 연결을 사용하므로 `--no-default-features --features host-sqlite`로 별도 빌드합니다(maturin 기본 설정).
 
 일반 Wiki 인덱스는 `WIKI_INDEX_FORMAT = 1`인 코어에서 Rust로 렌더링합니다. Python이 대상 파일과 정렬, 기존 메모를 보존하는 쓰기를 담당합니다. 호환 코어가 없으면 Python이 렌더링합니다. 실제 렌더링 오류를 무시하고 다시 쓰지는 않습니다.
 
@@ -53,7 +53,7 @@ mnemosyne-native wiki doctor --db-path graph.db --wiki-root ./wiki
 
 투영 형식 1~3은 첫 투영 트랜잭션에서 추적 테이블·인덱스·트리거를 만들고 기존 데이터를 한 번 전체 투영합니다. 증분 투영은 영향받는 대상에 근거를 제공한 **모든 출처**를 다시 병합합니다. 현재 보이는 개체가 계속 보인다고 확인되면 그 개체에 연결됐다는 이유만으로 관계를 다시 처리하지 않습니다. 관계 자체가 바뀌거나 개체가 숨겨지거나 복원되면 다시 판정합니다. `replace` 입력은 부분 패치가 아니라 **한 출처의 전체 결과**입니다.
 
-새 DB는 작업 키를 길이순으로 정렬하고 근거 인덱스를 작게 유지합니다. 일반 편집은 기존 테이블을 재구성하지 않습니다. 표준 구조를 이관하려면 점검 시간에 `mnemosyne-native graph migrate --db-path ./knowledge.db`를 실행하세요. 작업·근거 테이블을 재구성할 때는 쓰기 잠금을 유지하고 검증된 `pre-history` 백업에서 행을 읽어 기존 페이지를 재사용합니다. 백업·트랜잭션 로그·임시 정렬 공간이 필요하며 DB 파일 자체를 축소하지는 않습니다. 사용자 정의 인덱스나 뷰 등 의존 객체가 있으면 재구성을 건너뛸 수 있습니다. 인덱스만 변경하면 백업을 만들지 않습니다. 구형 실행 파일은 새 작업 구조에 쓸 수 없으므로 먼저 모든 쓰기 프로그램을 업데이트하세요. 과거 버전의 전체 토큰은 `lifecycle inspect`로 조회합니다.
+새 DB는 작업 키를 길이순으로 정렬하고 근거 인덱스를 작게 유지합니다. 일반 편집은 기존 테이블을 재구성하지 않습니다. 표준 구조를 이관하려면 점검 시간에 `mnemosyne graph migrate --db-path ./knowledge.db`를 실행하세요. 작업·근거 테이블을 재구성할 때는 쓰기 잠금을 유지하고 검증된 `pre-history` 백업에서 행을 읽어 기존 페이지를 재사용합니다. 백업·트랜잭션 로그·임시 정렬 공간이 필요하며 DB 파일 자체를 축소하지는 않습니다. 사용자 정의 인덱스나 뷰 등 의존 객체가 있으면 재구성을 건너뛸 수 있습니다. 인덱스만 변경하면 백업을 만들지 않습니다. 구형 실행 파일은 새 작업 구조에 쓸 수 없으므로 먼저 모든 쓰기 프로그램을 업데이트하세요. 과거 버전의 전체 토큰은 `lifecycle inspect`로 조회합니다.
 
 투영 형식 2·3은 삭제분을 포함해 직접 영향받는 개체·관계 키 수가 관리 대상 수와 교체 전 그래프 행 수의 **각각 90% 이상**이면 전체 투영으로 전환합니다. 연결된 관계를 추가하기 전에 변경량에 비례하는 범위까지만 조회합니다. 90%는 보수적인 기준이며 모든 환경의 최적점은 아닙니다. 두 경로는 병합·이력 규칙을 공유합니다. 형식 1은 증분 방식입니다.
 
@@ -71,17 +71,17 @@ mnemosyne-native wiki doctor --db-path graph.db --wiki-root ./wiki
 
 ## 독립 그래프 CLI
 
-`mnemosyne-native`는 SQLite를 내장하므로 Python 런타임이나 확장 휠이 필요 없습니다. 저장소 루트에서 안정판 Rust 툴체인과 C 컴파일러로 빌드합니다.
+`mnemosyne`는 SQLite를 내장하므로 Python 런타임이나 확장 휠이 필요 없습니다. 저장소 루트에서 안정판 Rust 툴체인과 C 컴파일러로 빌드합니다.
 
 ```sh
-cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --no-default-features --features cli --bin mnemosyne-native
-mnemosyne-core/target/release/mnemosyne-native graph stats --db-path ./knowledge.db
-mnemosyne-core/target/release/mnemosyne-native graph query 'entity:task[*]@project:alpha' --db-path ./knowledge.db
-mnemosyne-core/target/release/mnemosyne-native graph search '예산' --db-path ./knowledge.db
-mnemosyne-core/target/release/mnemosyne-native graph path 시작 끝 --db-path ./knowledge.db
+cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --bin mnemosyne
+mnemosyne-core/target/release/mnemosyne graph stats --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne graph query 'entity:task[*]@project:alpha' --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne graph search '예산' --db-path ./knowledge.db
+mnemosyne-core/target/release/mnemosyne graph path 시작 끝 --db-path ./knowledge.db
 ```
 
-릴리스 파일명은 `mnemosyne-native-<플랫폼>`이며 Windows는 `.exe`가 붙습니다. `--version`은 **코어 버전**입니다. 기존 설치 스크립트는 전체 앱을 설치합니다.
+릴리스 파일명은 `mnemosyne-<플랫폼>`이며 Windows는 `.exe`가 붙습니다. `--version`은 **코어 버전**입니다. 기존 설치 스크립트는 전체 앱을 설치합니다.
 
 Evidence·경험 DB가 아닌 로컬 지식 그래프 DB를 지정하세요. 그래프 조회는 기존 DB를 읽기 전용으로 열고, FTS 색인이 없으면 LIKE로 검색합니다. 기본 경로는 `~/mnemosyne/graph/knowledge.db`이고 기존 앱과 같이 이전 경로도 확인합니다. 조회 한 건은 커밋된 WAL 변경을 포함해 같은 읽기 트랜잭션에서 처리합니다. SQLite가 WAL 보조 파일에 접근해야 할 수 있습니다.
 
@@ -91,18 +91,18 @@ Evidence·경험 DB가 아닌 로컬 지식 그래프 DB를 지정하세요. 그
 
 쓰기와 생명주기 명령에는 반드시 `--db-path`를 지정하세요. `graph init`만 새 그래프를 만들며 기존 파일은 덮어쓰지 않습니다.
 
-- `mnemosyne-native graph backup --db-path ./knowledge.db`는 WAL에 커밋된 내용까지 `knowledge.db.backup-<id>.bak`에 저장합니다. 조회에서 숨긴 데이터와 비공개 테이블까지 포함하므로 원본과 같은 수준으로 보호하세요.
-- `mnemosyne-native graph migrate --db-path ./knowledge.db`는 생명주기 도입 전 그래프를 판별해 `knowledge.db.pre-lifecycle-<id>.bak`을 자동 생성합니다. 별도로 백업을 실행할 필요는 없습니다. 백업 검증부터 스키마 변경까지 다른 쓰기를 차단합니다. 스키마 변경이 실패하면 변경을 롤백하고 검증된 백업은 남깁니다. 이미 이관된 정상 DB는 `current`, `backup_path: null`을 반환하고 일부 생명주기 테이블·보호 트리거만 남은 DB는 거부합니다.
+- `mnemosyne graph backup --db-path ./knowledge.db`는 WAL에 커밋된 내용까지 `knowledge.db.backup-<id>.bak`에 저장합니다. 조회에서 숨긴 데이터와 비공개 테이블까지 포함하므로 원본과 같은 수준으로 보호하세요.
+- `mnemosyne graph migrate --db-path ./knowledge.db`는 생명주기 도입 전 그래프를 판별해 `knowledge.db.pre-lifecycle-<id>.bak`을 자동 생성합니다. 별도로 백업을 실행할 필요는 없습니다. 백업 검증부터 스키마 변경까지 다른 쓰기를 차단합니다. 스키마 변경이 실패하면 변경을 롤백하고 검증된 백업은 남깁니다. 이미 이관된 정상 DB는 `current`, `backup_path: null`을 반환하고 일부 생명주기 테이블·보호 트리거만 남은 DB는 거부합니다.
 - 복구할 때는 `backup_path`의 파일을 **사용한 적 없는 새 경로**에 복사하세요. 실행 중인 DB를 덮어쓰거나 기존 WAL 파일과 섞지 마세요. 복사본을 당시 앱으로 열거나 다시 이관합니다. 전체 앱은 `GRAPH_MIGRATION_FORMAT = 1` 휠에서 같은 Rust 이관 코드를 쓰며 장문 문서·채팅·Slack 테이블은 별도로 초기화합니다. 휠이 없거나 구형이면 기존 Python 경로를 씁니다.
 
 ```sh
-mnemosyne-native graph init --db-path ./new.db
-echo '{"action":"create","kind":"entity","id":"a","type":"task","name":"계획"}' | mnemosyne-native graph write - --db-path ./new.db
-mnemosyne-native lifecycle apply observe.json --db-path ./new.db
-mnemosyne-native lifecycle apply extracted.json --db-path ./new.db --wiki-root ./wiki
-mnemosyne-native lifecycle rebuild --db-path ./new.db --wiki-root ./wiki
-mnemosyne-native lifecycle status --db-path ./new.db
-mnemosyne-native lifecycle inspect source meeting:123 --db-path ./new.db
+mnemosyne graph init --db-path ./new.db
+echo '{"action":"create","kind":"entity","id":"a","type":"task","name":"계획"}' | mnemosyne graph write - --db-path ./new.db
+mnemosyne lifecycle apply observe.json --db-path ./new.db
+mnemosyne lifecycle apply extracted.json --db-path ./new.db --wiki-root ./wiki
+mnemosyne lifecycle rebuild --db-path ./new.db --wiki-root ./wiki
+mnemosyne lifecycle status --db-path ./new.db
+mnemosyne lifecycle inspect source meeting:123 --db-path ./new.db
 ```
 
 `graph write`는 UTF-8 JSON 파일 또는 표준 입력(`-`)으로 한 건을 받습니다. `action`은 `create` 또는 `update`이며 `kind`, `id`와 전체 `properties` 객체를 전달합니다. 생성 시 속성은 생략할 수 있습니다. 개체는 `type`, `name`이 필수이며 갱신 시 `source_content`와 `skip_if_unchanged: true`를 주면 같은 내용은 건너뜁니다. 관계 생성에는 `source_id`, `target_id`, `relation_type`이 필요하며 갱신 시 연결을 바꿀 수 없습니다. `scope_id`와 `source_channel`은 생성 시에만 지정합니다. 양 끝 개체가 같은 범위에 존재해야 합니다. 격리·삭제 표식·생명주기 관리 레코드는 직접 수정할 수 없습니다.
@@ -112,11 +112,11 @@ mnemosyne-native lifecycle inspect source meeting:123 --db-path ./new.db
 ### 프로젝트와 스코프
 
 ```sh
-mnemosyne-native project register . --name alpha --db-path ./knowledge.db
-mnemosyne-native project show alpha --db-path ./knowledge.db
-mnemosyne-native scope create topic Notes --parent-id "$PROJECT_SCOPE_ID" --db-path ./knowledge.db
-mnemosyne-native scope create session Today --parent-id "$TOPIC_ID" --db-path ./knowledge.db
-mnemosyne-native scope visible "$TOPIC_ID" --db-path ./knowledge.db
+mnemosyne project register . --name alpha --db-path ./knowledge.db
+mnemosyne project show alpha --db-path ./knowledge.db
+mnemosyne scope create topic Notes --parent-id "$PROJECT_SCOPE_ID" --db-path ./knowledge.db
+mnemosyne scope create session Today --parent-id "$TOPIC_ID" --db-path ./knowledge.db
+mnemosyne scope visible "$TOPIC_ID" --db-path ./knowledge.db
 ```
 
 등록 결과의 `scope_id`를 프로젝트 ID로, 생성 결과의 `id`를 토픽 ID로 사용하세요. 두 명령 모두 `--metadata`에 JSON 객체를 받습니다. 디렉터리의 정규 경로를 해시해 프로젝트와 루트를 한 번에 등록하며 재시도해도 같은 ID를 반환합니다. `project list`와 `show [이름 또는 해시]`는 해당 스코프에 직접 속한 공개 개체만 집계합니다. 식별자를 생략하면 현재 프로젝트를 감지합니다. `project migrate`는 공개 개체가 있는 미등록 스코프를 등록하며 DB 스키마 이관과는 다릅니다. `project unregister 이름 또는 해시`는 스코프와 데이터를 보존합니다.
@@ -128,10 +128,10 @@ mnemosyne-native scope visible "$TOPIC_ID" --db-path ./knowledge.db
 ### 로컬 문서 색인
 
 ```bash
-mnemosyne-native graph init --db-path ./documents.db
-mnemosyne-native ingest index ./notes --exclude ./notes/private --db-path ./documents.db --dry-run
-mnemosyne-native ingest index ./notes --exclude ./notes/private --db-path ./documents.db
-mnemosyne-native graph search "출시" --db-path ./documents.db
+mnemosyne graph init --db-path ./documents.db
+mnemosyne ingest index ./notes --exclude ./notes/private --db-path ./documents.db --dry-run
+mnemosyne ingest index ./notes --exclude ./notes/private --db-path ./documents.db
+mnemosyne graph search "출시" --db-path ./documents.db
 ```
 
 **별도로 초기화한 최신 그래프**를 사용하세요. 첫 커밋부터 생명주기를 추적하므로 같은 DB에 버전 없는 `ingest add/update`를 실행할 수 없습니다. 절대 경로·제목·**본문**을 검색 근거로 저장하며 이전 버전은 이력과 백업에 남습니다. 분할 전에 알려진 인증정보 패턴을 가리지만 모든 비밀을 제거하지는 않습니다. DB와 발행한 Wiki를 보호하세요. 외부 모델 호출, 원본 파일 복사, 자동 Wiki 발행, 의미 기반 개체 추출은 하지 않습니다.
@@ -144,11 +144,11 @@ mnemosyne-native graph search "출시" --db-path ./documents.db
 ### 코드 색인
 
 ```bash
-mnemosyne-native ingest extract ./src
-mnemosyne-native graph init --db-path ./code.db
-mnemosyne-native ingest index ./src --code --exclude ./src/vendor --db-path ./code.db --dry-run
-mnemosyne-native ingest index ./src --code --exclude ./src/vendor --db-path ./code.db
-mnemosyne-native graph query 'relation:calls' --db-path ./code.db
+mnemosyne ingest extract ./src
+mnemosyne graph init --db-path ./code.db
+mnemosyne ingest index ./src --code --exclude ./src/vendor --db-path ./code.db --dry-run
+mnemosyne ingest index ./src --code --exclude ./src/vendor --db-path ./code.db
+mnemosyne graph query 'relation:calls' --db-path ./code.db
 ```
 
 `ingest extract`는 DB 없이 선언을 JSON으로 출력합니다. 시그니처·기본값·문서 문자열을 포함할 수 있으므로 원본처럼 보호하세요. `--code`는 텍스트 대신 `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.go`, `.rs`만 색인합니다. 디렉터리 순회에서 점 경로, 링크, `node_modules`, `target`, `venv`, `__pycache__`는 제외합니다. 소스 실행이나 모델 호출은 없습니다. 독립 추출과 색인은 파일당 UTF-8 2 MiB까지 지원합니다. 문법 오류 또는 선언·가져오기·호출 합계 5,000개 초과 시 해당 파일을 교체하지 않고 이전 버전을 유지하며, 그 파일은 `skipped_files`에 보고하고 나머지 파일은 계속 색인합니다. 프로젝트 그래프는 2 MiB 초과 파일도 같은 방식으로 건너뛰고, 처음 보는 파일은 그래프에 넣지 않습니다. 파싱 실패는 내용 해시로 `lifecycle_project_skipped`에 기억해 같은 내용을 다시 파싱하지 않으며, 파일이 바뀌거나 `--full-scan`을 쓰거나 릴리스에서 파서가 바뀌면 다시 시도합니다. 내장 문법이 잘못 읽는 `f<typeof import("m")>()` 같은 TypeScript import 타입은 import를 가린 채 파싱하며 import로 기록하지 않습니다. 파일별 커밋·스코프·이력·백업 규칙은 문서 색인과 같습니다.
@@ -160,11 +160,11 @@ mnemosyne-native graph query 'relation:calls' --db-path ./code.db
 ### 프로젝트 의존성 그래프
 
 ```bash
-mnemosyne-native graph init --db-path ./project.db
-mnemosyne-native project register ./repo --name demo --db-path ./project.db
-mnemosyne-native ingest index ./repo --code --project-graph --db-path ./project.db --dry-run
-mnemosyne-native ingest index ./repo --code --project-graph --db-path ./project.db
-mnemosyne-native graph query 'relation:depends_on' --project demo --db-path ./project.db
+mnemosyne graph init --db-path ./project.db
+mnemosyne project register ./repo --name demo --db-path ./project.db
+mnemosyne ingest index ./repo --code --project-graph --db-path ./project.db --dry-run
+mnemosyne ingest index ./repo --code --project-graph --db-path ./project.db
+mnemosyne graph query 'relation:depends_on' --project demo --db-path ./project.db
 ```
 
 등록한 루트 전체가 한 출처입니다. 스코프는 등록에서 결정하며, 다른 스코프를 지정하거나 같은 스코프에서 파일별 `--code` 색인과 섞을 수 없습니다. 별도로 등록한 하위 프로젝트는 제외합니다. 앱 CLI와 `index_documents(..., code=True, project_graph=True)`에는 `GRAPH_PROJECT_CODE_FORMAT = 1` 휠이 필요합니다.
@@ -202,7 +202,7 @@ mnemosyne-native graph query 'relation:depends_on' --project demo --db-path ./pr
 ### 상주 감시
 
 ```sh
-mnemosyne-native ingest watch ./repo --db-path ./project.db --exclude ./repo/vendor
+mnemosyne ingest watch ./repo --db-path ./project.db --exclude ./repo/vendor
 ```
 
 등록한 루트에서 실행하고 Ctrl-C로 종료합니다. `mnemosyne ingest watch`는 `GRAPH_PROJECT_WATCH_FORMAT = 1` 휠에서 같은 Rust 감시기를 사용합니다. `ingest index --code --project-graph`와 동일한 `--exclude`와 `--source-channel`을 사용하세요. 감시는 DB에 쓰므로 먼저 일회성 색인의 `--dry-run`으로 범위를 확인하세요.

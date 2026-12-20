@@ -173,6 +173,7 @@ pub(super) fn rebuild(
     entities: &[Entity],
     args: &Value,
     dry: bool,
+    vault: Option<(&str, &str)>,
 ) -> Result<Vec<PathBuf>> {
     let time = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false);
     let mut used = HashSet::new();
@@ -216,11 +217,20 @@ pub(super) fn rebuild(
     let mut edges = Vec::new();
     let mut adjacent = vec![Vec::new(); entities.len()];
     if !dry {
-        let mut stmt=db.conn.prepare(&format!("SELECT r.source_id,r.target_id,r.relation_type {VISIBLE_RELATIONS} ORDER BY r.source_id,r.relation_type,r.target_id"))?;
-        let mut rows = stmt.query(())?;
+        let mut stmt = db.conn.prepare(&format!(
+            "SELECT r.source_id,r.target_id,r.relation_type {VISIBLE_RELATIONS}
+             AND (?1 IS NULL OR (r.scope_id=?1 AND r.source_channel=?2
+                 AND s.scope_id=?1 AND s.source_channel=?2 AND t.scope_id=?1 AND t.source_channel=?2))
+             ORDER BY r.source_id,r.relation_type,r.target_id"
+        ))?;
+        let mut rows = stmt.query(vault.unzip())?;
         while let Some(row) = rows.next()? {
-            let from = ids[row.get::<_, String>(0)?.as_str()];
-            let to = ids[row.get::<_, String>(1)?.as_str()];
+            let Some(&from) = ids.get(row.get::<_, String>(0)?.as_str()) else {
+                continue;
+            };
+            let Some(&to) = ids.get(row.get::<_, String>(1)?.as_str()) else {
+                continue;
+            };
             let kind = inline(&row.get::<_, String>(2)?);
             adjacent[from].push(edges.len());
             if from != to {

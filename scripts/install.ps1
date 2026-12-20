@@ -102,12 +102,30 @@ try {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
-    Move-Item -Path $BinTmp -Destination $BinPath -Force
+    if (Test-Path -LiteralPath $BinPath) {
+        $item = Get-Item -LiteralPath $BinPath -Force
+        if (-not $Force -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to replace $BinPath"
+        }
+    }
+    $stage = Join-Path $InstallDir ("mnemosyne-" + [guid]::NewGuid().ToString('N') + ".tmp")
+    try {
+        [IO.File]::Copy($BinTmp, $stage)
+        if (Test-Path -LiteralPath $BinPath) {
+            if (-not $Force) { throw "Refusing to replace $BinPath" }
+            [IO.File]::Replace($stage, $BinPath, "$stage.bak")
+            Remove-Item -LiteralPath "$stage.bak"
+        } else {
+            [IO.File]::Move($stage, $BinPath)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage }
+    }
     Write-Info "installed: $BinPath"
 
     # Prepend install dir to user PATH (idempotent — no duplicate entries).
     $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if ($UserPath -notlike "*$InstallDir*") {
+    if (($UserPath -split ';') -notcontains $InstallDir) {
         $NewPath = "$InstallDir;$UserPath"
         [Environment]::SetEnvironmentVariable('Path', $NewPath, 'User')
         Write-Info "prepended $InstallDir to user PATH (open a new shell to update current session)"
@@ -115,7 +133,7 @@ try {
 
     Write-Info "next steps (new shell):"
     Write-Info "  mnemosyne --help"
-    Write-Info "  mnemosyne ingest add . --domain coding   # seed graph + wiki"
+    Write-Info "  mnemosyne graph init --db-path graph.db   # new graph only"
 }
 finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue

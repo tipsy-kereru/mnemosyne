@@ -5,7 +5,7 @@ use extract::model;
 use regex::Regex;
 use std::{collections::HashSet, fmt::Write, path::Path, sync::LazyLock};
 
-mod local;
+pub(super) mod local;
 
 pub(super) fn run(
     conn: &Connection,
@@ -220,7 +220,11 @@ fn generate(
     let Some(base) = local::endpoint() else {
         return Ok(String::new());
     };
-    local::complete(&base, question, &context(graph, history))
+    local::complete(
+        &base,
+        &format!("{SYSTEM}\nEvidence JSON:\n{}", context(graph, history)),
+        question,
+    )
 }
 
 #[cfg(test)]

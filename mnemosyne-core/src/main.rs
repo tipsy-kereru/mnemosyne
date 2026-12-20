@@ -1,5 +1,8 @@
 //! Standalone local graph operations. This target does not link the Python extension.
+mod admin;
+mod http;
 mod mcp;
+mod upgrade;
 use clap::{Parser, Subcommand};
 use mnemosyne_core::{self as core, Ingest, Project, Result, Scope, Watch};
 use serde_json::Value;
@@ -12,7 +15,7 @@ use std::{
 
 #[derive(Parser)]
 #[command(
-    name = "mnemosyne-native",
+    name = "mnemosyne",
     version,
     about = "Read and write a local Mnemosyne graph as JSON, without Python"
 )]
@@ -23,6 +26,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run a local HTTP API.
+    #[command(subcommand)]
+    Serve(Serve),
+    /// Manage local settings, agent skills and hooks.
+    #[command(subcommand)]
+    Config(admin::Config),
+    /// Inspect or tombstone expired conversation content.
+    #[command(subcommand)]
+    Retention(core::Retention),
+    /// Synchronize local knowledge sources.
+    #[command(subcommand)]
+    Sync(Sync),
+    /// Verify and install a newer Rust release.
+    Upgrade(upgrade::Options),
     /// Serve local graph tools over MCP.
     Mcp {
         #[command(subcommand)]
@@ -88,7 +105,21 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum Serve {
+    /// Serve /api/v1 on a loopback address.
+    Start(http::Start),
+}
+
+#[derive(Subcommand)]
+enum Sync {
+    /// Import an Obsidian vault without calling a model.
+    Obsidian(core::Obsidian),
+}
+
+#[derive(Subcommand)]
 enum Mcp {
+    /// Print or explicitly apply a client configuration.
+    Install(admin::Install),
     /// Exchange newline-delimited JSON-RPC on stdin and stdout.
     Serve {
         /// Existing graph. Defaults to the local Mnemosyne database.
@@ -244,50 +275,88 @@ struct WikiOptions {
     format: String,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, serde::Serialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
 enum Wiki {
     Status(WikiOptions),
-    Doctor(WikiOptions),
+    Doctor {
+        #[command(flatten)]
+        #[serde(flatten)]
+        options: WikiOptions,
+        #[arg(long)]
+        strict: bool,
+    },
     Lint {
         #[command(flatten)]
+        #[serde(flatten)]
         options: WikiOptions,
         #[arg(long)]
         strict: bool,
     },
     Rebuild {
         #[command(flatten)]
+        #[serde(flatten)]
         options: WikiOptions,
         #[arg(long)]
         dry_run: bool,
     },
     Prune {
         #[command(flatten)]
+        #[serde(flatten)]
         options: WikiOptions,
         #[arg(long)]
         apply_tombstones: bool,
     },
+    /// List graph conflicts, excluding resolved items unless --all.
+    Contradictions {
+        #[command(flatten)]
+        #[serde(flatten)]
+        options: WikiOptions,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Review one conflict without deleting evidence.
+    Resolve {
+        #[command(flatten)]
+        #[serde(flatten)]
+        options: WikiOptions,
+        conflict_id: String,
+        #[arg(long, value_parser=["unresolved","accepted_existing","accepted_incoming","superseded","ambiguous"])]
+        resolution: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        reviewer: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Find local semantic review candidates.
+    SemanticContradictions {
+        #[command(flatten)]
+        #[serde(flatten)]
+        options: WikiOptions,
+        #[arg(long)]
+        write: bool,
+        #[arg(long)]
+        include_raw_excerpts: bool,
+    },
 }
 
 fn wiki(action: Wiki) -> Result<Value> {
-    let (name, options, flag) = match action {
-        Wiki::Status(o) => ("status", o, None),
-        Wiki::Doctor(o) => ("doctor", o, None),
-        Wiki::Lint { options, strict } => ("lint", options, Some(("strict", strict))),
-        Wiki::Rebuild { options, dry_run } => ("rebuild", options, Some(("dry_run", dry_run))),
-        Wiki::Prune {
-            options,
-            apply_tombstones,
-        } => (
-            "prune",
-            options,
-            Some(("apply_tombstones", apply_tombstones)),
-        ),
-    };
-    let mut args = serde_json::to_value(&options)?;
-    if let Some((key, value)) = flag {
-        args[key] = value.into();
+    let mut args = serde_json::to_value(action)?;
+    if args["wiki_root"].is_null() {
+        args["wiki_root"] = serde_json::to_value(admin::setting("wiki.default_root")?)?;
     }
-    core::GraphTools::open(Some(options.db_path))?.wiki(name, &args)
+    let path = Some(PathBuf::from(
+        args["db_path"].as_str().ok_or("missing db_path")?,
+    ));
+    let name = args["action"].as_str().unwrap();
+    let graph = if matches!(name, "resolve" | "rebuild") && args["dry_run"] != true {
+        core::GraphTools::open(path)?
+    } else {
+        core::GraphTools::read_only(path)?
+    };
+    graph.wiki(name, &args)
 }
 
 #[derive(Subcommand)]
@@ -484,25 +553,53 @@ fn print_result(value: Value) -> Result<ExitCode> {
     )
 }
 
-fn main() -> ExitCode {
-    let command = Cli::parse().command;
-    let is_lifecycle = matches!(command, Command::Lifecycle { .. });
+fn configured(path: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    match path {
+        Some(_) => Ok(path),
+        None => admin::setting("graph.db_path"),
+    }
+}
+
+fn dispatch(command: Command) -> Result<ExitCode> {
     let result = match command {
+        Command::Config(action) => admin::config(action),
+        Command::Upgrade(options) => upgrade::run(options),
+        Command::Retention(mut action) => {
+            let (core::Retention::Status(o) | core::Retention::Purge(o)) = &mut action;
+            o.db_path = configured(o.db_path.take())?;
+            core::retention(action)
+        }
+        Command::Sync(Sync::Obsidian(options)) => {
+            let quiet = options.quiet;
+            let value = core::obsidian(options)?;
+            if quiet && value["ok"] != false {
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(value)
+        }
+        Command::Serve(Serve::Start(mut options)) => {
+            options.db_path = configured(options.db_path)?;
+            http::serve(options)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Mcp {
+            action: Mcp::Install(options),
+        } => admin::install(options),
         Command::Mcp {
             action:
                 Mcp::Serve {
                     db_path,
                     model_command,
                 },
-        } => match mcp::serve(db_path, model_command) {
-            Ok(()) => return ExitCode::SUCCESS,
-            Err(err) => Err(err),
-        },
+        } => {
+            mcp::serve(configured(db_path)?, model_command)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Ask {
             question,
             db_path,
             options,
-        } => core::GraphTools::read_only(db_path)
+        } => core::GraphTools::read_only(configured(db_path)?)
             .and_then(|graph| options.run(graph, "mnemosyne_ask", "question", question, None)),
         Command::Chat {
             message,
@@ -513,12 +610,42 @@ fn main() -> ExitCode {
             .and_then(|graph| options.run(graph, "mnemosyne_chat", "message", message, session_id)),
         Command::Ingest { action } => ingest(action),
         Command::Wiki { action } => wiki(action),
-        Command::Project { db_path, action } => core::project(db_path, action),
-        Command::Scope { db_path, action } => core::scope(db_path, action),
+        Command::Project { db_path, action } => {
+            let path = if matches!(action, Project::List | Project::Show { .. }) {
+                configured(db_path)?
+            } else {
+                db_path
+            };
+            core::project(path, action)
+        }
+        Command::Scope { db_path, action } => {
+            let path = if matches!(action, Scope::Create { .. } | Scope::Delete { .. }) {
+                db_path
+            } else {
+                configured(db_path)?
+            };
+            core::scope(path, action)
+        }
         Command::Lifecycle { action } => lifecycle(action),
-        Command::Graph { db_path, action } => graph(db_path, action),
+        Command::Graph { db_path, action } => {
+            let path = if matches!(
+                action,
+                Graph::Init | Graph::Backup | Graph::Migrate | Graph::Write { .. }
+            ) {
+                db_path
+            } else {
+                configured(db_path)?
+            };
+            graph(path, action)
+        }
     };
-    match result.and_then(print_result) {
+    print_result(result?)
+}
+
+fn main() -> ExitCode {
+    let command = Cli::parse().command;
+    let is_lifecycle = matches!(command, Command::Lifecycle { .. });
+    match dispatch(command) {
         Ok(code) => code,
         Err(err) => {
             if is_lifecycle {
@@ -527,7 +654,7 @@ fn main() -> ExitCode {
                     serde_json::json!({"error":"LifecycleError","message":err.to_string()})
                 );
             } else {
-                eprintln!("mnemosyne-native: {err}");
+                eprintln!("mnemosyne: {err}");
             }
             ExitCode::FAILURE
         }

@@ -100,7 +100,7 @@ fn tools() -> Vec<Value> {
     add("add", "Ingest a local file, directory, public HTTP(S) URL or inline text. Supply target or text, not both.", &[], &["target","text","domain","dry_run","wiki_root"], true);
     add(
         "extract",
-        "Extract local entities and relations without invoking an external model.",
+        "Extract entities and relations using local rules or the host-configured model.",
         &["source"],
         &["domain", "incremental"],
         true,

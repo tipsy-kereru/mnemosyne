@@ -77,7 +77,7 @@ class TestCLIEntryPoints:
         """Skip tests if mnemosyne is not pip-installed."""
         try:
             result = subprocess.run(
-                ["mnemosyne", "--version"],
+                ["mnemosyne-python", "--version"],
                 capture_output=True, text=True, timeout=10,
             )
             if result.returncode != 0:
@@ -97,7 +97,7 @@ class TestCLIEntryPoints:
     def test_mnemosyne_help_flag(self):
         """mnemosyne --help exits with code 0."""
         result = subprocess.run(
-            ["mnemosyne", "--help"],
+            ["mnemosyne-python", "--help"],
             capture_output=True, text=True, timeout=10,
         )
         assert result.returncode == 0

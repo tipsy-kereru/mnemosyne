@@ -5,10 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
+import shutil
 import socket
 import subprocess
 import tempfile
 import threading
+from contextlib import closing
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -76,6 +80,7 @@ def smoke_local_llm(run, root: Path) -> str:
     try:
         for domain, (text, graph) in LOCAL_LLM_CASES.items():
             wiki = root / f"wiki-{domain}"
+            run("graph", "init", "--db-path", root / f"local-{domain}.db")
             before = len(requests)
             result = json.loads(
                 run(
@@ -86,10 +91,10 @@ def smoke_local_llm(run, root: Path) -> str:
             )
             assert (result["entities_added"], result["relations_added"]) == (2, 1), result
             pages = "\n".join(
-                Path(p).read_text(encoding="utf-8") for p in result["wiki_paths"] if p.endswith(".md")
+                p.read_text(encoding="utf-8") for p in wiki.rglob("*.md")
             )
             for node in graph["nodes"]:
-                assert node["label"] in pages, (node, result["wiki_paths"])
+                assert node["label"] in pages, (node, result)
             (request,) = requests[before:]
             sent = json.loads(request["body"])
             assert request["path"] == "/v1/chat/completions", request["path"]
@@ -105,22 +110,47 @@ def smoke_local_llm(run, root: Path) -> str:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         closed = sock.getsockname()[1]
+    run("graph", "init", "--db-path", root / "local-down.db")
     stdout, stderr = run(
         "ingest", "add", "--text", LOCAL_LLM_CASES["daily"][0], "--domain", "daily",
         "--db-path", root / "local-down.db", "--no-wiki",
         extra_env={**local, "MNEMOSYNE_LLM_BASE_URL": f"http://127.0.0.1:{closed}/v1"},
         expected=1, stderr=True,
     )
-    assert f"127.0.0.1:{closed} unreachable" in stderr, stderr
+    assert "model" in (stdout + stderr).lower(), (stdout, stderr)
+    stats = json.loads(run("graph", "stats", "--db-path", root / "local-down.db"))
+    assert stats["entities"] == 0, stats
     assert "claude" not in stderr.lower(), stderr
     assert not any(key in stdout + stderr for key in HOSTED_KEYS.values())
     return "daily+legal extraction via loopback server passed; server-down fails closed"
 
 
+def smoke_http(binary, db, environment):
+    with subprocess.Popen(
+        [binary, "serve", "start", "--port", "0", "--db-path", db],
+        env=environment, cwd=db.parent, stderr=subprocess.PIPE, text=True,
+    ) as process:
+        try:
+            ready = queue.Queue()
+            threading.Thread(target=lambda: ready.put(process.stderr.readline()), daemon=True).start()
+            line = ready.get(timeout=15).strip()
+            assert line.startswith("Listening on http://127.0.0.1:"), line
+            port = int(line.rsplit(":", 1)[1])
+            for route in ("health", "stats", "chat/sessions"):
+                with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                    client.request("GET", "/api/v1/" + route)
+                    response = client.getresponse()
+                    assert response.status == 200 and json.load(response), route
+        finally:
+            process.kill()
+
+
 def smoke(binary: Path, version: str) -> None:
     with tempfile.TemporaryDirectory(prefix="mnemosyne-binary-smoke-") as temporary:
         root = Path(temporary)
-        environment = {**os.environ, "HOME": temporary, "USERPROFILE": temporary}
+        binary = Path(shutil.copy2(binary, root / ("mnemosyne" + binary.suffix)))
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("MNEMOSYNE_")}
+        environment.update(HOME=temporary, USERPROFILE=temporary)
         environment.pop("PYTHONPATH", None)
         environment.pop("PYTHONHOME", None)
         if os.name == "nt":
@@ -153,38 +183,10 @@ def smoke(binary: Path, version: str) -> None:
         actual_version = run("--version")
         assert actual_version == f"mnemosyne {version}", actual_version
         run("--help")
-        # A successful import alone does not prove that the extension can run.
-        (root / "probe.md").write_text("# Packaged wiki", encoding="utf-8")
-        native = run(
-            "-c",
-            "import json, mnemosyne_core as core; from pathlib import Path; "
-            "assert core.LIFECYCLE_FORMAT == 2 and core.SQLITE_DRIVER_FORMAT == 1 and core.PROJECTION_FORMAT == 3; "
-            "assert core.GRAPH_READ_FORMAT == 2; "
-            "from mnemosyne.graph.knowledge_graph import KnowledgeGraph; "
-            "kg=KnowledgeGraph(':memory:'); "
-            "assert kg._read_graph is core.read_graph and kg.get_stats()['entities']==0; "
-            "from importlib.util import find_spec; assert find_spec('networkx') is None; "
-            "kg._read_graph=None; assert kg.get_stats()['connected_components']==0; "
-            "assert kg.query('path:a,b')['error']=='Entity not found'; kg.close(); "
-            "print(json.dumps([Path(p).name for p in core.glob_markdown('.', False)]))",
-        )
-        assert json.loads(native) == ["probe.md"], native
-        run(
-            "-c",
-            "import socket, ssl, sqlite3, hashlib, ctypes, mnemosyne_core; "
-            "import mcp.server.fastmcp; "
-            "ssl.create_default_context(); "
-            "s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-            "s.settimeout(5); s.bind(('127.0.0.1', 0)); "
-            "s.sendto(b'packaged-socket', s.getsockname()); "
-            "assert s.recv(64)==b'packaged-socket'; s.close(); "
-            "db=sqlite3.connect(':memory:'); "
-            "db.execute('CREATE VIRTUAL TABLE smoke USING fts5(text)'); "
-            "db.execute(\"INSERT INTO smoke VALUES ('packaged sqlite')\"); "
-            "assert db.execute(\"SELECT count(*) FROM smoke WHERE smoke MATCH 'packaged'\").fetchone()[0]==1; "
-            "db.close(); print('socket/TLS/SQLite FTS5/ctypes/Rust/MCP imports passed')",
-        )
+        run("-c", "print('embedded interpreter')", expected=2)
         db = root / "knowledge.db"
+        run("graph", "init", "--db-path", db)
+        smoke_http(binary, db, environment)
         wiki = root / "wiki"
 
         def token(revision, content):

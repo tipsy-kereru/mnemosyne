@@ -1,5 +1,7 @@
 # Mnemosyne Knowledge Graph - 매뉴얼
 
+> 선택 설치하는 Python 호환 명령은 `mnemosyne` 대신 `mnemosyne-python`을 사용하세요. v0.21 이상 기본 실행 파일은 [Rust 가이드](docs/RUST_CORE_GUIDE.ko.md)를 참고하세요.
+
 ---
 
 ## 1. 시스템 개요

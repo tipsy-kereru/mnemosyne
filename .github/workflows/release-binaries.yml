@@ -3,7 +3,7 @@
 # SPEC: SPEC-PACKAGE-001 (PACKAGE-D, REQ-PKG-008 / REQ-PKG-009)
 # Issue: ISSUE-0009
 #
-# Tag pushes build Linux/macOS with PyOxidizer and Windows with PyInstaller.
+# Cargo builds the same Python-free CLI on Linux, macOS and Windows.
 # Every supported platform must pass native runtime/lifecycle smoke checks
 # before checksums, man pages and binaries are published to the release.
 # Manual dispatches produce diagnostic artifacts only.
@@ -34,226 +34,83 @@ permissions:
   id-token: write
 
 env:
-  PYTHON_VERSION: '3.10'
-  # man-pages runs on the host (no PyOxidizer constraint), so use a Python
-  # that satisfies the package's requires-python >=3.11.
-  MANPAGES_PYTHON_VERSION: '3.13'
-  PYOXIDIZER_VERSION: '0.24.0'
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
 
 jobs:
   build:
     name: build (${{ matrix.platform }})
-    if: ${{ !inputs.windows_only }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux-x86_64
-            # Pinned: the binary links the builder's glibc. ubuntu-latest moved to
-            # glibc 2.42, whose binary does not start on Ubuntu 24.04 (glibc 2.39).
-            runner: ubuntu-24.04
-            target_triple: x86_64-unknown-linux-gnu
-            asset_name: mnemosyne-linux-x86_64
-          - platform: darwin-arm64
-            runner: macos-15
-            target_triple: aarch64-apple-darwin
-            asset_name: mnemosyne-darwin-arm64
-    # Windows is a separate native PyInstaller job below. Linux arm64 and
-    # macOS x86_64 remain outside the supported release set.
-
+        include: >-
+          ${{ fromJSON(inputs.windows_only &&
+          '[{"platform":"windows-x86_64","runner":"windows-latest","suffix":".exe"}]' ||
+          '[{"platform":"windows-x86_64","runner":"windows-latest","suffix":".exe"},
+            {"platform":"linux-x86_64","runner":"ubuntu-24.04","suffix":""},
+            {"platform":"darwin-arm64","runner":"macos-15","suffix":""}]') }}
     steps:
-      - name: checkout (full history for man pages)
-        # actions/checkout@v4 (v4.2.2) — SHA-pinned.
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          fetch-depth: 0
-
-      - name: setup python
-        # actions/setup-python@v5 (v5.6.0) — SHA-pinned.
-        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: install rust toolchain (linux + darwin)
-        uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537
         with:
           toolchain: stable
-
-      - name: install aarch64 cross toolchain (linux-aarch64 only)
-        if: matrix.platform == 'linux-aarch64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-
-      - name: install python build deps
+      - name: Test and build the default Rust distribution
         shell: bash
         run: |
-          python -m pip install --upgrade pip
-          pip install pyoxidizer==${{ env.PYOXIDIZER_VERSION }} maturin uv
-          # build_binary.sh resolves the interpreter as `python3.10` first,
-          # setup-python does not always expose the version-suffixed alias.
-          # Provision 3.10 via uv; build_binary.sh can resolve that interpreter.
-          uv python install "${{ env.PYTHON_VERSION }}"
-          uv python find "${{ env.PYTHON_VERSION }}"
-
-      - name: build binary
-        shell: bash
-        env:
-          TARGET_TRIPLE: ${{ matrix.target_triple }}
-        run: scripts/build_binary.sh
-
-      - name: build and verify standalone graph CLI
-        shell: bash
-        run: |
-          cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --no-default-features --features cli --bin mnemosyne-native
+          set -euo pipefail
+          cargo test --locked --manifest-path mnemosyne-core/Cargo.toml
+          cargo tree --locked --manifest-path mnemosyne-core/Cargo.toml -e normal,build > deps.txt
+          if grep -E 'pyo3|python[0-9]+-sys' deps.txt; then exit 1; fi
+          bash scripts/build_binary.sh
           mkdir -p artifacts
-          cp mnemosyne-core/target/release/mnemosyne-native artifacts/mnemosyne-native-${{ matrix.platform }}
-          mnemosyne-core/build_venv/bin/python scripts/smoke_native.py artifacts/mnemosyne-native-${{ matrix.platform }}
-
-      - name: rename artifact
-        shell: bash
-        run: |
-          mkdir -p artifacts
-          cp build/mnemosyne "artifacts/${{ matrix.asset_name }}"
-          # Companion lib/ + FILESYSTEM_PACKAGES dirs (linux/darwin) — ship as
-          # a per-platform tarball so the install scripts can fetch a single
-          # archive per platform. (install.sh fetches just the bare binary
-          # for now; the tarball is for offline / package-manager consumers.)
-          if [ -d build/lib ] || [ -d build/jsonschema_specifications ]; then
-            tar -czf "artifacts/${{ matrix.asset_name }}.dist.tar.gz" -C build \
-              $(ls -d build/lib build/jsonschema_specifications build/referencing build/anyio 2>/dev/null | sed 's|^build/||')
-          fi
-
-      - name: smoke test native runtime and lifecycle
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-        run: python scripts/smoke_binary.py build/mnemosyne --version "${RELEASE_TAG#v}"
-
-      - name: compute sha256
-        shell: bash
-        run: |
+          asset="mnemosyne-${{ matrix.platform }}${{ matrix.suffix }}"
+          cp "build/mnemosyne${{ matrix.suffix }}" "artifacts/$asset"
+          test "$(artifacts/"$asset" --version)" = "mnemosyne ${RELEASE_TAG#v}"
           cd artifacts
-          for asset in ${{ matrix.asset_name }} mnemosyne-native-${{ matrix.platform }}; do
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$asset" > "$asset.sha256"
-            else
-              shasum -a 256 "$asset" > "$asset.sha256"
-            fi
-          done
-
-      - name: upload build artifact
-        # actions/upload-artifact@v4 — SHA-pinned.
-        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$asset" > "$asset.sha256"
+          else
+            shasum -a 256 "$asset" > "$asset.sha256"
+          fi
+      - name: Package native manual pages
+        if: matrix.platform == 'linux-x86_64'
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          bash scripts/gen_native_manpages.sh build/mnemosyne build/man/man1
+          test -s build/man/man1/mnemosyne-ingest-add.1
+          tar -czf "artifacts/man-pages-$RELEASE_TAG.tar.gz" -C build man
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
         with:
           name: build-${{ matrix.platform }}
           path: artifacts/
           retention-days: 7
-
-  windows:
-    name: build (windows-x86_64)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - name: checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: setup python
+      # Test-only Python oracle. No wheel or interpreter enters an artifact.
+      - name: Set up Python for compatibility tests only
         uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b
         with:
           python-version: '3.11'
-      - name: install rust toolchain
-        uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537
-        with:
-          toolchain: stable
-          targets: x86_64-pc-windows-msvc
-      - name: install build dependencies
-        run: python -m pip install pyinstaller==6.22.2 maturin
-      - name: build Windows binary
-        run: python scripts/build_windows.py
-      - name: verify the installed native wheel against Python contracts
-        run: |
-          # The native contract suite also exercises the optional compatibility view.
-          # numpy: the retrieval package imports its vector strategy eagerly.
-          python -m pip install pytest numpy ".[networkx]"
-          python -m pytest -q tests/test_rust_core_db.py tests/test_rust_core_graph.py tests/test_rust_core_integration.py tests/test_rust_core_lifecycle.py tests/test_rust_core_code.py tests/test_lifecycle.py
-      - name: build and verify standalone graph CLI
+      - name: Verify relocated executable and cross-runtime DB compatibility
         shell: bash
         run: |
-          cargo build --manifest-path mnemosyne-core/Cargo.toml --locked --release --no-default-features --features cli --bin mnemosyne-native
-          cp mnemosyne-core/target/release/mnemosyne-native.exe artifacts/mnemosyne-native-windows-x86_64.exe
-          python scripts/smoke_native.py artifacts/mnemosyne-native-windows-x86_64.exe
-      - name: package Windows artifact
-        shell: bash
-        run: |
-          cd artifacts
-          sha256sum mnemosyne-windows-x86_64.exe > mnemosyne-windows-x86_64.exe.sha256
-          sha256sum mnemosyne-native-windows-x86_64.exe > mnemosyne-native-windows-x86_64.exe.sha256
-      - name: smoke test relocated Windows distribution
-        shell: pwsh
-        run: |
-          $destination = Join-Path $env:RUNNER_TEMP 'Standalone binary'
-          New-Item -ItemType Directory -Path $destination -Force | Out-Null
-          $binary = Join-Path $destination 'mnemosyne.exe'
-          Copy-Item artifacts/mnemosyne-windows-x86_64.exe $binary
-          $version = (Select-String -Path pyproject.toml -Pattern '^version = "([^"]+)"').Matches.Groups[1].Value
-          python scripts/smoke_binary.py $binary --version $version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: upload Windows artifact
-        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
-        with:
-          name: build-windows-x86_64
-          path: artifacts/
-          retention-days: 7
-
-  man-pages:
-    name: man pages
-    if: ${{ !inputs.windows_only }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          fetch-depth: 0
-      - name: setup python
-        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b
-        with:
-          python-version: ${{ env.MANPAGES_PYTHON_VERSION }}
-      - name: install mnemosyne (for gen_manpages)
-        run: |
-          python -m pip install --upgrade pip
-          # gen_manpages imports mnemosyne.cli to walk the argparse tree.
-          pip install -e .
-      - name: regenerate man pages
-        run: python scripts/gen_manpages.py
-      - name: package
-        # Sanitize tag: workflow_dispatch inputs.tag is maintainer-controlled
-        # (not a webhook payload), but strip any path separators / shell-special
-        # chars defensively before using it in a filename.
-        env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
-        run: |
-          TAG="${GITHUB_REF_NAME:-${INPUT_TAG}}"
-          TAG="${TAG:-untagged}"
-          # Strip anything that isn't [A-Za-z0-9._-]
-          TAG="$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9._-' '_')"
-          mkdir -p artifacts
-          tar -czf "artifacts/man-pages-${TAG}.tar.gz" -C docs man
-      - name: upload man-pages artifact
-        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
-        with:
-          name: man-pages
-          path: artifacts/
+          set -euo pipefail
+          binary="artifacts/mnemosyne-${{ matrix.platform }}${{ matrix.suffix }}"
+          python -m pip install pytest numpy ".[networkx]" ./mnemosyne-core
+          python scripts/smoke_binary.py "$binary" --version "${RELEASE_TAG#v}"
+          python scripts/smoke_native.py "$binary"
+          MNEMOSYNE_BINARY="$binary" python -m pytest -q tests/test_binary_smoke.py
+      - name: Verify optional Windows wheel contracts
+        if: matrix.platform == 'windows-x86_64'
+        run: python -m pytest -q tests/test_rust_core_db.py tests/test_rust_core_graph.py tests/test_rust_core_integration.py tests/test_rust_core_lifecycle.py tests/test_rust_core_code.py tests/test_lifecycle.py
 
   release:
     name: aggregate + release upload
     runs-on: ubuntu-latest
-    needs: [build, windows, man-pages]
+    needs: [build]
     # A manual diagnostic run never publishes. Every supported platform must
     # pass before a tag release can advertise installation assets.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -268,27 +125,20 @@ jobs:
       - name: flatten + build SHA256SUMS.txt
         run: |
           mkdir -p release-assets
-          # Flatten: every build-*/mnemosyne-<platform> + *.sha256 into one dir.
-          find all-artifacts -type f -name 'mnemosyne-*' ! -name '*.sha256' \
-            -exec cp {} release-assets/ \;
-          # Aggregate checksum file (AC3). Use bare filenames (no "./" prefix)
-          # so install.sh / install.ps1 can match entries by simple name.
+          for asset in mnemosyne-linux-x86_64 mnemosyne-darwin-arm64 mnemosyne-windows-x86_64.exe; do
+            platform="${asset#mnemosyne-}"
+            dir="all-artifacts/build-${platform%.exe}"
+            cp "$dir/$asset" "$dir/$asset.sha256" release-assets/
+          done
+          cp "all-artifacts/build-linux-x86_64/man-pages-$RELEASE_TAG.tar.gz" release-assets/
+          cp scripts/install.sh scripts/install.ps1 release-assets/
           cd release-assets
-          find . -maxdepth 1 -type f -name 'mnemosyne-*' ! -name '*.sha256' \
-            -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
-          # Move per-asset checksums alongside (cosign-free verification path).
-          find ../all-artifacts -type f -name '*.sha256' -exec cp {} . \; 2>/dev/null || true
-          # Man-pages tarball.
-          find ../all-artifacts -name 'man-pages-*.tar.gz' -exec cp {} . \;
-          # One-line installers (curl|sh / iwr|iex fetch these by bare name).
-          cp ../scripts/install.sh install.sh
-          cp ../scripts/install.ps1 install.ps1
-          ls -la
+          cat *.sha256 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
       - name: upload to GitHub Release
         # softprops/action-gh-release@v2 — SHA-pinned.
         # Uploads all files in `files:` to the Release matching the tag.
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           files: |
@@ -322,7 +172,7 @@ jobs:
       - name: flatten
         run: |
           mkdir -p sign-assets
-          find all-artifacts -type f \( -name 'mnemosyne-linux-*' -o -name 'mnemosyne-darwin-*' -o -name 'mnemosyne-windows-*.exe' -o -name 'mnemosyne-native-*' \) \
+          find all-artifacts -type f \( -name 'mnemosyne-linux-*' -o -name 'mnemosyne-darwin-*' -o -name 'mnemosyne-windows-*.exe' \) \
             ! -name '*.sha256' ! -name '*.tar.gz' -exec cp {} sign-assets/ \;
 
       - name: install cosign
