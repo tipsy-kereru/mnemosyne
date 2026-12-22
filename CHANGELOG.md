@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Run `mnemosyne license` to read the [MIT License](LICENSE).
+
 ## [0.21.0] - 2026-12-20
 
 ### Changed

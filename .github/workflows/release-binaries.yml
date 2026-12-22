@@ -67,6 +67,7 @@ jobs:
           asset="mnemosyne-${{ matrix.platform }}${{ matrix.suffix }}"
           cp "build/mnemosyne${{ matrix.suffix }}" "artifacts/$asset"
           test "$(artifacts/"$asset" --version)" = "mnemosyne ${RELEASE_TAG#v}"
+          "artifacts/$asset" license | cmp - LICENSE
           cd artifacts
           if command -v sha256sum >/dev/null; then
             sha256sum "$asset" > "$asset.sha256"
@@ -131,7 +132,7 @@ jobs:
             cp "$dir/$asset" "$dir/$asset.sha256" release-assets/
           done
           cp "all-artifacts/build-linux-x86_64/man-pages-$RELEASE_TAG.tar.gz" release-assets/
-          cp scripts/install.sh scripts/install.ps1 release-assets/
+          cp LICENSE scripts/install.sh scripts/install.ps1 release-assets/
           cd release-assets
           cat *.sha256 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
@@ -144,6 +145,7 @@ jobs:
           files: |
             release-assets/mnemosyne-*
             release-assets/SHA256SUMS.txt
+            release-assets/LICENSE
             release-assets/man-pages-*.tar.gz
             release-assets/install.sh
             release-assets/install.ps1

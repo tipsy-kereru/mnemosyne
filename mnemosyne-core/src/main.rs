@@ -26,6 +26,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the MIT license.
+    License,
     /// Run a local HTTP API.
     #[command(subcommand)]
     Serve(Serve),
@@ -562,6 +564,10 @@ fn configured(path: Option<PathBuf>) -> Result<Option<PathBuf>> {
 
 fn dispatch(command: Command) -> Result<ExitCode> {
     let result = match command {
+        Command::License => {
+            io::stdout().write_all(include_bytes!("../LICENSE"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Config(action) => admin::config(action),
         Command::Upgrade(options) => upgrade::run(options),
         Command::Retention(mut action) => {

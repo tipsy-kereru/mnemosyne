@@ -1,5 +1,7 @@
 # Mnemosyne Knowledge Graph
 
+[MIT 라이선스](LICENSE)
+
 AI 에이전트를 위한 로컬 우선, API 비용 제로의 지식 메모리 시스템. **일상 생활**, **코딩**, **법률**의 세 가지 도메인에서 지속적이고 복합적인 지식을 제공합니다.
 
 Google의 Gemini Universal Temporal Knowledge Graph 연구를 기반으로 하며, Andrej Karpathy의 통찰을 따릅니다: *"Obsidian은 IDE이고, 언어 모델은 프로그래머이며, 위키는 코드베이스입니다."*

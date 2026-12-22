@@ -2,6 +2,12 @@
 requires = ["maturin>=1.7,<2"]
 build-backend = "maturin"
 
+[project]
+name = "mnemosyne-core"
+dynamic = ["version"]
+license = "MIT"
+license-files = ["LICENSE"]
+
 # Python wheels use the interpreter's SQLite API; standalone Cargo builds and
 # Rust-only tests have no Python connection and use the bundled library.
 [tool.maturin]

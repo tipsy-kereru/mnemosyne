@@ -573,7 +573,7 @@ When contributing to the Rust core:
 
 ## License
 
-Same as main Mnemosyne project (MIT/Apache-2.0 hybrid - see LICENSE file).
+[MIT License](../LICENSE)
 
 ## Related Documentation
 

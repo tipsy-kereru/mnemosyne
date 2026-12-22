@@ -572,7 +572,7 @@ Rust 코어에 기여할 때:
 
 ## 라이선스
 
-메인 Mnemosyne 프로젝트와 동일 (MIT/Apache-2.0 하이브리드 - LICENSE 파일 참조).
+[MIT 라이선스](../LICENSE)
 
 ## 관련 문서
 

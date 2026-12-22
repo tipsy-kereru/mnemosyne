@@ -1,4 +1,5 @@
 import { build, context } from "esbuild";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -7,6 +8,7 @@ const watch = process.argv.includes("--watch");
 const options = {
   entryPoints: [path.join(root, "main.ts")],
   bundle: true,
+  banner: { js: `/*\n${readFileSync(path.join(root, "LICENSE"), "utf8")}*/` },
   external: ["obsidian", "electron"],
   format: "cjs",
   platform: "node",

@@ -1,5 +1,7 @@
 # Mnemosyne Knowledge Graph
 
+[MIT License](LICENSE)
+
 Local-first, zero-API-cost knowledge memory system for AI agents. Provides persistent, compounding knowledge across three domains: **daily life**, **coding**, and **legal**.
 
 Based on Google's Gemini Universal Temporal Knowledge Graph research and Andrej Karpathy's insight: *"Obsidian is the IDE, the language model is the programmer, and the wiki is the codebase."*

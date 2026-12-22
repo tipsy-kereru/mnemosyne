@@ -1,6 +1,7 @@
 [package]
 name = "mnemosyne-core"
 version = "0.21.0"
+license = "MIT"
 default-run = "mnemosyne"
 edition = "2021"
 

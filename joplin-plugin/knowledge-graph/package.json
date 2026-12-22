@@ -37,7 +37,7 @@
     "build": "webpack --mode production",
     "test": "jest",
     "lint": "eslint src --ext .ts,.tsx,.js,.jsx",
-    "pack": "webpack --mode production && zip -r ../knowledge-graph.jpl dist/"
+    "pack": "webpack --mode production && zip -r ../knowledge-graph.jpl dist/ LICENSE"
   },
   "devDependencies": {
     "@types/d3-force": "^3.0.10",
